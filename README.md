@@ -24,7 +24,7 @@ make e2e PYTHON=.venv/bin/python
 
 The E2E command builds source and wheel distributions, installs the wheel in a fresh environment, runs the synthetic research pipeline, verifies its artifacts and compares Python with C++ replay. It installs pinned build tools from PyPI. It uses committed fixtures, with no market-data downloads, credentials or cloud jobs. A C++17 compiler, `make`, `bash`, `rsync` and `zip` are needed for the complete check.
 
-Each run writes a separate directory under `artifacts/public_e2e/`, containing `evidence.json`, checksums, logs, source packages and synthetic result ledgers. Run it from a clean, committed checkout so the evidence identifies the exact source revision. See [reproducibility](docs/reproducibility.md) for optional model dependencies and advanced workflows.
+Each run writes a separate directory under `artifacts/public_e2e/`, containing `evidence.json`, checksums, logs, source packages and synthetic result ledgers. Run it from a clean, committed checkout so the evidence identifies the exact source revision. See `pyproject.toml` and `requirements-research.txt` for optional model dependencies.
 
 ## Research workflow
 
@@ -36,11 +36,11 @@ Each run writes a separate directory under `artifacts/public_e2e/`, containing `
 
 | Component | Purpose | Entry point |
 |---|---|---|
-| Features and timing | Completed buckets, raw flow and explicit decision/entry/exit clocks | [Pipeline](docs/pipeline.md) |
+| Features and timing | Completed buckets, raw flow and explicit decision/entry/exit clocks | `src/lob_forge/features.py` |
 | Selection and holdouts | Chronological splits, frozen candidates and one-way final evaluation | [Methodology](docs/research_note.md) |
 | Execution | Maker/taker orders, partial fills, fees, latency and risk limits | [Expected edge](docs/expected_edge.md) |
 | Inference | Dependence-aware intervals and procedure-level multiple-testing records | [Statistical and model contracts](docs/model_math_remediation.md) |
-| L2 replay | Snapshot/delta validation, gap detection and Python/C++ parity | [Replay contract](docs/l2_replay.md) |
+| L2 replay | Snapshot/delta validation, gap detection and Python/C++ parity | `src/lob_forge/l2_replay.py` |
 
 Optional research dependencies support ridge, tree and sequence-model experiments. Neural fixture runs demonstrate pipeline wiring; empirical claims require sufficient replay-grade data and separate validation.
 
@@ -48,7 +48,7 @@ Optional research dependencies support ridge, tree and sequence-model experiment
 
 Market data, trained checkpoints and generated results are kept outside Git. A fresh clone includes only synthetic CSV fixtures and the [data acquisition guide](data/README.md).
 
-Binance Vision `bookTicker` and trade archives support quote/trade research. Its `bookDepth` files contain percentage-band aggregate depth; genuine L2 replay requires snapshot/delta data from an appropriate source. Read [data source reality](docs/data_source_reality.md) before selecting a dataset or interpreting a model.
+Binance Vision `bookTicker` and trade archives support quote/trade research. Its `bookDepth` files contain percentage-band aggregate depth; genuine L2 replay requires snapshot/delta data from an appropriate source.
 
 Software verification and empirical validation have separate requirements:
 
@@ -74,7 +74,7 @@ docs/               Methodology and runbooks
 docs/research/      Dated protocols, findings and evidence inventories
 ```
 
-Start with the [documentation index](docs/README.md), [research summary](docs/research/README.md) or [contribution guide](CONTRIBUTING.md). The [implementation traceability](IMPLEMENTATION_TRACEABILITY.md) records the historical remediation work.
+Start with the [documentation index](docs/README.md), [research summary](docs/research/README.md) or [contribution guide](CONTRIBUTING.md).
 
 ## License and citation
 
