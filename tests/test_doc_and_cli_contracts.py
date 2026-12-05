@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import re
 from pathlib import Path
+from types import ModuleType
+from urllib.parse import unquote
 
 from lob_forge.cli import build_parser
 from lob_forge.experiments import FEATURE_SEMANTICS_VERSION as EXPERIMENTS_FEATURE_SEMANTICS_VERSION
@@ -237,12 +241,28 @@ def test_feature_semantics_and_pyproject_contracts() -> None:
     assert (major, minor) >= (3, 10), f"[tool.mypy] python_version must be >= 3.10, got {major}.{minor}"
 
 
-def test_check_repository_rejects_forbidden_files_and_broken_links(tmp_path: Path) -> None:
+def _load_check_repository_module() -> ModuleType:
     script_path = REPO_ROOT / "scripts" / "check_repository.py"
     spec = importlib.util.spec_from_file_location("_check_repository_contract", script_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def _relative_markdown_targets(doc_path: Path, link_re: re.Pattern[str]) -> list[Path]:
+    prose = re.sub(r"```.*?```", "", doc_path.read_text(encoding="utf-8"), flags=re.DOTALL)
+    targets: list[Path] = []
+    for match in link_re.finditer(prose):
+        raw_target = unquote(match.group(1).strip("<>").split("#")[0])
+        if not raw_target or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", raw_target):
+            continue
+        targets.append((doc_path.parent / raw_target).resolve())
+    return targets
+
+
+def test_check_repository_rejects_forbidden_files_and_broken_links(tmp_path: Path) -> None:
+    module = _load_check_repository_module()
 
     for required in module.REQUIRED:
         target = tmp_path / required
@@ -266,3 +286,123 @@ def test_check_repository_rejects_forbidden_files_and_broken_links(tmp_path: Pat
     assert reasons.get("docs/broken.md") == "invalid relative documentation target"
     assert reasons.get("docs/workstation.md") == "workstation path in public documentation"
     assert reasons.get("tests/test_backup 2.py") == "local/generated/private file in public inventory"
+
+
+def test_repository_check_and_top_level_docs_are_indexed() -> None:
+    repo_root = REPO_ROOT.resolve()
+    module = _load_check_repository_module()
+    report = module.inspect_repository(repo_root)
+    assert report["status"] == "passed", report["errors"]
+    assert report["errors"] == []
+    assert report["relative_links_checked"] > 0
+
+    entry_docs = [repo_root / "README.md", repo_root / "docs" / "README.md"]
+    visited: set[Path] = {path.resolve() for path in entry_docs}
+    queue: list[Path] = list(entry_docs)
+    while queue:
+        current = queue.pop(0)
+        if current.suffix != ".md" or not current.is_file():
+            continue
+        for target in _relative_markdown_targets(current, module.LINK):
+            if target.is_file() and target.is_relative_to(repo_root) and target not in visited:
+                visited.add(target)
+                if target.parent in {repo_root, repo_root / "docs"}:
+                    queue.append(target)
+
+    unindexed_root = [
+        path.name
+        for path in sorted(repo_root.glob("*.md"))
+        if path.name != "AGENTS.md" and path.resolve() not in visited
+    ]
+    unindexed_docs = [
+        path.relative_to(repo_root).as_posix()
+        for path in sorted((repo_root / "docs").glob("*.md"))
+        if path.resolve() not in visited
+    ]
+    assert unindexed_root == [], f"unindexed root markdown docs: {unindexed_root}"
+    assert unindexed_docs == [], f"unindexed top-level docs/*.md: {unindexed_docs}"
+
+
+def test_cli_subcommand_help_and_fail_closed_missing_required_args() -> None:
+    parser = build_parser()
+    subparsers_action = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    subparsers = dict(subparsers_action.choices)
+    assert len(subparsers) > 0
+
+    missing_summary_help = [
+        choice_action.dest
+        for choice_action in subparsers_action._choices_actions
+        if not (choice_action.help and choice_action.help.strip())
+    ]
+    assert missing_summary_help == [], f"CLI subcommands missing summary help: {missing_summary_help}"
+
+    top_out, top_err = io.StringIO(), io.StringIO()
+    with redirect_stdout(top_out), redirect_stderr(top_err):
+        try:
+            parser.parse_args(["--help"])
+        except SystemExit as exc:
+            assert exc.code == 0
+        else:
+            raise AssertionError("top-level --help did not exit")
+    assert "usage: lob-forge" in top_out.getvalue()
+    assert top_err.getvalue() == ""
+
+    no_cmd_err = io.StringIO()
+    with redirect_stderr(no_cmd_err):
+        try:
+            parser.parse_args([])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("CLI without subcommand did not fail closed")
+    assert "required" in no_cmd_err.getvalue().lower()
+
+    checked_required_fail_closed = 0
+    for name, subparser in sorted(subparsers.items()):
+        help_out, help_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(help_out), redirect_stderr(help_err):
+            try:
+                parser.parse_args([name, "--help"])
+            except SystemExit as exc:
+                assert exc.code == 0, f"{name} --help exited with {exc.code}"
+            else:
+                raise AssertionError(f"{name} --help did not exit")
+        assert f"usage: lob-forge {name}" in help_out.getvalue()
+        assert help_err.getvalue() == ""
+
+        required_positionals = [
+            action
+            for action in subparser._actions
+            if not action.option_strings and action.nargs not in ("?", "*", argparse.REMAINDER)
+        ]
+        required_options = [action for action in subparser._actions if action.option_strings and action.required]
+        if required_positionals or required_options:
+            checked_required_fail_closed += 1
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                try:
+                    parser.parse_args([name])
+                except SystemExit as exc:
+                    assert exc.code == 2, f"{name} with missing required args exited with {exc.code}"
+                else:
+                    raise AssertionError(f"{name} with missing required args did not fail closed")
+            assert "required" in err_buf.getvalue().lower(), f"{name}: stderr missing 'required': {err_buf.getvalue()!r}"
+
+        holdout_action = _option_action(subparser, "--holdout-manifest")
+        if holdout_action is not None and holdout_action.required and required_positionals:
+            err_buf = io.StringIO()
+            dummy_positionals = ["dummy.csv"] * len(required_positionals)
+            with redirect_stderr(err_buf):
+                try:
+                    parser.parse_args([name, *dummy_positionals])
+                except SystemExit as exc:
+                    assert exc.code == 2, f"{name} without --holdout-manifest exited with {exc.code}"
+                else:
+                    raise AssertionError(f"{name} without --holdout-manifest did not fail closed")
+            assert "--holdout-manifest" in err_buf.getvalue(), (
+                f"{name}: missing --holdout-manifest not reported in stderr: {err_buf.getvalue()!r}"
+            )
+
+    assert checked_required_fail_closed >= 45
