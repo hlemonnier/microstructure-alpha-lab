@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 
-CASES = {"frozen_reference": None, "uniform_eight": None, "fixed_reference_prior": None}
+CASES: dict[str, tuple[str, float, int] | None] = {
+    "frozen_reference": None,
+    "uniform_eight": None,
+    "fixed_reference_prior": None,
+}
 CASES.update({f"{mode}_eta{int(rate * 100):02}_h{half}": (mode, rate, half)
     for mode in ("global", "confidence_context") for rate in (.03, .1) for half in (300, 1800)})
 

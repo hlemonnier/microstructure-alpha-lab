@@ -44,9 +44,9 @@ def load_event_inputs(root: Path, manifest_path: Path, *, verify_hashes=True):
             raise ValueError("No simultaneous observable session")
         coverage_end = min(utc_ms(day) + 86400000, int(common[-1])) - 60000
         breaks = np.r_[0, np.flatnonzero(np.diff(common) != 1000) + 1, len(common)]
-        collected = {symbol: [] for symbol in raw}
-        collected_y = {symbol: [] for symbol in raw}
-        collected_t = {symbol: [] for symbol in raw}
+        collected: dict[str, list[pd.DataFrame]] = {symbol: [] for symbol in raw}
+        collected_y: dict[str, list[np.ndarray]] = {symbol: [] for symbol in raw}
+        collected_t: dict[str, list[np.ndarray]] = {symbol: [] for symbol in raw}
         for left, right in zip(breaks[:-1], breaks[1:]):
             if right - left <= 120:
                 continue

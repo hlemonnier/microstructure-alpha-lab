@@ -160,9 +160,7 @@ from lob_forge.execution_sim import (
 )
 
 
-def main(argv: list[str] | None = None) -> int:
-    apply_process_memory_limit()
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lob-forge")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1153,6 +1151,13 @@ def main(argv: list[str] | None = None) -> int:
     pvalue_parser.add_argument("--metric-column", default="metric")
     pvalue_parser.add_argument("--q", type=float, default=0.05)
 
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    apply_process_memory_limit()
+
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "datasets":
