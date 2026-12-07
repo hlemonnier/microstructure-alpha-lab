@@ -4,10 +4,8 @@ import csv
 import heapq
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-from lob_forge.statistics import autocorrelation
 
 
 @dataclass(frozen=True)
@@ -25,6 +23,8 @@ class PortfolioConfig:
     rolling_window: int = 20
     periods_per_year: float = 365.0
     enforce_margin: bool = True
+    inventory_penalty_horizon_ms: float = 1000.0
+    sharpe_day_basis: str = "active"
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,8 @@ class SimulatedTrade:
     margin_used: float  # Initial margin on gross active exposure after this entry decision.
     rejected: bool = False
     rejection_reason: str = ""
+    inventory_penalty: float = 0.0
+    mtm_equity_at_entry: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,13 @@ class PortfolioResult:
     daily_autocorrelation: float
     calmar_like: float
     kill_switch_triggered: bool
-    risk_measurement_basis: str = "realized_pnl_calendar_days"
+    risk_measurement_basis: str = "mark_to_market_equity_active_days"
+    active_day_sharpe: float = 0.0
+    calendar_day_sharpe: float = 0.0
+    active_trading_days: int = 0
+    calendar_days: int = 0
+    total_inventory_cost: float = 0.0
+    min_mtm_equity: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -104,7 +112,12 @@ class VarianceStabilityReport:
         )
 
 
-def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConfig) -> PortfolioResult:
+def simulate_fixed_notional_portfolio(
+    trades: list[Trade],
+    config: PortfolioConfig,
+    *,
+    mark_prices: list[tuple[int, float]] | dict[int, float] | None = None,
+) -> PortfolioResult:
     if not math.isfinite(config.capital) or config.capital <= 0.0:
         raise ValueError("capital must be positive")
     if (
@@ -118,6 +131,8 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         raise ValueError("initial_margin_rate must be non-negative")
     if not math.isfinite(config.inventory_penalty_bps) or config.inventory_penalty_bps < 0.0:
         raise ValueError("inventory_penalty_bps must be non-negative")
+    if not math.isfinite(config.inventory_penalty_horizon_ms) or config.inventory_penalty_horizon_ms <= 0.0:
+        raise ValueError("inventory_penalty_horizon_ms must be positive and finite")
     if (
         not math.isfinite(config.taker_fee_bps)
         or not math.isfinite(config.slippage_bps)
@@ -137,14 +152,25 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         raise ValueError("rolling_window must be positive")
     if not math.isfinite(config.periods_per_year) or config.periods_per_year <= 0:
         raise ValueError("periods_per_year must be positive and finite")
+    if config.sharpe_day_basis not in {"active", "calendar"}:
+        raise ValueError("sharpe_day_basis must be 'active' or 'calendar'")
     for trade in trades:
         _validate_trade(trade)
+
+    ordered_marks: list[tuple[int, float]] = []
+    if mark_prices is not None:
+        raw_marks = list(mark_prices.items()) if isinstance(mark_prices, dict) else list(mark_prices)
+        for _ts, price in raw_marks:
+            if not math.isfinite(price) or price <= 0.0:
+                raise ValueError("mark prices must be positive and finite")
+        ordered_marks = sorted(raw_marks, key=lambda item: item[0])
 
     simulated: list[SimulatedTrade] = []
     active: list[tuple[int, int, SimulatedTrade]] = []
     kill_switch = False
     rolling_halt = False
     realized_equity = config.capital
+    min_mtm_equity = config.capital
     rolling_pnl: list[float] = []
     daily_pnl: dict[str, float] = {}
     daily_counts: dict[str, int] = {}
@@ -153,14 +179,37 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
     current_exposure = 0.0
     max_inventory = 0.0
     max_exposure = 0.0
+    total_inventory_cost = 0.0
+    mark_index = 0
+    latest_external_mark: float | None = None
 
     def update_peaks() -> None:
         nonlocal max_inventory, max_exposure
         max_inventory = max(max_inventory, abs(current_inventory))
         max_exposure = max(max_exposure, current_exposure)
 
+    def unrealized_at(mark_price: float) -> float:
+        return sum(
+            item.trade.side * item.quantity * (mark_price - item.trade.entry_price)
+            for _, _, item in active
+        )
+
+    def check_mtm_risk(timestamp_ms: int, mark_price: float) -> float:
+        nonlocal kill_switch, rolling_halt, min_mtm_equity
+        unrealized = unrealized_at(mark_price)
+        mtm_equity = realized_equity + unrealized
+        min_mtm_equity = min(min_mtm_equity, mtm_equity)
+        day = _day(timestamp_ms)
+        if config.daily_loss_limit is not None and daily_pnl.get(day, 0.0) + unrealized <= -abs(config.daily_loss_limit):
+            daily_kill_days.add(day)
+            kill_switch = True
+        if config.rolling_loss_limit is not None and sum(rolling_pnl) + unrealized <= -abs(config.rolling_loss_limit):
+            kill_switch = True
+            rolling_halt = True
+        return mtm_equity
+
     def realize(item: SimulatedTrade) -> None:
-        nonlocal current_inventory, current_exposure, kill_switch, rolling_halt, realized_equity
+        nonlocal current_inventory, current_exposure, kill_switch, rolling_halt, realized_equity, min_mtm_equity
         current_inventory -= item.trade.side * item.notional
         current_exposure = max(0.0, current_exposure - item.notional)
         if abs(current_inventory) <= 1e-12 * max(1.0, current_exposure):
@@ -170,6 +219,7 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         day = _day(item.trade.exit_time_ms)
         daily_pnl[day] = daily_pnl.get(day, 0.0) + item.net_pnl
         realized_equity += item.net_pnl
+        min_mtm_equity = min(min_mtm_equity, realized_equity + unrealized_at(item.trade.exit_price))
         daily_counts[day] = daily_counts.get(day, 0) + 1
         rolling_pnl.append(item.net_pnl)
         if len(rolling_pnl) > config.rolling_window:
@@ -186,9 +236,29 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
             _, _, item = heapq.heappop(active)
             realize(item)
 
+    def advance_marks_through(timestamp_ms: int) -> None:
+        nonlocal mark_index, latest_external_mark
+        while mark_index < len(ordered_marks) and ordered_marks[mark_index][0] <= timestamp_ms:
+            mark_ts, mark_price = ordered_marks[mark_index]
+            mark_index += 1
+            realize_through(mark_ts)
+            latest_external_mark = mark_price
+            if active:
+                check_mtm_risk(mark_ts, mark_price)
+
+    ref_inventory_notional = (
+        config.max_inventory_notional
+        if config.max_inventory_notional is not None and config.max_inventory_notional > 0.0
+        else config.max_notional
+    )
+
     for sequence, trade in enumerate(sorted(trades, key=lambda item: item.entry_time_ms)):
-        # Exits at a timestamp are observable before a new entry at that same timestamp.
+        # Advance causal mark observations and realize exits at or before entry_time_ms.
+        advance_marks_through(trade.entry_time_ms)
         realize_through(trade.entry_time_ms)
+        current_mark = latest_external_mark if latest_external_mark is not None else trade.entry_price
+        mtm_equity = check_mtm_risk(trade.entry_time_ms, current_mark)
+
         if rolling_halt or _day(trade.entry_time_ms) in daily_kill_days:
             simulated.append(
                 SimulatedTrade(
@@ -202,6 +272,7 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
                     margin_used=current_exposure * config.initial_margin_rate,
                     rejected=True,
                     rejection_reason="kill_switch",
+                    mtm_equity_at_entry=mtm_equity,
                 )
             )
             continue
@@ -219,7 +290,9 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         rejection = ""
         if notional > config.max_notional:
             rejection = "max_notional"
-        elif config.enforce_margin and proposed_exposure * config.initial_margin_rate > realized_equity:
+        elif config.enforce_margin and (
+            mtm_equity <= 0.0 or proposed_exposure * config.initial_margin_rate > mtm_equity
+        ):
             rejection = "insufficient_initial_margin"
         if rejection:
             simulated.append(
@@ -234,6 +307,7 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
                     margin_used=current_exposure * config.initial_margin_rate,
                     rejected=True,
                     rejection_reason=rejection,
+                    mtm_equity_at_entry=mtm_equity,
                 )
             )
             continue
@@ -250,6 +324,7 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
                     margin_used=current_exposure * config.initial_margin_rate,
                     rejected=True,
                     rejection_reason="max_inventory_notional",
+                    mtm_equity_at_entry=mtm_equity,
                 )
             )
             continue
@@ -260,9 +335,15 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         cost = (
             quantity * (trade.entry_price + trade.exit_price) * (config.taker_fee_bps + config.slippage_bps) / 10000.0
         )
-        inventory_penalty = abs(proposed_inventory) * config.inventory_penalty_bps / 10000.0
-        net_pnl = gross_pnl - cost
-        net_pnl -= inventory_penalty
+        # Quadratic holding-time inventory risk charge: penalizes only net
+        # increases in squared inventory, never charging inventory-reducing trades.
+        delta_sq = max(0.0, proposed_inventory * proposed_inventory - current_inventory * current_inventory)
+        holding_scale = (trade.exit_time_ms - trade.entry_time_ms) / config.inventory_penalty_horizon_ms
+        inventory_penalty = (
+            (delta_sq / ref_inventory_notional) * (config.inventory_penalty_bps / 10000.0) * holding_scale
+        )
+        total_inventory_cost += inventory_penalty
+        net_pnl = gross_pnl - cost - inventory_penalty
 
         item = SimulatedTrade(
             trade=trade,
@@ -273,12 +354,21 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
             return_on_capital=net_pnl / config.capital,
             inventory_notional=proposed_inventory,
             margin_used=proposed_exposure * config.initial_margin_rate,
+            inventory_penalty=inventory_penalty,
+            mtm_equity_at_entry=mtm_equity,
         )
         simulated.append(item)
         current_inventory = proposed_inventory
         current_exposure = proposed_exposure
         update_peaks()
         heapq.heappush(active, (trade.exit_time_ms, sequence, item))
+
+    while mark_index < len(ordered_marks):
+        mark_ts, mark_price = ordered_marks[mark_index]
+        mark_index += 1
+        realize_through(mark_ts)
+        if active:
+            check_mtm_risk(mark_ts, mark_price)
 
     while active:
         _, _, item = heapq.heappop(active)
@@ -301,7 +391,18 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         )
         for day, pnl in sorted(daily_pnl.items())
     ]
-    daily_returns = [item.return_on_capital for item in daily_risk]
+    calendar_returns = [item.return_on_capital for item in daily_risk]
+    active_returns = [item.return_on_capital for item in daily_risk if item.trade_count > 0]
+    active_day_sharpe = _sharpe(active_returns, periods_per_year=config.periods_per_year)
+    calendar_day_sharpe = _sharpe(calendar_returns, periods_per_year=config.periods_per_year)
+    selected_returns = active_returns if config.sharpe_day_basis == "active" else calendar_returns
+    selected_sharpe = active_day_sharpe if config.sharpe_day_basis == "active" else calendar_day_sharpe
+    basis_label = (
+        "mark_to_market_equity_active_days"
+        if config.sharpe_day_basis == "active"
+        else "mark_to_market_equity_calendar_days"
+    )
+
     total_net = sum(item.net_pnl for item in simulated)
     max_margin_used = max((item.margin_used for item in simulated), default=0.0)
     max_concurrency = _max_concurrency([item.trade for item in simulated if not item.rejected])
@@ -316,10 +417,17 @@ def simulate_fixed_notional_portfolio(trades: list[Trade], config: PortfolioConf
         max_margin_used=max_margin_used,
         max_concurrency=max_concurrency,
         max_inventory=max_inventory,
-        daily_sharpe=_sharpe(daily_returns, periods_per_year=config.periods_per_year),
-        daily_autocorrelation=autocorrelation(daily_returns),
+        daily_sharpe=selected_sharpe,
+        daily_autocorrelation=_autocorrelation(selected_returns),
         calmar_like=total_net / abs(max_drawdown) if max_drawdown else 0.0,
         kill_switch_triggered=kill_switch,
+        risk_measurement_basis=basis_label,
+        active_day_sharpe=active_day_sharpe,
+        calendar_day_sharpe=calendar_day_sharpe,
+        active_trading_days=len(active_returns),
+        calendar_days=len(calendar_returns),
+        total_inventory_cost=total_inventory_cost,
+        min_mtm_equity=min_mtm_equity,
     )
 
 
@@ -533,6 +641,17 @@ def _sharpe(values: list[float], *, periods_per_year: float = 365.0) -> float:
     return mean / std * math.sqrt(periods_per_year) if std else 0.0
 
 
+def _autocorrelation(values: list[float], *, lag: int = 1) -> float:
+    if lag <= 0 or len(values) <= lag:
+        return 0.0
+    mean = sum(values) / len(values)
+    denominator = sum((value - mean) ** 2 for value in values)
+    if denominator == 0.0:
+        return 0.0
+    numerator = sum((values[index] - mean) * (values[index - lag] - mean) for index in range(lag, len(values)))
+    return numerator / denominator
+
+
 def _max_drawdown(values: list[float]) -> float:
     equity = 0.0
     peak = 0.0
@@ -566,9 +685,7 @@ def _read_numeric_column(path: Path, column: str) -> list[float]:
 
 
 def _is_numeric(value: str | None) -> bool:
-    if value is None:
-        return False
-    if value == "":
+    if value is None or value == "":
         return False
     try:
         float(value)

@@ -1,3 +1,5 @@
+import pytest
+
 from lob_forge.execution_sim import (
     FillObservation,
     LatencyAssumptions,
@@ -6,15 +8,15 @@ from lob_forge.execution_sim import (
     QueueAssumptions,
     RateLimiter,
     SignalEvent,
+    SignalUpdate,
     StatefulExecutionConfig,
     apply_order_constraints,
     calibrate_fill_probability,
-    simulate_stateful_execution,
     simulate_passive_limit_order,
+    simulate_stateful_execution,
     simulate_taker_latency_order,
     validate_simulated_vs_live_fills,
 )
-import pytest
 
 
 def test_order_constraints_round_and_reject_min_notional() -> None:
@@ -128,7 +130,13 @@ def test_passive_inventory_and_exit_require_actual_opposite_flow() -> None:
     exit_placement = MarketEvent(2, 100, 102, 10, 10)
     exit_trade = MarketEvent(3, 100, 102, 10, 10, trade_side="buy", trade_size=0.5, trade_price=102)
     empty = simulate_passive_limit_order(
-        [placement], side=1, price=99, quantity=1, constraints=constraints, queue=QueueAssumptions(0), maker_exit=False
+        [placement],
+        side=1,
+        price=99,
+        quantity=1,
+        constraints=constraints,
+        queue=QueueAssumptions(0, queue_ahead_mode="fixed"),
+        maker_exit=False,
     )
     assert empty.inventory_carry == 0
     filled = simulate_passive_limit_order(
@@ -137,7 +145,7 @@ def test_passive_inventory_and_exit_require_actual_opposite_flow() -> None:
         price=99,
         quantity=1,
         constraints=constraints,
-        queue=QueueAssumptions(0),
+        queue=QueueAssumptions(0, queue_ahead_mode="fixed"),
         maker_exit=False,
     )
     assert filled.inventory_carry == 1
@@ -147,7 +155,7 @@ def test_passive_inventory_and_exit_require_actual_opposite_flow() -> None:
         price=99,
         quantity=1,
         constraints=constraints,
-        queue=QueueAssumptions(0),
+        queue=QueueAssumptions(0, queue_ahead_mode="fixed"),
         require_trade_price=True,
     )
     assert exited.inventory_carry == 0.5 and exited.maker_exit_price == 102
@@ -198,7 +206,11 @@ def test_shared_external_queue_is_consumed_once_for_same_price_orders() -> None:
         SignalEvent(1, 1, 200, order_type="passive", limit_price=99),
     ]
     result = simulate_stateful_execution(
-        events, signals, config=StatefulExecutionConfig(1000, 500, 1, queue_ahead_size=5, require_trade_price=True)
+        events,
+        signals,
+        config=StatefulExecutionConfig(
+            1000, 500, 1, queue_ahead_size=5, queue_ahead_mode="fixed", require_trade_price=True
+        ),
     )
     assert result.final_inventory == 2
     assert len(result.fills) == 2
@@ -257,7 +269,9 @@ def test_passive_queue_supports_partial_fill_and_maker_exit() -> None:
         price=100.0,
         quantity=1.0,
         constraints=constraints,
-        queue=QueueAssumptions(queue_ahead_size=0.5, cancellation_rate_per_second=0.0, max_wait_ms=1000),
+        queue=QueueAssumptions(
+            queue_ahead_size=0.5, cancellation_rate_per_second=0.0, max_wait_ms=1000, queue_ahead_mode="fixed"
+        ),
     )
 
     assert fill.accepted
@@ -449,7 +463,9 @@ def test_stateful_execution_defaults_passive_order_to_same_side_best_quote() -> 
     result = simulate_stateful_execution(
         events,
         [signal],
-        config=StatefulExecutionConfig(initial_cash=1000.0, max_position_notional=500.0, max_leverage=1.0),
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0, max_position_notional=500.0, max_leverage=1.0, queue_ahead_mode="fixed"
+        ),
     )
 
     assert result.orders[0].limit_price == 99.0
@@ -495,6 +511,7 @@ def test_stateful_execution_does_not_fill_passive_order_from_same_timestamp_trad
             max_position_notional=500.0,
             max_leverage=1.0,
             max_order_age_ms=500,
+            queue_ahead_mode="fixed",
         ),
     )
 
@@ -541,6 +558,7 @@ def test_stateful_execution_does_not_backfill_passive_order_into_activation_even
             max_position_notional=500.0,
             max_leverage=1.0,
             max_order_age_ms=500,
+            queue_ahead_mode="fixed",
         ),
     )
 
@@ -594,6 +612,7 @@ def test_stateful_execution_revisits_passive_order_until_fill() -> None:
             max_leverage=1.0,
             max_order_age_ms=300,
             queue_ahead_size=0.5,
+            queue_ahead_mode="fixed",
         ),
     )
 
@@ -630,6 +649,7 @@ def test_stateful_execution_does_not_apply_future_passive_fill_to_earlier_signal
             max_position_notional=500.0,
             max_leverage=1.0,
             max_order_age_ms=500,
+            queue_ahead_mode="fixed",
         ),
     )
 
@@ -684,6 +704,7 @@ def test_stateful_execution_records_passive_position_at_fill_timestamp() -> None
             max_position_notional=500.0,
             max_leverage=1.0,
             max_order_age_ms=500,
+            queue_ahead_mode="fixed",
         ),
     )
 
@@ -870,6 +891,7 @@ def test_stateful_execution_sizes_same_side_signal_against_pending_passive_expos
             max_position_notional=500.0,
             max_leverage=1.0,
             max_order_age_ms=500,
+            queue_ahead_mode="fixed",
         ),
     )
 
@@ -961,3 +983,268 @@ def test_stateful_execution_consumes_passive_trade_flow_once_across_orders() -> 
 
     assert sum(fill.quantity for fill in result.fills if fill.liquidity == "maker") == 1.0
     assert len([fill for fill in result.fills if fill.liquidity == "maker"]) == 1
+
+
+def test_stateful_cancel_replace_reacts_to_live_signal_decay_and_adverse_flip() -> None:
+    events = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=1.0, ask_size=1.0),
+        MarketEvent(1100, bid=100.0, ask=100.2, bid_size=1.0, ask_size=1.0),
+        MarketEvent(1200, bid=100.0, ask=100.2, bid_size=1.0, ask_size=1.0, trade_side="sell", trade_size=5.0, trade_price=100.0),
+    ]
+    signal = SignalEvent(
+        1000,
+        target_side=1,
+        target_notional=100.0,
+        order_type="passive",
+        limit_price=100.0,
+        signal_id="alpha-bid",
+        predicted_edge_bps=2.5,
+    )
+    # Signal decays below threshold (0.2 < 0.5) via SignalUpdate.
+    decayed = simulate_stateful_execution(
+        events,
+        [signal],
+        signal_updates=[SignalUpdate(timestamp_ms=1100, predicted_edge_bps=0.2)],
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            max_order_age_ms=500,
+            cancel_replace_edge_bps=0.5,
+            cancel_latency_ms=0,
+        ),
+    )
+    assert decayed.orders[0].status == "canceled"
+    assert decayed.orders[0].reason == "signal_decay_cancel_replace"
+    assert decayed.fills == []
+
+    # Adverse flip (+2.5 -> -3.0 bps): previously broken by abs(-3.0) >= 0.5!
+    flipped = simulate_stateful_execution(
+        events,
+        [signal],
+        signal_updates=[SignalUpdate(timestamp_ms=1100, predicted_edge_bps=-3.0)],
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            max_order_age_ms=500,
+            cancel_replace_edge_bps=0.5,
+            cancel_latency_ms=0,
+        ),
+    )
+    assert flipped.orders[0].status == "canceled"
+    assert flipped.orders[0].reason == "signal_decay_cancel_replace"
+    assert flipped.fills == []
+
+
+def test_stateful_cancel_latency_allows_adverse_fill_during_flight_window() -> None:
+    events = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=0.0, ask_size=1.0),
+        MarketEvent(1100, bid=100.0, ask=100.2, bid_size=0.0, ask_size=1.0),
+        # Trade arrives at 1120 while cancel sent at 1100 with 50ms latency arrives at 1150.
+        MarketEvent(1120, bid=100.0, ask=100.2, bid_size=0.0, ask_size=1.0, trade_side="sell", trade_size=2.0, trade_price=100.0),
+        MarketEvent(1160, bid=99.5, ask=99.7, bid_size=1.0, ask_size=1.0),
+    ]
+    signal = SignalEvent(
+        1000,
+        target_side=1,
+        target_notional=100.0,
+        order_type="passive",
+        limit_price=100.0,
+        predicted_edge_bps=2.0,
+    )
+    updates = [SignalUpdate(timestamp_ms=1100, predicted_edge_bps=-2.0)]
+
+    slow_cancel = simulate_stateful_execution(
+        events,
+        [signal],
+        signal_updates=updates,
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            max_order_age_ms=500,
+            cancel_replace_edge_bps=0.5,
+            cancel_latency_ms=50,
+        ),
+    )
+    assert len(slow_cancel.fills) == 1
+    assert slow_cancel.fills[0].fill_time_ms == 1120
+
+    fast_cancel = simulate_stateful_execution(
+        events,
+        [signal],
+        signal_updates=updates,
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            max_order_age_ms=500,
+            cancel_replace_edge_bps=0.5,
+            cancel_latency_ms=10,
+        ),
+    )
+    assert fast_cancel.fills == []
+    assert fast_cancel.orders[0].status == "canceled"
+    assert fast_cancel.orders[0].reason == "signal_decay_cancel_replace"
+
+
+def test_stateful_cancel_replace_works_via_market_event_predicted_edge() -> None:
+    events = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=1.0, ask_size=1.0, predicted_edge_bps=2.0),
+        MarketEvent(1050, bid=100.0, ask=100.2, bid_size=1.0, ask_size=1.0, predicted_edge_bps=-1.5),
+        MarketEvent(1100, bid=100.0, ask=100.2, bid_size=1.0, ask_size=1.0, trade_side="sell", trade_size=5.0, trade_price=100.0),
+    ]
+    signal = SignalEvent(
+        1000, target_side=1, target_notional=100.0, order_type="passive", limit_price=100.0, predicted_edge_bps=2.0
+    )
+    result = simulate_stateful_execution(
+        events,
+        [signal],
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            max_order_age_ms=500,
+            cancel_replace_edge_bps=0.5,
+            cancel_latency_ms=20,
+        ),
+    )
+    assert result.fills == []
+    assert result.orders[0].status == "canceled"
+    assert result.orders[0].reason == "signal_decay_cancel_replace"
+
+
+def test_book_depth_queue_init_and_fraction_scaling() -> None:
+    events = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=4.0, ask_size=4.0),
+        MarketEvent(1100, bid=100.0, ask=100.2, bid_size=4.0, ask_size=4.0, trade_side="sell", trade_size=3.0, trade_price=100.0),
+    ]
+    signal = SignalEvent(1000, target_side=1, target_notional=100.0, order_type="passive", limit_price=100.0)
+
+    # Default book_depth (fraction=1.0): queue_ahead=4.0 -> trade of 3.0 does NOT fill yet.
+    back_of_queue = simulate_stateful_execution(
+        events,
+        [signal],
+        config=StatefulExecutionConfig(initial_cash=1000.0, max_position_notional=500.0, max_leverage=1.0),
+    )
+    assert back_of_queue.fills == []
+
+    # queue_ahead_fraction=0.5: queue_ahead=2.0 -> trade of 3.0 fills 1.0!
+    mid_queue = simulate_stateful_execution(
+        events,
+        [signal],
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            queue_ahead_fraction=0.5,
+        ),
+    )
+    assert len(mid_queue.fills) == 1
+    assert pytest.approx(mid_queue.fills[0].quantity, abs=1e-9) == 1.0 / 1.001
+
+
+def test_queue_evolves_proportionally_on_non_trade_cancellations() -> None:
+    events = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=10.0, ask_size=10.0),
+        # Displayed bid_size drops from 10 to 2 with NO trade (80% canceled).
+        MarketEvent(1100, bid=100.0, ask=100.2, bid_size=2.0, ask_size=10.0),
+        # Sell trade of 3.0 arrives at 100.0:
+        # - cancel_ahead_fraction=1.0 -> queue_ahead=2.0 -> fills 1.0
+        # - cancel_ahead_fraction=0.5 -> queue_ahead=6.0 -> fills 0.0
+        MarketEvent(1200, bid=100.0, ask=100.2, bid_size=2.0, ask_size=10.0, trade_side="sell", trade_size=3.0, trade_price=100.0),
+    ]
+    signal = SignalEvent(1000, target_side=1, target_notional=100.0, order_type="passive", limit_price=100.0)
+
+    pro_rata = simulate_stateful_execution(
+        events,
+        [signal],
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            cancel_ahead_fraction=1.0,
+        ),
+    )
+    conservative = simulate_stateful_execution(
+        events,
+        [signal],
+        config=StatefulExecutionConfig(
+            initial_cash=1000.0,
+            max_position_notional=500.0,
+            max_leverage=1.0,
+            cancel_ahead_fraction=0.5,
+        ),
+    )
+    assert len(pro_rata.fills) == 1
+    assert conservative.fills == []
+
+
+def test_trade_through_and_opposite_touch_cross_guarantee_passive_fill() -> None:
+    # Even with huge queue_ahead=100, trading strictly through our resting bid guarantees full fill.
+    events_trade_through = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=100.0, ask_size=100.0),
+        MarketEvent(1100, bid=99.8, ask=100.1, bid_size=100.0, ask_size=100.0, trade_side="sell", trade_size=0.1, trade_price=99.9),
+    ]
+    signal = SignalEvent(1000, target_side=1, target_notional=100.0, order_type="passive", limit_price=100.0)
+    res_tt = simulate_stateful_execution(
+        events_trade_through,
+        [signal],
+        config=StatefulExecutionConfig(initial_cash=1000.0, max_position_notional=500.0, max_leverage=1.0),
+    )
+    assert res_tt.orders[0].status == "filled"
+    assert len(res_tt.fills) == 1
+    assert res_tt.fills[0].avg_price == 100.0
+
+    # Opposite touch crossing (ask <= resting bid) with zero trade also guarantees full fill.
+    events_cross = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=100.0, ask_size=100.0),
+        MarketEvent(1100, bid=99.8, ask=100.0, bid_size=100.0, ask_size=100.0),
+    ]
+    res_cross = simulate_stateful_execution(
+        events_cross,
+        [signal],
+        config=StatefulExecutionConfig(initial_cash=1000.0, max_position_notional=500.0, max_leverage=1.0),
+    )
+    assert res_cross.orders[0].status == "filled"
+    assert len(res_cross.fills) == 1
+    assert res_cross.fills[0].avg_price == 100.0
+
+
+def test_passive_limit_order_adverse_flip_and_cancel_latency() -> None:
+    events = [
+        MarketEvent(1000, bid=100.0, ask=100.2, bid_size=0.0, ask_size=2.0),
+        MarketEvent(1050, bid=100.0, ask=100.2, bid_size=0.0, ask_size=2.0),
+        MarketEvent(1070, bid=100.0, ask=100.2, bid_size=0.0, ask_size=2.0, trade_side="sell", trade_size=1.0, trade_price=100.0),
+        MarketEvent(1120, bid=100.0, ask=100.2, bid_size=0.0, ask_size=2.0),
+    ]
+    constraints = OrderConstraints(tick_size=0.1, lot_size=0.01, min_quantity=0.01, min_notional=1.0)
+    # Signal flips adverse at t=1050 (+2.0 -> -3.0); with cancel_latency_ms=0 it cancels at 1050.
+    canceled = simulate_passive_limit_order(
+        events,
+        side=1,
+        price=100.0,
+        quantity=1.0,
+        constraints=constraints,
+        queue=QueueAssumptions(cancel_replace_edge_bps=0.5, cancel_latency_ms=0),
+        signal_edges_bps=[2.0, -3.0, -3.0, -3.0],
+        maker_exit=False,
+    )
+    assert canceled.canceled
+    assert canceled.filled_size == 0.0
+
+    # With cancel_latency_ms=50, cancel arrives at 1100 so trade at 1070 fills during cancel flight!
+    picked_off = simulate_passive_limit_order(
+        events,
+        side=1,
+        price=100.0,
+        quantity=1.0,
+        constraints=constraints,
+        queue=QueueAssumptions(cancel_replace_edge_bps=0.5, cancel_latency_ms=50),
+        signal_edges_bps=[2.0, -3.0, -3.0, -3.0],
+        maker_exit=False,
+    )
+    assert not picked_off.canceled
+    assert picked_off.filled_size == 1.0
+    assert picked_off.fill_time_ms == 1070

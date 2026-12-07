@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_EVEN
 import math
+from dataclasses import dataclass, field, replace
+from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class MarketEvent:
     trade_flow_kind: str = "quote_proxy"
     aggregate_buy_size: float = 0.0
     aggregate_sell_size: float = 0.0
+    predicted_edge_bps: float | None = None
 
     @property
     def mid(self) -> float:
@@ -51,10 +52,14 @@ class LatencyAssumptions:
 
 @dataclass(frozen=True)
 class QueueAssumptions:
-    queue_ahead_size: float
+    queue_ahead_size: float = 0.0
     cancellation_rate_per_second: float = 0.0
     max_wait_ms: int = 1000
     cancel_replace_edge_bps: float | None = None
+    queue_ahead_mode: str = "book_depth"
+    queue_ahead_fraction: float = 1.0
+    cancel_ahead_fraction: float = 0.5
+    cancel_latency_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,22 @@ class SignalEvent:
 
 
 @dataclass(frozen=True)
+class SignalUpdate:
+    """Live signal update for resting passive orders.
+
+    When ``side_aligned`` is False (default), ``predicted_edge_bps`` is treated
+    as a directional market alpha forecast (positive favors buy orders,
+    negative favors sell orders). When ``side_aligned`` is True, it is already
+    oriented in the order's side (positive favorable, negative adverse).
+    """
+
+    timestamp_ms: int
+    predicted_edge_bps: float
+    signal_id: str | None = None
+    side_aligned: bool = False
+
+
+@dataclass(frozen=True)
 class StatefulExecutionConfig:
     initial_cash: float
     max_position_notional: float
@@ -149,6 +170,10 @@ class StatefulExecutionConfig:
     cancellation_rate_per_second: float = 0.0
     cancel_replace_edge_bps: float | None = None
     require_trade_price: bool = False
+    queue_ahead_mode: str = "book_depth"
+    queue_ahead_fraction: float = 1.0
+    cancel_ahead_fraction: float = 0.5
+    cancel_latency_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +245,10 @@ class _PendingPassiveOrder:
     activation_time_ms: int
     expiry_time_ms: int
     last_update_ms: int
+    current_edge_bps: float
+    last_displayed_size: float | None = None
+    cancel_effective_time_ms: int | None = None
+    cancel_pending_reason: str = ""
     canceled: bool = False
 
 
@@ -283,6 +312,7 @@ def simulate_stateful_execution(
     signals: list[SignalEvent],
     *,
     config: StatefulExecutionConfig,
+    signal_updates: list[SignalUpdate] | None = None,
 ) -> StatefulSimulationResult:
     if not all(
         math.isfinite(value)
@@ -295,6 +325,8 @@ def simulate_stateful_execution(
             config.slippage_bps,
             config.queue_ahead_size,
             config.cancellation_rate_per_second,
+            config.queue_ahead_fraction,
+            config.cancel_ahead_fraction,
         )
     ):
         raise ValueError("execution config numeric values must be finite")
@@ -306,6 +338,16 @@ def simulate_stateful_execution(
         raise ValueError("position and leverage limits must be non-negative/positive")
     if config.latency_ms < 0 or config.max_order_age_ms < 0:
         raise ValueError("latency_ms and max_order_age_ms must be non-negative")
+    if config.cancel_latency_ms is not None and config.cancel_latency_ms < 0:
+        raise ValueError("cancel_latency_ms must be non-negative")
+    if config.queue_ahead_mode not in {"book_depth", "fixed"}:
+        raise ValueError("queue_ahead_mode must be 'book_depth' or 'fixed'")
+    if not 0.0 <= config.queue_ahead_fraction <= 1.0:
+        raise ValueError("queue_ahead_fraction must be between 0 and 1")
+    if not 0.0 <= config.cancel_ahead_fraction <= 1.0:
+        raise ValueError("cancel_ahead_fraction must be between 0 and 1")
+    if config.cancel_replace_edge_bps is not None and not math.isfinite(config.cancel_replace_edge_bps):
+        raise ValueError("cancel_replace_edge_bps must be finite")
     if not events:
         raise ValueError("events cannot be empty")
 
@@ -315,6 +357,13 @@ def simulate_stateful_execution(
     )
     for _, signal in ordered_signals:
         _validate_signal(signal)
+
+    ordered_updates: list[SignalUpdate] = sorted(signal_updates or [], key=lambda item: item.timestamp_ms)
+    for update in ordered_updates:
+        if not math.isfinite(update.predicted_edge_bps):
+            raise ValueError("signal update predicted_edge_bps must be finite")
+
+    effective_cancel_latency_ms = config.latency_ms if config.cancel_latency_ms is None else config.cancel_latency_ms
 
     orders: list[OrderLedgerRow] = []
     fills: list[FillLedgerRow] = []
@@ -329,6 +378,7 @@ def simulate_stateful_execution(
     constraints = _effective_order_constraints(config)
     pending: list[_PendingPassiveOrder] = []
     next_signal_index = 0
+    next_update_index = 0
     last_event = ordered_events[-1]
 
     for event in ordered_events:
@@ -338,6 +388,38 @@ def simulate_stateful_execution(
             if event.timestamp_ms > order.expiry_time_ms:
                 _replace_order_status(orders, order.row_index, "expired", "max_order_age_ms")
                 pending.remove(order)
+
+        # Apply live signal updates arriving up to event.timestamp_ms (with cancel latency).
+        while next_update_index < len(ordered_updates) and ordered_updates[next_update_index].timestamp_ms <= event.timestamp_ms:
+            update = ordered_updates[next_update_index]
+            next_update_index += 1
+            for order in pending:
+                if update.signal_id is not None and order.signal.signal_id != update.signal_id:
+                    continue
+                aligned_edge = update.predicted_edge_bps if update.side_aligned else order.side * update.predicted_edge_bps
+                order.current_edge_bps = aligned_edge
+                if config.cancel_replace_edge_bps is not None and aligned_edge < config.cancel_replace_edge_bps:
+                    _schedule_order_cancel(
+                        order,
+                        effective_time_ms=update.timestamp_ms + effective_cancel_latency_ms,
+                        reason="signal_decay_cancel_replace",
+                    )
+
+        # Also support live directional alpha embedded on MarketEvent.
+        if event.predicted_edge_bps is not None:
+            for order in pending:
+                aligned_edge = order.side * event.predicted_edge_bps
+                order.current_edge_bps = aligned_edge
+                if config.cancel_replace_edge_bps is not None and aligned_edge < config.cancel_replace_edge_bps:
+                    _schedule_order_cancel(
+                        order,
+                        effective_time_ms=event.timestamp_ms + effective_cancel_latency_ms,
+                        reason="signal_decay_cancel_replace",
+                    )
+
+        # Execute cancels that have completed their latency flight by event.timestamp_ms.
+        _apply_due_cancels(pending, orders, event.timestamp_ms)
+
         cash, inventory, avg_entry_price, realized_pnl, turnover, kill_switch = _refresh_kill_switch(
             event,
             cash,
@@ -385,6 +467,22 @@ def simulate_stateful_execution(
                 inventory=inventory,
                 target_inventory=target_inventory,
             )
+            # Propagate updated signal edge to surviving same-side resting orders.
+            if signal.target_side != 0:
+                for resting in pending:
+                    if resting.side == signal.target_side:
+                        resting.current_edge_bps = signal.predicted_edge_bps
+                        if (
+                            config.cancel_replace_edge_bps is not None
+                            and resting.current_edge_bps < config.cancel_replace_edge_bps
+                        ):
+                            _schedule_order_cancel(
+                                resting,
+                                effective_time_ms=signal.decision_time_ms + effective_cancel_latency_ms,
+                                reason="signal_decay_cancel_replace",
+                            )
+                _apply_due_cancels(pending, orders, event.timestamp_ms)
+
             pending_inventory = _pending_inventory(pending)
             delta_qty = target_inventory - inventory - pending_inventory
             side = 1 if delta_qty > 0 else -1 if delta_qty < 0 else 0
@@ -548,27 +646,44 @@ def simulate_stateful_execution(
                     ordered_signals[next_signal_index:] = remaining_signals
                 continue
 
+            initial_displayed = _observed_displayed_size(book, side=side, price=check.price)
+            initial_queue_ahead = _initial_queue_ahead(
+                displayed_size=initial_displayed,
+                mode=config.queue_ahead_mode,
+                fraction=config.queue_ahead_fraction,
+                fixed_size=config.queue_ahead_size,
+            )
             order_row = replace(
                 _order_row(order_id, signal, submit_time, side, requested_qty, "open", ""),
                 limit_price=check.price,
             )
             orders.append(order_row)
-            pending.append(
-                _PendingPassiveOrder(
-                    row_index=len(orders) - 1,
-                    order_id=order_id,
-                    signal=signal,
-                    side=side,
-                    price=check.price,
-                    requested_quantity=requested_qty,
-                    remaining_quantity=requested_qty,
-                    queue_ahead=max(0.0, config.queue_ahead_size),
-                    submit_time_ms=submit_time,
-                    activation_time_ms=event.timestamp_ms,
-                    expiry_time_ms=submit_time + config.max_order_age_ms,
-                    last_update_ms=event.timestamp_ms,
-                )
+            new_pending = _PendingPassiveOrder(
+                row_index=len(orders) - 1,
+                order_id=order_id,
+                signal=signal,
+                side=side,
+                price=check.price,
+                requested_quantity=requested_qty,
+                remaining_quantity=requested_qty,
+                queue_ahead=initial_queue_ahead,
+                submit_time_ms=submit_time,
+                activation_time_ms=event.timestamp_ms,
+                expiry_time_ms=submit_time + config.max_order_age_ms,
+                last_update_ms=event.timestamp_ms,
+                current_edge_bps=signal.predicted_edge_bps,
+                last_displayed_size=initial_displayed,
             )
+            if (
+                config.cancel_replace_edge_bps is not None
+                and new_pending.current_edge_bps < config.cancel_replace_edge_bps
+            ):
+                _schedule_order_cancel(
+                    new_pending,
+                    effective_time_ms=signal.decision_time_ms + effective_cancel_latency_ms,
+                    reason="signal_decay_cancel_replace",
+                )
+            pending.append(new_pending)
 
         remaining_trade_size = max(0.0, event.trade_size)
         for order in sorted(pending, key=lambda item: (item.side, -item.side * item.price, item.submit_time_ms)):
@@ -580,29 +695,64 @@ def simulate_stateful_execution(
                 _replace_order_status(orders, order.row_index, "expired", "max_order_age_ms")
                 pending.remove(order)
                 continue
+            if order.cancel_effective_time_ms is not None and event.timestamp_ms >= order.cancel_effective_time_ms:
+                order.canceled = True
+                _replace_order_status(
+                    orders,
+                    order.row_index,
+                    "canceled",
+                    order.cancel_pending_reason or "signal_decay_cancel_replace",
+                )
+                pending.remove(order)
+                continue
             elapsed = max(0, event.timestamp_ms - order.last_update_ms)
             order.last_update_ms = event.timestamp_ms
             order.queue_ahead = max(0.0, order.queue_ahead - config.cancellation_rate_per_second * elapsed / 1000.0)
-            if (
-                config.cancel_replace_edge_bps is not None
-                and abs(order.signal.predicted_edge_bps) < config.cancel_replace_edge_bps
-            ):
-                _replace_order_status(orders, order.row_index, "canceled", "signal_decay_cancel_replace")
-                pending.remove(order)
-                continue
             # A signal processed on this market event uses this event's book to
             # establish its resting price. It therefore cannot also consume
             # trade flow from the same event, even when its nominal network
             # submit time fell between two market events.
             if order.activation_time_ms >= event.timestamp_ms:
                 continue
-            if remaining_trade_size <= 0.0 or not _event_hits_passive_order(
-                event, side=order.side, price=order.price, require_trade_price=config.require_trade_price
-            ):
+
+            trade_through = _event_trades_through_passive_order(
+                event,
+                side=order.side,
+                price=order.price,
+                require_trade_price=config.require_trade_price,
+            )
+            book_crossed = _event_book_crosses_passive_order(event, side=order.side, price=order.price)
+            direct_hit = remaining_trade_size > 0.0 and _event_hits_passive_order(
+                event,
+                side=order.side,
+                price=order.price,
+                require_trade_price=config.require_trade_price,
+            )
+
+            # Update FIFO queue position from displayed depth cancellations (without double-counting trades).
+            if not trade_through and not book_crossed:
+                current_obs = _observed_displayed_size(book, side=order.side, price=order.price)
+                if _book_level_emptied_by_touch_move(event, side=order.side, price=order.price):
+                    order.queue_ahead = 0.0
+                elif (
+                    current_obs is not None
+                    and order.last_displayed_size is not None
+                    and order.last_displayed_size > 1e-12
+                ):
+                    trade_at_level = remaining_trade_size if direct_hit else 0.0
+                    non_trade_drop = max(0.0, (order.last_displayed_size - current_obs) - trade_at_level)
+                    if non_trade_drop > 0.0:
+                        drop_ratio = min(1.0, non_trade_drop / order.last_displayed_size)
+                        order.queue_ahead = max(
+                            0.0,
+                            order.queue_ahead * (1.0 - config.cancel_ahead_fraction * drop_ratio),
+                        )
+                if current_obs is not None:
+                    order.last_displayed_size = current_obs
+
+            if not (trade_through or book_crossed or direct_hit):
                 continue
 
-            queue_before = order.queue_ahead
-            remaining_before = order.remaining_quantity
             projected_inventory = inventory + _pending_inventory(pending)
             projected_equity = (
                 cash + inventory * event.mid - _pending_cost_reserve(pending, event.mid, config.maker_fee_bps)
@@ -615,28 +765,42 @@ def simulate_stateful_execution(
                 _replace_order_status(orders, order.row_index, "canceled", "risk_limit_before_fill")
                 pending.remove(order)
                 continue
-            order.queue_ahead, order.remaining_quantity, fill_qty = _consume_queue(
-                order.queue_ahead,
-                order.remaining_quantity,
-                remaining_trade_size,
-            )
-            consumed_trade = min(
-                remaining_trade_size, queue_before + remaining_before - order.queue_ahead - order.remaining_quantity
-            )
-            # External volume ahead at a common price is shared. Consume it
-            # once, while own orders retain price/time priority via remaining
-            # aggressive volume; otherwise every child gets a duplicate queue.
-            external_consumed = queue_before - order.queue_ahead
-            if external_consumed > 0:
-                for later in pending:
-                    if (
-                        later is not order
-                        and later.side == order.side
-                        and later.price == order.price
-                        and later.submit_time_ms >= order.submit_time_ms
-                    ):
-                        later.queue_ahead = max(0.0, later.queue_ahead - external_consumed)
-            remaining_trade_size = max(0.0, remaining_trade_size - consumed_trade)
+
+            queue_before = order.queue_ahead
+            remaining_before = order.remaining_quantity
+            if trade_through or book_crossed:
+                order.queue_ahead = 0.0
+                fill_qty = order.remaining_quantity
+                order.remaining_quantity = 0.0
+                consumed_trade = min(remaining_trade_size, queue_before + fill_qty) if direct_hit else 0.0
+                remaining_trade_size = max(0.0, remaining_trade_size - consumed_trade)
+                available_qty = max(consumed_trade, fill_qty)
+            else:
+                order.queue_ahead, order.remaining_quantity, fill_qty = _consume_queue(
+                    order.queue_ahead,
+                    order.remaining_quantity,
+                    remaining_trade_size,
+                )
+                consumed_trade = min(
+                    remaining_trade_size,
+                    queue_before + remaining_before - order.queue_ahead - order.remaining_quantity,
+                )
+                # External volume ahead at a common price is shared. Consume it
+                # once, while own orders retain price/time priority via remaining
+                # aggressive volume; otherwise every child gets a duplicate queue.
+                external_consumed = queue_before - order.queue_ahead
+                if external_consumed > 0:
+                    for later in pending:
+                        if (
+                            later is not order
+                            and later.side == order.side
+                            and later.price == order.price
+                            and later.submit_time_ms >= order.submit_time_ms
+                        ):
+                            later.queue_ahead = max(0.0, later.queue_ahead - external_consumed)
+                remaining_trade_size = max(0.0, remaining_trade_size - consumed_trade)
+                available_qty = consumed_trade
+
             if fill_qty <= 0.0:
                 continue
 
@@ -661,7 +825,7 @@ def simulate_stateful_execution(
                     avg_price=order.price,
                     fee=fee,
                     liquidity="maker",
-                    available_quantity=consumed_trade,
+                    available_quantity=available_qty,
                     partial=order.remaining_quantity > 1e-12,
                 )
             )
@@ -803,15 +967,25 @@ def simulate_passive_limit_order(
     constraints: OrderConstraints,
     queue: QueueAssumptions,
     signal_edges_bps: list[float] | None = None,
+    signal_edges_are_directional: bool = False,
     maker_exit: bool = True,
     require_trade_price: bool = False,
 ) -> PassiveFill:
     if (
         not math.isfinite(queue.queue_ahead_size)
         or not math.isfinite(queue.cancellation_rate_per_second)
-        or min(queue.queue_ahead_size, queue.cancellation_rate_per_second, queue.max_wait_ms) < 0
+        or not math.isfinite(queue.queue_ahead_fraction)
+        or not math.isfinite(queue.cancel_ahead_fraction)
+        or min(queue.queue_ahead_size, queue.cancellation_rate_per_second, queue.max_wait_ms, queue.cancel_latency_ms)
+        < 0
     ):
         raise ValueError("queue assumptions must be finite and non-negative")
+    if queue.queue_ahead_mode not in {"book_depth", "fixed"}:
+        raise ValueError("queue_ahead_mode must be 'book_depth' or 'fixed'")
+    if not 0.0 <= queue.queue_ahead_fraction <= 1.0:
+        raise ValueError("queue_ahead_fraction must be between 0 and 1")
+    if not 0.0 <= queue.cancel_ahead_fraction <= 1.0:
+        raise ValueError("cancel_ahead_fraction must be between 0 and 1")
     if signal_edges_bps is not None and not signal_edges_bps:
         raise ValueError("signal_edges_bps must not be empty")
     if any(events[i].timestamp_ms > events[i + 1].timestamp_ms for i in range(len(events) - 1)):
@@ -823,10 +997,11 @@ def simulate_passive_limit_order(
         return PassiveFill(False, 0.0, None, False, True, "rejected", None, 0.0, 0, check.rejection_reason)
     if not events:
         return PassiveFill(True, 0.0, None, False, True, "no_market_event", None, 0.0, 0)
+    placement_book = _EventLiquidity.from_event(events[0])
     if _post_only_would_cross(
         side=side,
         price=check.price,
-        opposite_price=_EventLiquidity.from_event(events[0]).best_price(side),
+        opposite_price=placement_book.best_price(side),
     ):
         return PassiveFill(
             False,
@@ -841,7 +1016,13 @@ def simulate_passive_limit_order(
             "post_only_would_cross",
         )
 
-    queue_ahead = max(0.0, queue.queue_ahead_size)
+    last_displayed_size = _observed_displayed_size(placement_book, side=side, price=check.price)
+    queue_ahead = _initial_queue_ahead(
+        displayed_size=last_displayed_size,
+        mode=queue.queue_ahead_mode,
+        fraction=queue.queue_ahead_fraction,
+        fixed_size=queue.queue_ahead_size,
+    )
     remaining = check.quantity
     filled = 0.0
     notional = 0.0
@@ -849,6 +1030,7 @@ def simulate_passive_limit_order(
     previous_time = start_time
     canceled = False
     cancel_reason = ""
+    cancel_effective_time_ms: int | None = None
     events_seen = 0
     fill_time_ms: int | None = None
 
@@ -861,23 +1043,68 @@ def simulate_passive_limit_order(
             canceled = True
             cancel_reason = "max_wait_ms"
             break
-        if signal_edges_bps is not None and queue.cancel_replace_edge_bps is not None:
-            edge = signal_edges_bps[min(index, len(signal_edges_bps) - 1)]
-            if abs(edge) < queue.cancel_replace_edge_bps:
-                canceled = True
-                cancel_reason = "signal_decay_cancel_replace"
-                break
+
+        if queue.cancel_replace_edge_bps is not None:
+            raw_edge: float | None = None
+            if signal_edges_bps is not None:
+                raw_edge = signal_edges_bps[min(index, len(signal_edges_bps) - 1)]
+                aligned_edge = side * raw_edge if signal_edges_are_directional else raw_edge
+            elif event.predicted_edge_bps is not None:
+                aligned_edge = side * event.predicted_edge_bps
+                raw_edge = event.predicted_edge_bps
+            else:
+                aligned_edge = 0.0
+            if raw_edge is not None and aligned_edge < queue.cancel_replace_edge_bps:
+                candidate_cancel_ts = event.timestamp_ms + queue.cancel_latency_ms
+                if cancel_effective_time_ms is None or candidate_cancel_ts < cancel_effective_time_ms:
+                    cancel_effective_time_ms = candidate_cancel_ts
+
+        if cancel_effective_time_ms is not None and event.timestamp_ms >= cancel_effective_time_ms:
+            canceled = True
+            cancel_reason = "signal_decay_cancel_replace"
+            break
+
         # The first event is the placement snapshot, so its trade flow is not causally available.
-        if event.timestamp_ms > start_time and _event_hits_passive_order(
+        if event.timestamp_ms <= start_time:
+            continue
+
+        book = _EventLiquidity.from_event(event)
+        trade_through = _event_trades_through_passive_order(
             event, side=side, price=check.price, require_trade_price=require_trade_price
-        ):
+        )
+        book_crossed = _event_book_crosses_passive_order(event, side=side, price=check.price)
+        direct_hit = event.trade_size > 0.0 and _event_hits_passive_order(
+            event, side=side, price=check.price, require_trade_price=require_trade_price
+        )
+
+        if not trade_through and not book_crossed:
+            current_obs = _observed_displayed_size(book, side=side, price=check.price)
+            if _book_level_emptied_by_touch_move(event, side=side, price=check.price):
+                queue_ahead = 0.0
+            elif current_obs is not None and last_displayed_size is not None and last_displayed_size > 1e-12:
+                trade_at_level = event.trade_size if direct_hit else 0.0
+                non_trade_drop = max(0.0, (last_displayed_size - current_obs) - trade_at_level)
+                if non_trade_drop > 0.0:
+                    drop_ratio = min(1.0, non_trade_drop / last_displayed_size)
+                    queue_ahead = max(0.0, queue_ahead * (1.0 - queue.cancel_ahead_fraction * drop_ratio))
+            if current_obs is not None:
+                last_displayed_size = current_obs
+
+        if trade_through or book_crossed:
+            queue_ahead = 0.0
+            filled_now = remaining
+            remaining = 0.0
+        elif direct_hit:
             queue_ahead, remaining, filled_now = _consume_queue(queue_ahead, remaining, event.trade_size)
+        else:
+            filled_now = 0.0
+
+        if filled_now > 0.0:
             filled += filled_now
             notional += filled_now * check.price
-            if filled_now > 0.0:
-                fill_time_ms = event.timestamp_ms
-            if remaining <= 0.0:
-                break
+            fill_time_ms = event.timestamp_ms
+        if remaining <= 1e-12:
+            break
 
     avg_price = notional / filled if filled else None
     maker_exit_price = None
@@ -950,7 +1177,7 @@ def validate_simulated_vs_live_fills(
     live_fills = 0
     mismatches = 0
     relative_errors: list[float] = []
-    for (sim_price, sim_size), (live_price, live_size) in zip(simulated, live):
+    for (sim_price, sim_size), (live_price, live_size) in zip(simulated, live, strict=True):
         if any(price is not None and (not math.isfinite(price) or price <= 0) for price in (sim_price, live_price)):
             raise ValueError("fill prices must be finite and positive")
         if any(not math.isfinite(size) or size < 0 for size in (sim_size, live_size)):
@@ -977,6 +1204,88 @@ def validate_simulated_vs_live_fills(
         paired_fills=len(price_errors),
         mean_relative_size_error=sum(relative_errors) / len(relative_errors),
     )
+
+
+def _schedule_order_cancel(order: _PendingPassiveOrder, *, effective_time_ms: int, reason: str) -> None:
+    if order.cancel_effective_time_ms is None or effective_time_ms < order.cancel_effective_time_ms:
+        order.cancel_effective_time_ms = effective_time_ms
+        order.cancel_pending_reason = reason
+
+
+def _apply_due_cancels(
+    pending: list[_PendingPassiveOrder],
+    orders: list[OrderLedgerRow],
+    timestamp_ms: int,
+) -> None:
+    for order in list(pending):
+        if order.cancel_effective_time_ms is not None and timestamp_ms >= order.cancel_effective_time_ms:
+            if not order.canceled:
+                order.canceled = True
+                _replace_order_status(
+                    orders,
+                    order.row_index,
+                    "canceled",
+                    order.cancel_pending_reason or "signal_decay_cancel_replace",
+                )
+            pending.remove(order)
+
+
+def _observed_displayed_size(book: _EventLiquidity, *, side: int, price: float) -> float | None:
+    levels = book.bid_levels if side == 1 else book.ask_levels
+    if not levels:
+        return None
+    for level_price, level_size in levels:
+        if math.isclose(level_price, price, rel_tol=0.0, abs_tol=1e-12):
+            return max(0.0, level_size)
+    best_price = levels[0][0]
+    if (side == 1 and price > best_price + 1e-12) or (side == -1 and price < best_price - 1e-12):
+        # Strictly inside the spread (improving touch): no external resting depth at this price.
+        return 0.0
+    if len(levels) > 1:
+        worst_price = levels[-1][0]
+        if (side == 1 and price > worst_price + 1e-12) or (side == -1 and price < worst_price - 1e-12):
+            return 0.0
+    # Deeper than observed L1/L2 depth window -> not observable in this snapshot.
+    return None
+
+
+def _initial_queue_ahead(
+    *,
+    displayed_size: float | None,
+    mode: str,
+    fraction: float,
+    fixed_size: float,
+) -> float:
+    if mode == "fixed":
+        return max(0.0, fixed_size)
+    return max(0.0, (displayed_size if displayed_size is not None else 0.0) * fraction)
+
+
+def _book_level_emptied_by_touch_move(event: MarketEvent, *, side: int, price: float) -> bool:
+    if side == 1:
+        return event.bid < price - 1e-12
+    return event.ask > price + 1e-12
+
+
+def _event_trades_through_passive_order(
+    event: MarketEvent,
+    *,
+    side: int,
+    price: float,
+    require_trade_price: bool = False,
+) -> bool:
+    _ = require_trade_price
+    if event.trade_flow_kind == "aggregate" or event.trade_size <= 0.0 or event.trade_price is None:
+        return False
+    if side == 1:
+        return event.trade_price < price - 1e-12
+    return event.trade_price > price + 1e-12
+
+
+def _event_book_crosses_passive_order(event: MarketEvent, *, side: int, price: float) -> bool:
+    if side == 1:
+        return event.ask <= price + 1e-12
+    return event.bid >= price - 1e-12
 
 
 def _first_event_at_or_after(events: list[MarketEvent], timestamp_ms: int) -> MarketEvent | None:
@@ -1159,16 +1468,6 @@ def _walk_book(event: MarketEvent, *, side: int, quantity: float) -> tuple[float
     return _EventLiquidity.from_event(event).consume(side=side, quantity=quantity)
 
 
-def _passive_available(event: MarketEvent, *, side: int, price: float, quantity: float) -> float:
-    if side == 1:
-        if event.trade_side != "sell" or event.bid > price:
-            return 0.0
-    else:
-        if event.trade_side != "buy" or event.ask < price:
-            return 0.0
-    return min(quantity, max(0.0, event.trade_size))
-
-
 def _update_average_cost(
     *,
     inventory: float,
@@ -1244,6 +1543,8 @@ def _validate_market_event(event: MarketEvent) -> None:
         raise ValueError("market event requires positive uncrossed prices and non-negative sizes")
     if event.trade_price is not None and (not math.isfinite(event.trade_price) or event.trade_price <= 0):
         raise ValueError("trade_price must be positive and finite")
+    if event.predicted_edge_bps is not None and not math.isfinite(event.predicted_edge_bps):
+        raise ValueError("predicted_edge_bps must be finite")
     for side, levels in ((-1, event.bid_levels), (1, event.ask_levels)):
         if any(not math.isfinite(price) or not math.isfinite(size) or price <= 0 or size < 0 for price, size in levels):
             raise ValueError("depth prices and sizes must be finite, with price>0 and size>=0")

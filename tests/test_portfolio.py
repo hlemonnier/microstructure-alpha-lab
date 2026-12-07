@@ -1,14 +1,15 @@
 import csv
-import pytest
 from pathlib import Path
+
+import pytest
 
 from lob_forge.portfolio import (
     PortfolioConfig,
     Trade,
     capped_expected_edge_notional,
     evaluate_oos_variance_stability,
-    fractional_kelly_notional,
     format_variance_stability_report,
+    fractional_kelly_notional,
     gated_fractional_kelly_notional,
     simulate_fixed_notional_portfolio,
 )
@@ -319,3 +320,131 @@ def test_kelly_rejects_unnormalized_and_mismatched_horizon(tmp_path: Path) -> No
     )
     with pytest.raises(ValueError, match="finite"):
         fractional_kelly_notional(mean_edge=float("nan"), variance=1, capital=1000)
+
+
+def test_mtm_equity_enforces_margin_and_kill_switch_on_unrealized_loss() -> None:
+    # Open long 10 units @ 100 ($1000 notional); at t=500 price drops to 90 -> -$100 unrealized loss.
+    # Capital=250, initial_margin_rate=1.0 -> realized_equity=250 would wrongly allow $200 gross exposure,
+    # whereas MTM equity is 250 - 100 = 150 < 200 -> rejects second entry for insufficient initial margin!
+    trades = [
+        Trade(0, 1000, 1, 100.0, 95.0, notional=1000.0),
+        Trade(500, 1500, 1, 90.0, 95.0, notional=1000.0),
+    ]
+    margin_result = simulate_fixed_notional_portfolio(
+        trades,
+        PortfolioConfig(
+            capital=250.0,
+            base_notional=1000.0,
+            max_notional=1000.0,
+            initial_margin_rate=0.1,
+        ),
+    )
+    assert not margin_result.trades[0].rejected
+    assert margin_result.trades[1].rejected
+    assert margin_result.trades[1].rejection_reason == "insufficient_initial_margin"
+    assert margin_result.trades[1].mtm_equity_at_entry == pytest.approx(150.0)
+    assert margin_result.min_mtm_equity == pytest.approx(150.0)
+
+    # Unrealized loss of -$100 also triggers daily kill_switch (limit=50) BEFORE Trade 0 exits!
+    ks_result = simulate_fixed_notional_portfolio(
+        trades,
+        PortfolioConfig(
+            capital=10_000.0,
+            base_notional=1000.0,
+            max_notional=1000.0,
+            initial_margin_rate=0.1,
+            daily_loss_limit=50.0,
+        ),
+    )
+    assert ks_result.kill_switch_triggered
+    assert ks_result.trades[1].rejected
+    assert ks_result.trades[1].rejection_reason == "kill_switch"
+
+
+def test_mtm_kill_switch_triggers_from_causal_mark_price_series() -> None:
+    trades = [
+        Trade(0, 2000, 1, 100.0, 100.0, notional=1000.0),
+        Trade(1000, 2500, 1, 100.0, 101.0, notional=1000.0),
+    ]
+    # Mid-trade flash crash to 90 at t=500 triggers daily_loss_limit=50 before t=1000 entry.
+    result = simulate_fixed_notional_portfolio(
+        trades,
+        PortfolioConfig(
+            capital=10_000.0,
+            base_notional=1000.0,
+            max_notional=1000.0,
+            daily_loss_limit=50.0,
+        ),
+        mark_prices=[(500, 90.0), (1000, 100.0)],
+    )
+    assert result.kill_switch_triggered
+    assert result.trades[1].rejected
+    assert result.trades[1].rejection_reason == "kill_switch"
+
+
+def test_quadratic_holding_time_inventory_penalty_never_charges_risk_reducing_trade() -> None:
+    # Trade 0 opens +1000 long for 1s; Trade 1 reduces inventory from +1000 to 0 (-1000 short);
+    # Trade 2 doubles inventory (+1000 -> +2000) in the comparison run.
+    reducing_trades = [
+        Trade(0, 2000, 1, 100.0, 100.0, notional=1000.0),
+        Trade(500, 1500, -1, 100.0, 100.0, notional=1000.0),
+    ]
+    cfg = PortfolioConfig(
+        capital=10_000.0,
+        base_notional=1000.0,
+        max_notional=1000.0,
+        max_inventory_notional=2000.0,
+        inventory_penalty_bps=10.0,
+        inventory_penalty_horizon_ms=1000.0,
+    )
+    red_res = simulate_fixed_notional_portfolio(reducing_trades, cfg)
+    assert red_res.trades[0].inventory_penalty > 0.0
+    assert red_res.trades[1].inventory_penalty == 0.0
+    assert red_res.trades[1].net_pnl == 0.0
+
+    # Quadratic convexity: increasing 0->1000 costs 1x, increasing 1000->2000 costs 3x (for identical 1s hold).
+    increasing_trades = [
+        Trade(0, 1000, 1, 100.0, 100.0, notional=1000.0),
+        Trade(100, 1100, 1, 100.0, 100.0, notional=1000.0),
+    ]
+    inc_res = simulate_fixed_notional_portfolio(increasing_trades, cfg)
+    assert inc_res.trades[1].inventory_penalty == pytest.approx(3.0 * inc_res.trades[0].inventory_penalty)
+
+    # Holding-time scaling: holding 2x longer costs 2x more.
+    long_hold = simulate_fixed_notional_portfolio([Trade(0, 2000, 1, 100.0, 100.0, notional=1000.0)], cfg)
+    short_hold = simulate_fixed_notional_portfolio([Trade(0, 1000, 1, 100.0, 100.0, notional=1000.0)], cfg)
+    assert long_hold.total_inventory_cost == pytest.approx(2.0 * short_hold.total_inventory_cost)
+
+
+def test_active_day_sharpe_is_invariant_to_multi_week_calendar_gaps() -> None:
+    day = 86_400_000
+    contiguous = [
+        Trade(0 * day, 0 * day + 1000, 1, 100.0, 102.0, notional=1000.0),
+        Trade(1 * day, 1 * day + 1000, 1, 100.0, 101.0, notional=1000.0),
+        Trade(2 * day, 2 * day + 1000, 1, 100.0, 103.0, notional=1000.0),
+        Trade(3 * day, 3 * day + 1000, 1, 100.0, 102.0, notional=1000.0),
+    ]
+    # Insert a 30-day multi-week gap between Day 1 and Day 32!
+    gapped = [
+        Trade(0 * day, 0 * day + 1000, 1, 100.0, 102.0, notional=1000.0),
+        Trade(1 * day, 1 * day + 1000, 1, 100.0, 101.0, notional=1000.0),
+        Trade(32 * day, 32 * day + 1000, 1, 100.0, 103.0, notional=1000.0),
+        Trade(33 * day, 33 * day + 1000, 1, 100.0, 102.0, notional=1000.0),
+    ]
+    cfg = PortfolioConfig(capital=10_000.0, base_notional=1000.0, max_notional=1000.0)
+    res_contig = simulate_fixed_notional_portfolio(contiguous, cfg)
+    res_gap = simulate_fixed_notional_portfolio(gapped, cfg)
+
+    assert res_contig.active_trading_days == 4
+    assert res_gap.active_trading_days == 4
+    assert res_gap.calendar_days == 34
+    assert res_gap.daily_sharpe == pytest.approx(res_contig.daily_sharpe)
+    assert res_gap.active_day_sharpe == pytest.approx(res_contig.active_day_sharpe)
+    assert res_gap.calendar_day_sharpe != pytest.approx(res_gap.active_day_sharpe)
+
+    cal_cfg = PortfolioConfig(
+        capital=10_000.0, base_notional=1000.0, max_notional=1000.0, sharpe_day_basis="calendar"
+    )
+    res_cal = simulate_fixed_notional_portfolio(gapped, cal_cfg)
+    assert res_cal.daily_sharpe == pytest.approx(res_gap.calendar_day_sharpe)
+    assert res_cal.risk_measurement_basis == "mark_to_market_equity_calendar_days"
