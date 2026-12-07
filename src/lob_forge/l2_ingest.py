@@ -6,10 +6,11 @@ import shutil
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, time as datetime_time, timezone
+from datetime import datetime, timezone
+from datetime import time as datetime_time
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
 
 from lob_forge.binance_vision import iter_dates, sha256_file
 from lob_forge.data_sources import (
@@ -29,7 +30,6 @@ from lob_forge.l2_storage import (
     write_normalized_l2_csv,
     write_normalized_l2_parquet,
 )
-
 
 SUPPORTED_HISTORICAL_L2_SOURCES = {"okx", "bybit"}
 OKX_DOWNLOAD_LINK_ENDPOINT = "https://www.okx.com/priapi/v5/broker/public/trade-data/download-link"
@@ -761,7 +761,6 @@ def _download_or_copy(url: str, output_path: Path) -> None:
         source_path = Path(urllib.request.url2pathname(parsed.path)) if parsed.scheme == "file" else Path(url)
         shutil.copyfile(source_path, temp_path)
     else:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            with temp_path.open("wb") as handle:
-                shutil.copyfileobj(response, handle)
+        with urllib.request.urlopen(url, timeout=60) as response, temp_path.open("wb") as handle:
+            shutil.copyfileobj(response, handle)
     temp_path.replace(output_path)

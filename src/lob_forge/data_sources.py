@@ -6,12 +6,11 @@ import io
 import json
 import math
 import zipfile
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Mapping
-
 
 CANONICAL_L2_FIELDS = [
     "event_type",
@@ -614,7 +613,7 @@ def fi2010_snapshots_to_events(
     symbol: str = "FI2010",
 ) -> Iterable[NormalizedL2Row]:
     for snapshot in snapshots:
-        for level, (price, size) in enumerate(snapshot.asks, start=1):
+        for _level, (price, size) in enumerate(snapshot.asks, start=1):
             yield NormalizedL2Row(
                 event_type="snapshot",
                 exchange_timestamp=snapshot.row_index,
@@ -625,7 +624,7 @@ def fi2010_snapshots_to_events(
                 venue="fi2010",
                 symbol=symbol,
             )
-        for level, (price, size) in enumerate(snapshot.bids, start=1):
+        for _level, (price, size) in enumerate(snapshot.bids, start=1):
             yield NormalizedL2Row(
                 event_type="snapshot",
                 exchange_timestamp=snapshot.row_index,
@@ -725,9 +724,8 @@ def _open_text(path: Path):
             names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
             if not names:
                 raise ValueError(f"no CSV member found in ZIP archive: {path}")
-            with archive.open(names[0]) as raw_handle:
-                with io.TextIOWrapper(raw_handle, newline="") as text_handle:
-                    yield text_handle
+            with archive.open(names[0]) as raw_handle, io.TextIOWrapper(raw_handle, newline="") as text_handle:
+                yield text_handle
         return
     with path.open(newline="") as handle:
         yield handle

@@ -1,22 +1,21 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Iterator
-
 
 S3_LIST_URL = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 PUBLIC_BASE_URL = "https://data.binance.vision"
@@ -212,7 +211,7 @@ def fetch_checksum(key: str, *, retries: int = 3) -> str | None:
                 _log_download(f"checksum_missing key={key}")
                 return None
             raise
-        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionResetError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError) as exc:
             last_error = exc
             _log_download(f"checksum_fetch_retry attempt={attempt}/{retries} key={key} error={exc!r}")
             if attempt == retries:
@@ -258,19 +257,18 @@ def _download_url(url: str, destination: Path, *, retries: int = 3) -> None:
     temp_destination = destination.with_name(destination.name + ".download")
     for attempt in range(1, retries + 1):
         try:
-            with urllib.request.urlopen(url, timeout=60) as response:
-                with temp_destination.open("wb") as output:
-                    while True:
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        output.write(chunk)
+            with urllib.request.urlopen(url, timeout=60) as response, temp_destination.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
             temp_destination.replace(destination)
             return
         except urllib.error.HTTPError:
             _remove_if_exists(temp_destination)
             raise
-        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionResetError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError) as exc:
             last_error = exc
             _log_download(f"archive_download_retry attempt={attempt}/{retries} url={url} error={exc!r}")
             _remove_if_exists(temp_destination)
@@ -331,10 +329,8 @@ def _looks_like_bad_zip(path: Path) -> bool:
 
 
 def _remove_if_exists(path: Path) -> None:
-    try:
+    with contextlib.suppress(FileNotFoundError):
         path.unlink()
-    except FileNotFoundError:
-        pass
 
 
 def _parse_date(value: str) -> date:

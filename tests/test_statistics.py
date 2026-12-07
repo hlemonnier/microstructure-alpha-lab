@@ -1,17 +1,19 @@
+import math
+
+import pytest
+
 from lob_forge.statistics import (
     _moving_block_statistic,
     autocorrelation,
     block_bootstrap_mean_interval,
     break_even_cost_interval,
     day_level_mean_interval,
+    grouped_bootstrap_mean_interval,
     newey_west_standard_error,
     sharpe_like_interval,
     stationary_block_bootstrap_mean_interval,
-    grouped_bootstrap_mean_interval,
     student_t_cdf,
 )
-import math
-import pytest
 
 
 def test_newey_west_and_block_bootstrap_return_positive_uncertainty() -> None:

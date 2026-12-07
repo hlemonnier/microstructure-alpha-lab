@@ -6,7 +6,6 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-
 TRADE_COLUMNS = [
     "id",
     "price",

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import csv
+from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
-from typing import Iterable
 
 from lob_forge.data_sources import NormalizedL2Row
-
 
 NORMALIZED_L2_COLUMNS = [
     "event_type",

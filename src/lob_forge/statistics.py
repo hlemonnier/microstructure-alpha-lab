@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -89,10 +90,7 @@ def stationary_bootstrap_mean_interval(
         draw: list[float] = []
         while len(draw) < n:
             draw.append(values[index])
-            if rng.random() < restart_probability:
-                index = rng.randrange(n)
-            else:
-                index = (index + 1) % n
+            index = rng.randrange(n) if rng.random() < restart_probability else (index + 1) % n
         means.append(sum(draw) / n)
     return _interval_from_draws(values, means, confidence)
 
@@ -138,7 +136,7 @@ def day_level_mean_interval(
         raise ValueError("values and days must have the same length")
     _validate_values(values, minimum=2)
     grouped: dict[str, float] = {}
-    for value, day in zip(values, days):
+    for value, day in zip(values, days, strict=False):
         grouped[day] = grouped.get(day, 0.0) + value
     if not grouped:
         raise ValueError("need at least one value")
@@ -197,7 +195,7 @@ def break_even_cost_interval(
     _validate_values(turnover, minimum=2)
     if any(value <= 0.0 for value in turnover):
         raise ValueError("cost uncertainty requires positive turnover for each included observation")
-    pairs = list(zip(gross_pnl, turnover))
+    pairs = list(zip(gross_pnl, turnover, strict=False))
     statistic = _break_even_cost_bps(pairs)
     draws = _moving_block_statistic(
         pairs,

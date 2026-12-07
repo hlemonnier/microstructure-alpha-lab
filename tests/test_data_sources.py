@@ -2,7 +2,6 @@ import csv
 import gzip
 from pathlib import Path
 
-from lob_forge.cli import main as cli_main
 from lob_forge.data_sources import (
     get_source,
     list_sources,
@@ -92,7 +91,7 @@ def test_validate_l2_csv_handles_gzip(tmp_path: Path) -> None:
     assert result.rows_checked == 1
 
 
-def test_l2_validate_cli_accepts_coinbase_live_l2_rows(tmp_path: Path) -> None:
+def test_validate_l2_csv_accepts_coinbase_live_l2_rows(tmp_path: Path) -> None:
     path = tmp_path / "coinbase_live.csv"
     rows = [
         {
@@ -111,4 +110,6 @@ def test_l2_validate_cli_accepts_coinbase_live_l2_rows(tmp_path: Path) -> None:
         writer.writeheader()
         writer.writerows(rows)
 
-    assert cli_main(["l2-validate", str(path), "--source", "coinbase"]) == 0
+    result = validate_l2_csv(path, source_id="coinbase")
+    assert result.ok
+    assert result.rows_checked == 1
