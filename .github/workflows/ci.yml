@@ -12,31 +12,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  static-verification:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install CI tooling
-        run: |
-          python -m pip install -r requirements-ci.txt
-          python -m pip install --no-build-isolation --no-deps -e .
-      - name: Check repository hygiene
-        run: python scripts/check_repository.py
-      - name: Compile Python sources
-        run: python -m compileall -q src scripts tests
-      - name: Lint
-        run: ruff check src tests scripts
-      - name: Type check
-        run: mypy src/lob_forge
-      - name: Run dependency-light test suite
-        run: python -m pytest -q
-
-  public-e2e:
-    name: Public E2E (${{ matrix.os }}, Python ${{ matrix.python }})
+  verify:
+    name: Verify (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -44,9 +21,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python: "3.9"
+            python: "3.11"
           - os: ubuntu-latest
             python: "3.12"
+          - os: macos-latest
+            python: "3.11"
           - os: macos-latest
             python: "3.12"
     steps:
@@ -54,32 +33,66 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Build, install and verify from exported source
-        run: python scripts/run_public_e2e.py --output artifacts/public_e2e/ci
-      - name: Retain repeatable E2E evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-e2e-${{ matrix.os }}-py${{ matrix.python }}
-          path: artifacts/public_e2e/ci/
-          if-no-files-found: error
-          retention-days: 30
 
-  model-math-cpu:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Verify installed package and both CPU sequence architectures
-        run: python scripts/run_public_e2e.py --with-models --output artifacts/public_e2e/models
-      - name: Retain model E2E evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-e2e-cpu-models
-          path: artifacts/public_e2e/models/
-          if-no-files-found: error
-          retention-days: 30
+      - name: Install package and development dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -e ".[dev]"
+
+      - name: Build C++17 L2 replay shared library
+        run: bash scripts/build_cpp_l2_replay.sh
+
+      - name: Check repository hygiene
+        run: python scripts/check_repository.py
+
+      - name: Lint with ruff
+        run: ruff check src tests scripts
+
+      - name: Type-check with strict mypy
+        run: mypy src/lob_forge
+
+      - name: Run full test suite (zero skipped tests permitted)
+        run: |
+          mkdir -p artifacts
+          python -m pytest -q --junitxml=artifacts/pytest-junit.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("artifacts/pytest-junit.xml").getroot()
+          suites = list(root.iter("testsuite"))
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          assert tests > 0, "Expected at least one test to run"
+          assert skipped == 0, f"Skipped tests are forbidden in CI (found {skipped})"
+          assert failures == 0 and errors == 0, f"Unexpected test failures={failures}, errors={errors}"
+          print(f"Verified {tests} tests passed with 0 skipped.")
+          PY
+
+      - name: Build distributions and inspect wheel hygiene
+        run: |
+          python -m build --no-isolation --outdir dist
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          bad = [
+              n for n in names
+              if "boundary_" in n
+              or n.startswith("data/")
+              or n.endswith((".so", ".dylib", ".dll", ".parquet", ".zip"))
+          ]
+          assert not bad, f"Unexpected files in wheel: {bad}"
+          print(f"Verified clean wheel {wheels[0].name} ({len(names)} entries).")
+          PY
+
+      - name: Synthetic CLI and C++ E2E smoke test
+        run: |
+          lob-forge --help
+          microstructure-alpha-lab --help
+          python -m lob_forge.cli benchmark-cpp --events 5000
+          python -m pytest -q tests/test_market_study.py tests/test_cli.py

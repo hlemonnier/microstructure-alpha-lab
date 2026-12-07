@@ -1,37 +1,43 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: help e2e check-repository verify-results verify-evidence-gates external-readiness test laptop-smoke cloud-package modal-study kelly-candidate
+.PHONY: help install build-cpp test lint check reproduce-fast reproduce benchmark-cpp
 .DEFAULT_GOAL := help
 
 help:
-	@printf '%s\n' 'make e2e                  Build, install and verify synthetic E2E artifacts' 'make check-repository     Check public files, links and credential patterns' 'make test                 Run the existing implementation regressions' 'make cloud-package        Export the clean source project' 'make verify-evidence-gates Audit empirical evidence (may remain incomplete)'
+	@printf '%s\n' \
+		'make install          Install package and development dependencies in editable mode' \
+		'make build-cpp        Compile the C++17 L2 order-book shared library and CLI binary' \
+		'make lint             Run ruff (E,F,B,I,UP,SIM) and strict mypy checks' \
+		'make test             Run the full pytest suite' \
+		'make check            Run repository hygiene, lint, mypy, C++ build, and full tests' \
+		'make reproduce-fast   Run the bounded fast real-market microstructure study (--fast)' \
+		'make reproduce        Run the full multi-day real-market microstructure study' \
+		'make benchmark-cpp    Compile and run the C++17 vs Python L2 replay benchmark'
 
-e2e:
-	$(PYTHON) scripts/run_public_e2e.py
+install:
+	$(PYTHON) -m pip install -e ".[dev]"
 
-check-repository:
-	$(PYTHON) scripts/check_repository.py
+build-cpp:
+	bash scripts/build_cpp_l2_replay.sh
 
-verify-results:
-	bash scripts/verify_results.sh
-
-verify-evidence-gates:
-	bash scripts/verify_remaining_evidence_gates.sh
-
-external-readiness:
-	bash scripts/check_external_gate_readiness.sh
+lint:
+	$(PYTHON) -m ruff check src tests scripts
+	$(PYTHON) -m mypy src/lob_forge
 
 test:
-	bash scripts/run_tests.sh
+	$(PYTHON) -m pytest -q
 
-laptop-smoke:
-	STUDY_PROFILE=laptop_tiny LOB_FORGE_MAX_PROCESS_MEMORY_GB=6 bash scripts/run_60day_expected_edge_study.sh
+check: build-cpp
+	$(PYTHON) scripts/check_repository.py
+	$(PYTHON) -m ruff check src tests scripts
+	$(PYTHON) -m mypy src/lob_forge
+	$(PYTHON) -m pytest -q
 
-cloud-package:
-	bash scripts/package_cloud_handoff.sh
+reproduce-fast: build-cpp
+	$(PYTHON) scripts/run_market_study.py --fast
 
-modal-study:
-	bash scripts/run_modal_expected_edge.sh
+reproduce: build-cpp
+	$(PYTHON) scripts/run_market_study.py
 
-kelly-candidate:
-	bash scripts/run_kelly_candidate_search.sh
+benchmark-cpp: build-cpp
+	$(PYTHON) -m lob_forge.cli benchmark-cpp

@@ -1,13 +1,14 @@
-include README.md LICENSE CONTRIBUTING.md CITATION.cff IMPLEMENTATION_TRACEABILITY.md
-include Makefile pyproject.toml requirements-*.txt .gitignore .gitattributes .source-git-commit
-recursive-include .github *.yml *.md
-recursive-include cpp *.cpp
-recursive-include examples/fixtures *.csv *.md
+include README.md LICENSE CONTRIBUTING.md CITATION.cff
+include Makefile pyproject.toml requirements-dev.txt requirements-lock.txt .gitignore .gitattributes
 include data/README.md
-recursive-include docs *.md *.json *.txt *.png *.svg
+recursive-include .github *.yml
+recursive-include cpp *.hpp *.cpp
+recursive-include configs *.yaml
+recursive-include examples/fixtures *.csv
+recursive-include docs *.md *.json *.png
 recursive-include scripts *.py *.sh
 recursive-include tests *.py
-global-exclude *.py[cod] *.bak *.tmp *.swp .DS_Store
+global-exclude *.py[cod] *.so *.dylib *.dll *.o *.a *.bak *.tmp *.swp .DS_Store
 prune data/raw
 prune data/processed
 prune data/normalized_l2

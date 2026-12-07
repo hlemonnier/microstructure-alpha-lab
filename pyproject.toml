@@ -1,50 +1,56 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77", "wheel>=0.45"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "microstructure-alpha-lab"
 version = "0.1.0"
-description = "Causal crypto microstructure research with chronological validation and execution simulation."
+description = "Causal crypto microstructure research, passive market-making adverse-selection simulation, and C++17 L2 order-book replay."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{ name = "Hugo Lemonnier" }]
-license = { file = "LICENSE" }
-keywords = ["market-microstructure", "cryptocurrency", "causal-validation", "execution-simulation"]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = [
+  "market-microstructure",
+  "cryptocurrency",
+  "order-book",
+  "market-making",
+  "adverse-selection",
+  "causal-validation",
+]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering",
 ]
-dependencies = []
+dependencies = [
+  "numpy>=1.26",
+  "polars>=1.0",
+  "pyarrow>=15",
+  "scikit-learn>=1.5",
+  "scipy>=1.13",
+  "matplotlib>=3.9",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.9",
+  "mypy>=1.14",
+  "build>=1.2",
+]
 
 [project.urls]
 Repository = "https://github.com/hlemonnier/microstructure-alpha-lab"
 Documentation = "https://github.com/hlemonnier/microstructure-alpha-lab/blob/main/docs/README.md"
 Issues = "https://github.com/hlemonnier/microstructure-alpha-lab/issues"
-
-[project.optional-dependencies]
-research = [
-  "numpy>=1.26",
-  "pandas>=2.2",
-  "pyarrow>=15",
-  "scikit-learn>=1.4",
-  "polars>=0.20",
-  "torch>=2.3",
-  "websockets>=12",
-  "xgboost>=2.0",
-]
-dev = [
-  "pytest>=8",
-  "ruff>=0.6",
-  "mypy>=1.11",
-]
-cloud = [
-  "modal>=1.1.4",
-]
 
 [project.scripts]
 microstructure-alpha-lab = "lob_forge.cli:main"
@@ -60,25 +66,24 @@ include-package-data = false
 
 [tool.ruff]
 line-length = 120
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F"]
+select = ["E", "F", "B", "I", "UP", "SIM"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
+follow_imports = "normal"
+check_untyped_defs = true
 ignore_missing_imports = true
-check_untyped_defs = false
-follow_imports = "skip"
-warn_unused_ignores = false
+warn_unused_ignores = true
 show_error_codes = true
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
-  "unit: deterministic dependency-light checks",
-  "integration: deterministic multi-module checks",
-  "slow: long-running CPU checks excluded from fast verification",
-  "gpu: GPU-dependent checks",
-  "research: full empirical research runs",
+  "unit: fast deterministic unit checks",
+  "integration: multi-module synthetic integration checks",
+  "slow: long-running CPU checks",
 ]

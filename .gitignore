@@ -6,6 +6,17 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
+# Compiled C++ shared libraries and binaries.
+*.so
+*.dylib
+*.dll
+*.o
+*.a
+cpp/libl2_replay.*
+cpp/l2_replay
+cpp/l2_replay_cli
+cpp/build/
+
 # Local market data. Keep the repo lightweight and reproducible.
 data/*
 !data/README.md

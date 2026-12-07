@@ -1,5 +1,18 @@
-"""Crypto microstructure alpha research tooling."""
+"""Causal crypto microstructure research, passive market-making, and L2 replay toolkit."""
 
-__all__ = ["__version__"]
+from __future__ import annotations
+
+from lob_forge.holdout import HoldoutManifest
+from lob_forge.label_math import exact_label_array, price_movement_label
+from lob_forge.protocol import VALID_SELECTION_METRICS, assert_valid_selection_metric
 
 __version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "HoldoutManifest",
+    "VALID_SELECTION_METRICS",
+    "assert_valid_selection_metric",
+    "exact_label_array",
+    "price_movement_label",
+]
