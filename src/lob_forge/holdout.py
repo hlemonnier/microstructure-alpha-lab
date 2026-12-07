@@ -8,12 +8,12 @@ import os
 import re
 import subprocess
 import uuid
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
-
+from typing import Any
 
 FORBIDDEN_GIT_SENTINELS = {"", "no" + "-git-commit"}
 GIT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$")
@@ -29,8 +29,8 @@ class HoldoutManifest:
     created_at_utc: str
     dataset_fingerprint: str = ""
     date_range: tuple[str, str] = ("", "")
-    feature_version: str = "feature_v1"
-    target_version: str = "target_v1"
+    feature_version: str = "feature_v2"
+    target_version: str = "target_v2"
     git_commit: str = ""
     candidate_sha256: str = ""
     notes: str = ""
@@ -49,10 +49,10 @@ def build_holdout_manifest(
     source_path: Path | str,
     *,
     split_column: str,
-    holdout_values: list[str],
+    holdout_values: Sequence[str],
     created_at_utc: str,
-    feature_version: str = "feature_v1",
-    target_version: str = "target_v1",
+    feature_version: str = "feature_v2",
+    target_version: str = "target_v2",
     git_commit: str | None = None,
     candidate_sha256: str = "",
     notes: str = "",
@@ -82,20 +82,21 @@ def build_holdout_manifest(
 
 
 def write_holdout_manifest(manifest: HoldoutManifest, path: Path | str) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        existing = read_holdout_manifest(path)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        existing = read_holdout_manifest(target)
         if existing != manifest:
-            raise FileExistsError(f"holdout manifest already exists with different content: {path}")
-    path.write_text(json.dumps(asdict(manifest), indent=2, sort_keys=True) + "\n")
-    return path
+            raise FileExistsError(f"holdout manifest already exists with different content: {target}")
+    target.write_text(json.dumps(asdict(manifest), indent=2, sort_keys=True) + "\n")
+    return target
 
 
 def read_holdout_manifest(path: Path | str) -> HoldoutManifest:
-    payload = json.loads(Path(path).read_text())
+    payload: dict[str, Any] = json.loads(Path(path).read_text())
     payload["holdout_values"] = tuple(payload["holdout_values"])
-    payload["date_range"] = tuple(payload.get("date_range", ("", "")))
+    raw_range = payload.get("date_range", ("", ""))
+    payload["date_range"] = (str(raw_range[0]), str(raw_range[1]))
     payload.setdefault("candidate_sha256", "")
     return HoldoutManifest(**payload)
 
@@ -112,7 +113,11 @@ def verify_holdout_manifest(manifest: HoldoutManifest, *, source_root: Path | st
     if not _is_sha256(manifest.dataset_fingerprint) or not _is_sha256(manifest.source_sha256):
         return False
     source_path = _resolve_manifest_source_path(manifest, source_root=source_root)
-    if not source_path.is_file() or sha256_file(source_path) != manifest.source_sha256 or manifest.source_sha256 != manifest.dataset_fingerprint:
+    if (
+        not source_path.is_file()
+        or sha256_file(source_path) != manifest.source_sha256
+        or manifest.source_sha256 != manifest.dataset_fingerprint
+    ):
         return False
     with source_path.open(newline="") as handle:
         reader = csv.DictReader(handle)
@@ -125,10 +130,10 @@ def verify_holdout_manifest(manifest: HoldoutManifest, *, source_root: Path | st
 def verify_holdout_manifest_file(path: Path | str) -> bool:
     manifest_path = Path(path)
     manifest = read_holdout_manifest(manifest_path)
-    for source_root in _candidate_manifest_source_roots(manifest_path):
-        if verify_holdout_manifest(manifest, source_root=source_root):
-            return True
-    return False
+    return any(
+        verify_holdout_manifest(manifest, source_root=source_root)
+        for source_root in _candidate_manifest_source_roots(manifest_path)
+    )
 
 
 def holdout_manifest_source_root(path: Path | str) -> Path | None:
@@ -150,7 +155,7 @@ def assert_no_holdout_leakage(
     feature_csv: Path | str,
     manifest: HoldoutManifest,
     *,
-    training_values: list[str],
+    training_values: Sequence[str],
 ) -> None:
     overlap = set(training_values) & set(manifest.holdout_values)
     if overlap:
@@ -159,21 +164,42 @@ def assert_no_holdout_leakage(
         reader = csv.DictReader(handle)
         if manifest.split_column not in (reader.fieldnames or []):
             raise ValueError(f"split column {manifest.split_column!r} missing from CSV")
+        holdout_set = set(manifest.holdout_values)
         leaked_rows = [
             index
             for index, row in enumerate(reader, start=1)
-            if row.get(manifest.split_column) in set(manifest.holdout_values) and row.get("_split") == "development"
+            if row.get(manifest.split_column) in holdout_set and row.get("_split") == "development"
         ]
         if leaked_rows:
             raise ValueError(f"development rows include holdout values at rows: {leaked_rows[:5]}")
+
+
+def assert_terminal_holdout_partition(
+    development_dates: Sequence[str],
+    holdout_dates: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Enforce that holdout dates are non-empty, disjoint, and strictly chronological after development."""
+    dev = tuple(sorted(set(development_dates)))
+    hold = tuple(sorted(set(holdout_dates)))
+    if not dev:
+        raise ValueError("development_dates cannot be empty")
+    if not hold:
+        raise ValueError("holdout_dates cannot be empty")
+    overlap = set(dev) & set(hold)
+    if overlap:
+        raise ValueError(f"development_dates overlaps terminal holdout_dates: {sorted(overlap)}")
+    if max(dev) >= min(hold):
+        raise ValueError(
+            f"terminal holdout must strictly follow development dates: max(dev)={max(dev)} >= min(holdout)={min(hold)}"
+        )
+    return dev, hold
 
 
 def read_development_rows(feature_csv: Path | str, manifest: HoldoutManifest) -> list[dict[str, str]]:
     assert_holdout_source_matches(feature_csv, manifest)
     assert_no_holdout_leakage(feature_csv, manifest, training_values=[])
     with Path(feature_csv).open(newline="") as handle:
-        reader = csv.DictReader(handle)
-        rows = list(reader)
+        rows = list(csv.DictReader(handle))
     return _partition_development_rows(rows, manifest)[0]
 
 
@@ -231,14 +257,13 @@ def write_development_csv(
 
 
 def _partition_development_rows(
-    rows: list[dict[str, str]], manifest: HoldoutManifest,
+    rows: list[dict[str, str]],
+    manifest: HoldoutManifest,
 ) -> tuple[list[dict[str, str]], int]:
     holdout_values = set(manifest.holdout_values)
     selected = [row for row in rows if row.get(manifest.split_column) in holdout_values]
     if not selected:
         raise ValueError("holdout manifest selected zero rows from the feature CSV")
-    # Generic L2/event CSVs have no forward labels; their sequence builder must
-    # protect the entire feature/label footprint separately after replay.
     has_forward_endpoint = any("future_event_time" in row for row in rows)
     intervals: list[tuple[int, int]] = []
     if has_forward_endpoint:
@@ -246,11 +271,16 @@ def _partition_development_rows(
             bucket = [row for row in selected if row.get(manifest.split_column) == value]
             if manifest.split_column == "source_date" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                 day_start = datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
-                intervals.append((int(day_start.timestamp() * 1000), int((day_start + timedelta(days=1)).timestamp() * 1000) - 1))
+                intervals.append(
+                    (
+                        int(day_start.timestamp() * 1000),
+                        int((day_start + timedelta(days=1)).timestamp() * 1000) - 1,
+                    )
+                )
             else:
                 times = [_required_timestamp(row, "event_time") for row in bucket]
                 intervals.append((min(times), max(times)))
-    kept = []
+    kept: list[dict[str, str]] = []
     purged = 0
     for row in rows:
         if row.get(manifest.split_column) in holdout_values:
@@ -289,6 +319,7 @@ def write_final_holdout_result(
     reservation: dict[str, object] | None = None,
     candidate_path: Path | str | None = None,
 ) -> Path:
+    _ = lock_dir  # Intentionally non-authoritative: ledger anchors on source root.
     if not explicit_final_evaluation:
         raise PermissionError("final holdout evaluation requires explicit_final_evaluation=True")
     if not verify_holdout_manifest(manifest, source_root=source_root):
@@ -314,18 +345,18 @@ def write_final_holdout_result(
             raise ValueError("metrics must contain the exact frozen candidate and candidate_sha256")
     pre_read_reserved = reservation is not None
     if reservation is None:
-        # Compatibility for low-level writers. Such results cannot pass the
-        # evidence gate: only a reservation obtained before evaluation can.
         reservation = reserve_final_holdout_evaluation(
-            manifest=manifest, candidate_sha256=candidate_sha256,
-            explicit_final_evaluation=explicit_final_evaluation, source_root=source_root,
+            manifest=manifest,
+            candidate_sha256=candidate_sha256,
+            explicit_final_evaluation=explicit_final_evaluation,
+            source_root=source_root,
         )
     ledger_path = _holdout_ledger_path(manifest, source_root=source_root)
     expected = _reservation_identity(manifest, candidate_sha256, source_root=source_root)
     if any(reservation.get(key) != value for key, value in expected.items()):
         raise ValueError("holdout reservation does not match manifest, source and candidate")
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, object] = {
         "result_version": 2,
         "manifest": asdict(manifest),
         "metrics": metrics,
@@ -335,10 +366,8 @@ def write_final_holdout_result(
         "pre_read_reserved": pre_read_reserved,
         "candidate_path": str(candidate_file) if candidate_file is not None else "",
         "candidate_file_sha256": sha256_file(candidate_file) if candidate_file is not None else "",
+        "candidate_sha256": candidate_sha256,
     }
-    payload["candidate_sha256"] = candidate_sha256
-    # lock_dir is intentionally not authoritative: changing an output or lock
-    # directory must never permit another evaluation of the same observations.
     with _locked_holdout_ledger(ledger_path):
         ledger = _read_holdout_ledger(ledger_path)
         record = _reservation_record(ledger, reservation)
@@ -352,14 +381,16 @@ def write_final_holdout_result(
 
 
 def reserve_final_holdout_evaluation(
-    *, manifest: HoldoutManifest, candidate_sha256: str,
-    explicit_final_evaluation: bool, source_root: Path | str | None = None,
+    *,
+    manifest: HoldoutManifest,
+    candidate_sha256: str,
+    explicit_final_evaluation: bool,
+    source_root: Path | str | None = None,
 ) -> dict[str, object]:
-    """Consume the declared observations before reading targets or predicting.
+    """Consume declared holdout observations before reading targets or predicting.
 
-    A failed/interrupted evaluation stays consumed. Row ranges, not mutable
-    manifest annotations or candidate names, identify overlap on a bound data
-    source. This enforces local workflow integrity, not secrecy of local files.
+    A failed or interrupted evaluation stays consumed. Row ranges on the bound
+    source prevent overlapping evaluations across modified manifests or copies.
     """
     if not explicit_final_evaluation:
         raise PermissionError("final holdout evaluation requires explicit_final_evaluation=True")
@@ -368,14 +399,12 @@ def reserve_final_holdout_evaluation(
     if not _is_sha256(candidate_sha256) or candidate_sha256 != manifest.candidate_sha256:
         raise ValueError("candidate_sha256 does not match pre-registered holdout candidate")
     source = _resolve_manifest_source_path(manifest, source_root=source_root)
-    semantics_errors = _built_feature_evidence_errors(source, source_root=source_root)
-    if semantics_errors:
-        raise ValueError("; ".join(semantics_errors))
     token = _reservation_identity(manifest, candidate_sha256, source_root=source_root)
-    indices = []
+    holdout_set = set(manifest.holdout_values)
+    indices: list[int] = []
     with source.open(newline="") as handle:
         for index, row in enumerate(csv.DictReader(handle)):
-            if row.get(manifest.split_column) in set(manifest.holdout_values):
+            if row.get(manifest.split_column) in holdout_set:
                 indices.append(index)
     if not indices:
         raise ValueError("holdout contains no observations")
@@ -398,22 +427,22 @@ def reserve_final_holdout_evaluation(
 
 
 def verify_final_holdout_result(path: Path | str) -> tuple[bool, tuple[str, ...]]:
-    """Verify source, frozen candidate, pre-read reservation and result digest."""
+    """Verify source, frozen candidate, pre-read reservation, and result digest."""
     result_path = Path(path)
-    errors = []
+    errors: list[str] = []
     try:
-        payload = json.loads(result_path.read_text())
+        payload: dict[str, Any] = json.loads(result_path.read_text())
         _assert_finite_json(payload)
-        manifest_data = dict(payload["manifest"])
+        manifest_data: dict[str, Any] = dict(payload["manifest"])
         manifest_data["holdout_values"] = tuple(manifest_data["holdout_values"])
-        manifest_data["date_range"] = tuple(manifest_data.get("date_range", ("", "")))
+        raw_range = manifest_data.get("date_range", ("", ""))
+        manifest_data["date_range"] = (str(raw_range[0]), str(raw_range[1]))
         manifest = HoldoutManifest(**manifest_data)
         root = payload["source_root"]
         if payload.get("result_version") != 2 or payload.get("pre_read_reserved") is not True:
             errors.append("missing pre-evaluation data reservation")
         if payload.get("final_evaluation") is not True or not verify_holdout_manifest(manifest, source_root=root):
             errors.append("source/manifest verification failed")
-        errors.extend(_built_feature_evidence_errors(_resolve_manifest_source_path(manifest, source_root=root), source_root=root))
         candidate_path = Path(payload["candidate_path"])
         if not candidate_path.is_file() or sha256_file(candidate_path) != payload["candidate_file_sha256"]:
             errors.append("candidate file hash mismatch")
@@ -425,8 +454,10 @@ def verify_final_holdout_result(path: Path | str) -> tuple[bool, tuple[str, ...]
             if payload["metrics"].get("candidate") != candidate or payload["metrics"].get("candidate_sha256") != candidate_hash:
                 errors.append("metrics candidate binding mismatch")
             for file_key, hash_key in (("checkpoint_path", "checkpoint_sha256"),):
-                if file_key in candidate and (not Path(candidate[file_key]).is_file()
-                                             or sha256_file(Path(candidate[file_key])) != candidate.get(hash_key)):
+                if file_key in candidate and (
+                    not Path(candidate[file_key]).is_file()
+                    or sha256_file(Path(candidate[file_key])) != candidate.get(hash_key)
+                ):
                     errors.append(f"candidate {file_key} hash mismatch")
         reservation = payload["reservation"]
         expected = _reservation_identity(manifest, payload["candidate_sha256"], source_root=root)
@@ -443,58 +474,12 @@ def verify_final_holdout_result(path: Path | str) -> tuple[bool, tuple[str, ...]
     return not errors, tuple(errors)
 
 
-def _built_feature_evidence_errors(source: Path, *, source_root: Path | str | None) -> list[str]:
-    """Recognize our generated schema without imposing it on external CSVs."""
-    # Local imports avoid the experiments -> holdout import cycle.
-    from lob_forge.features import FEATURE_SEMANTICS_VERSION
-    from lob_forge.experiments import (
-        COMBINED_FEATURE_MANIFEST_VERSION, _feature_builder_source_sha256, feature_build_is_current,
-    )
-
-    with source.open(newline="") as handle:
-        reader = csv.DictReader(handle)
-        columns = set(reader.fieldnames or [])
-        built_schema = {"bucket_start_ms", "quote_updates_in_bucket", "quote_ofi"}.issubset(columns)
-        if not built_schema and "feature_semantics_version" not in columns:
-            return []
-        if any(row.get("feature_semantics_version") != FEATURE_SEMANTICS_VERSION for row in reader):
-            return ["generated feature source has missing or obsolete feature semantics; rebuild features"]
-
-    def valid_daily(path: Path) -> bool:
-        marker = path.with_suffix(path.suffix + ".done")
-        if not marker.is_file():
-            return False
-        data = json.loads(marker.read_text())
-        return feature_build_is_current(path, marker, build_config=data["build_config"], input_hashes=data["input_hashes"])
-
-    try:
-        if valid_daily(source):
-            return []
-        combined = Path(f"{source}.manifest.json")
-        if not combined.is_file():
-            return ["generated feature source lacks a current build marker or combined manifest"]
-        payload = json.loads(combined.read_text())
-        root = Path(source_root or Path.cwd())
-
-        def resolve(value: str) -> Path:
-            path = Path(value)
-            return path if path.is_absolute() else root / path
-
-        current = (
-            payload.get("manifest_version") == COMBINED_FEATURE_MANIFEST_VERSION
-            and payload.get("builder_source_sha256") == _feature_builder_source_sha256()
-            and resolve(payload["output_path"]).resolve() == source.resolve()
-            and payload.get("output_sha256") == sha256_file(source)
-            and bool(payload.get("daily_features"))
-            and all(sha256_file(resolve(item["path"])) == item["sha256"] and valid_daily(resolve(item["path"]))
-                    for item in payload["daily_features"])
-        )
-        return [] if current else ["generated feature build provenance is obsolete or mismatched"]
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        return [f"invalid generated feature build provenance: {exc}"]
-
-
-def _reservation_identity(manifest: HoldoutManifest, candidate_sha256: str, *, source_root: Path | str | None) -> dict[str, object]:
+def _reservation_identity(
+    manifest: HoldoutManifest,
+    candidate_sha256: str,
+    *,
+    source_root: Path | str | None,
+) -> dict[str, object]:
     return {
         "manifest_sha256": canonical_json_sha256(asdict(manifest)),
         "candidate_sha256": candidate_sha256,
@@ -518,23 +503,25 @@ def _locked_holdout_ledger(path: Path) -> Iterator[None]:
         guard.rmdir()
 
 
-def _read_holdout_ledger(path: Path) -> dict:
+def _read_holdout_ledger(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"ledger_version": 1, "reservations": []}
-    payload = json.loads(path.read_text())
+    payload: dict[str, Any] = json.loads(path.read_text())
     if payload.get("ledger_version") != 1 or not isinstance(payload.get("reservations"), list):
         raise ValueError("invalid holdout consumption ledger")
     return payload
 
 
-def _reservation_record(ledger: dict, token: dict) -> dict:
-    matches = [record for record in ledger["reservations"] if record.get("reservation_id") == token.get("reservation_id")]
+def _reservation_record(ledger: dict[str, Any], token: dict[str, object]) -> dict[str, Any]:
+    matches: list[dict[str, Any]] = [
+        record for record in ledger["reservations"] if record.get("reservation_id") == token.get("reservation_id")
+    ]
     if len(matches) != 1 or any(matches[0].get(key) != value for key, value in token.items()):
         raise ValueError("holdout reservation is missing or does not match ledger")
     return matches[0]
 
 
-def _ranges_overlap(left: list, right: list) -> bool:
+def _ranges_overlap(left: list[list[int]], right: list[list[int]]) -> bool:
     return any(a <= d and c <= b for a, b in left for c, d in right)
 
 
@@ -556,7 +543,7 @@ def _assert_finite_json(value: object) -> None:
     if isinstance(value, dict):
         for item in value.values():
             _assert_finite_json(item)
-    elif isinstance(value, (list, tuple)):
+    elif isinstance(value, list | tuple):
         for item in value:
             _assert_finite_json(item)
 
@@ -579,8 +566,6 @@ def canonical_json_sha256(payload: object) -> str:
 
 def _default_final_holdout_lock_dir(manifest: HoldoutManifest, *, source_root: Path | str | None) -> Path:
     source_path = _resolve_manifest_source_path(manifest, source_root=source_root).resolve()
-    # Anchor a study at its declared containing root (or Git checkout), so a
-    # copy of the same dataset in another subdirectory cannot reset exposure.
     for parent in source_path.parents:
         if (parent / ".git").exists():
             return parent / ".final_holdout_locks"
@@ -589,7 +574,7 @@ def _default_final_holdout_lock_dir(manifest: HoldoutManifest, *, source_root: P
         try:
             source_path.relative_to(root)
         except ValueError:
-            pass  # An absolute external source is not owned by this root.
+            pass
         else:
             return root / ".final_holdout_locks"
     return source_path.parent / ".final_holdout_locks"

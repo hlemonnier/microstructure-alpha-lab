@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Iterable, Sequence
-
 
 VALID_SELECTION_METRICS = {
     "validation_macro_f1",
     "validation_balanced_accuracy",
     "validation_net_pnl",
     "validation_gross_pnl",
+    "validation_sharpe",
+    "validation_ic",
+    "validation_r2",
+    "validation_log_loss",
+    "validation_realized_spread",
 }
 
 
@@ -211,8 +215,6 @@ def _event_time(row: dict[str, str], column: str) -> int:
 
 
 def _float(value: str | None) -> float:
-    if value is None:
-        return 0.0
-    if value == "":
+    if value is None or value == "":
         return 0.0
     return float(value)

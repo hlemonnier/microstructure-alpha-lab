@@ -1,3 +1,5 @@
+import pytest
+
 from lob_forge.protocol import (
     assert_disjoint_partitions,
     assert_valid_selection_metric,
@@ -79,11 +81,19 @@ def test_purged_walk_forward_indices_apply_embargo_and_are_disjoint() -> None:
     assert_disjoint_partitions(splits)
 
 
-def test_selection_metric_rejects_test_fields() -> None:
-    assert_valid_selection_metric("validation_net_pnl")
-    try:
+def test_selection_metric_accepts_validation_and_rejects_test_fields() -> None:
+    for valid_metric in (
+        "validation_net_pnl",
+        "validation_gross_pnl",
+        "validation_sharpe",
+        "validation_ic",
+        "validation_r2",
+        "validation_log_loss",
+    ):
+        assert_valid_selection_metric(valid_metric)
+
+    with pytest.raises(ValueError, match="training/validation only"):
         assert_valid_selection_metric("test_net_pnl")
-    except ValueError as exc:
-        assert "training/validation only" in str(exc)
-    else:
-        raise AssertionError("expected test metric to be rejected")
+
+    with pytest.raises(ValueError, match="selection metric must be one of"):
+        assert_valid_selection_metric("unknown_metric")
