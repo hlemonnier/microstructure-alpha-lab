@@ -1,3 +1,27 @@
-# External Market Data
+# Market Data Directory
 
-`data/` holds local gitignored market data; downloaded inputs and generated outputs must remain uncommitted. Run `make laptop-smoke` for a bounded local sample or inspect `scripts/` for study runners.
+`data/` stores locally downloaded exchange archives and processed feature caches. All subdirectories (`data/raw/`, `data/processed/`, `data/normalized_l2/`) are gitignored and must remain uncommitted so the repository stays lightweight and reproducible.
+
+## Public Market Data Sources
+
+The empirical studies use official historical archives from Binance Vision (`https://data.binance.vision`) with SHA-256 verification against published `.CHECKSUM` files:
+
+- **USD-M Futures Top-of-Book (`futures/um/daily/bookTicker`)**: tick-level best bid/ask quotes with millisecond exchange and event timestamps.
+- **USD-M Futures Aggregated Trades (`futures/um/daily/aggTrades`)**: signed aggressive trade flow (`is_buyer_maker`) with exact execution price and quantity.
+- **Spot Aggregated Trades (`spot/daily/aggTrades`)**: spot-market trade flow used for causal spot-to-perpetual basis and lead-lag attribution.
+
+## Reproducing Datasets Locally
+
+Run the study entry points from the repository root (see [README.md](../README.md) and `configs/study.yaml` for pinned dates and symbols):
+
+```bash
+# Fast development-only reproduction (excludes terminal holdout)
+make reproduce-fast
+
+# Full multi-day study (development walk-forward + untouched terminal holdout)
+make reproduce
+```
+
+## Offline Synthetic Fixtures
+
+Small deterministic CSV fixtures used by unit tests and CI live outside `data/` in `examples/fixtures/`. Tests do not require network access or pre-downloaded market archives.

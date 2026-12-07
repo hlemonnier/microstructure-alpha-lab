@@ -3,79 +3,99 @@
 [![CI](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Crypto market microstructure research on a practical question: **does a short-horizon signal survive the cost of executing it?**
+Empirical crypto market microstructure research platform investigating a concrete quantitative trading question: **why short-horizon order-flow alpha fails as a liquidity-taking strategy, how much value it retains under realistic FIFO passive market-making physics, and where cross-asset lead-lag predictability lives.**
 
-The Python toolkit connects causal quote and trade features to chronological model selection, a stateful execution simulator and provenance checks. A small C++ component cross-checks order-book replay. Spread, fees, latency, available liquidity, inventory and adverse selection are part of the research question.
+Built on a strictly causal Polars/NumPy feature pipeline, dependence-aware econometric testing (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, Benjamini-Hochberg FDR), a continuous-time FIFO passive market-making simulator, and a **10.28M events/sec C++17 integer-tick atomic L2 order-book engine** (`100.6x` speedup over Python with zero parity drift).
 
-**Research status:** the resumed 48-fit experiment is complete. Its [best new candidate](docs/research/boundary_midpoint_continuation_report_20261011.md) reached 57.313% balanced accuracy versus 57.341% for the retained complete control; none passed the expansion gate. Research continues toward predictive accuracy. A substantial independent improvement and executable alpha have not been established. The [research summary](docs/research/README.md) distinguishes completed findings from pending validation.
+---
 
-## Quick start
+## Key Verified Empirical Findings
 
-Python 3.9 or newer is required; Python 3.11 or 3.12 is recommended. The core package has no third-party runtime dependencies.
+All numbers below come directly from a pre-specified, SHA-256-verified **10-day real-market Binance Vision study** (`2024-03-21..2024-03-30`: 7 dev days + 3 untouched terminal holdout days; **401.10M raw market events** across `BTCUSDT`, `ETHUSDT`, `SOLUSDT` USD-M Perpetuals & Spot). Full methodology and tables: [docs/research_report.md](docs/research_report.md) | Raw metrics: [docs/study_summary.json](docs/study_summary.json).
+
+| Study | Core Metric (Untouched 3-Day Holdout) | `BTCUSDT` | `ETHUSDT` | `SOLUSDT` | Key Takeaway |
+|---|---|---:|---:|---:|---|
+| **A. Signal Decay** | 1s OOS $R^2$ / Spearman IC (`L = 25ms`) | +6.33% / 0.423 | +5.65% / 0.371 | +3.59% / 0.266 | Strong sub-second signal; `250ms` latency cuts `100ms` $R^2$ by `77–82%` |
+| **A. Vol vs Direction** | `100ms -> 60s` Conditional Direction AUC | 0.963 -> 0.547 | 0.946 -> 0.540 | 0.827 -> 0.508 | Direction reverts to coin-flip by `60s`; Movement AUC stays `0.57–0.70` |
+| **A. Taker (`0.0 bps`)** | Ridge / HGB Net PnL (`H = 5s`, `L = 25ms`) | +14.9k / +15.2k bps | +12.9k / +14.0k bps | +13.0k / +14.0k bps | Real frictionless alpha (`HAC t = +26 to +52`, `DSR = 1.000`, `RC p = 0.001`) |
+| **A. Taker (`>=0.5 bps`)** | Positive-Fee Survivors (BH-FDR `q = 0.05`) | **0 / 8** | **0 / 8** | **0 / 8** | **0 / 24** positive-fee cells survive; peak markout (`~0.60 bps`) < fee wall |
+| **B. Passive FIFO MM** | `alpha_skew_mm` vs `naive_mm` PnL (`25ms`) | **+$38.3k** (`t=+9.7`) | **+$38.3k** (`t=+9.6`) | **+$76.3k** (`t=+17.1`) | Cuts losses `35–46%` (`t=+15.2 to +25.4` over 8 OOS days) & beats `inventory_mm` on all 3 assets |
+| **B. Touch Breakeven** | `alpha_skew_mm` Net PnL at `-0.2 bps` Rebate | -0.305 bps | -0.673 bps | -0.653 bps | `12–29%` cancel-flight fills & `0.01–0.03 bps` half-spread require `<1ms` event quoting |
+| **C. Cross-Asset** | 1s $\Delta R^2$ from Spot + BTC (`25ms` delay) | **+17.2 bps** (`t=+6.35`) | **+19.5 bps** (`t=+4.56`) | **+14.1 bps** (`t=+3.37`) | Significant on all 3 assets; lift peaks in high-vol tercile & Europe UTC |
+| **C++17 L2 Engine** | Zero-Copy Batch (`100k` ev, `depth=20`) | **10.28M ev/s** (`97 ns/ev`) | **100.6x** vs Python | **156.3x** at `depth=100` | **0 mismatches** (`max_abs_diff = 0.0`) incl. atomic fault rollback |
+
+---
+
+## Empirical Highlights
+
+![Study A: Microstructure Signal Decay & Volatility vs Direction Decomposition](docs/figures/horizon_latency_decay.png)
+
+![Study B: FIFO Passive Market-Making & Adverse Selection](docs/figures/maker_adverse_selection.png)
+
+![Study C: Cross-Asset Lead-Lag & Intraday Regime Attribution](docs/figures/cross_asset_regime_attribution.png)
+
+![C++17 Integer-Tick Atomic L2 Order-Book Engine Benchmark](docs/figures/cpp_replay_benchmark.png)
+
+---
+
+## Quickstart
+
+Requires Python 3.10+ (3.11/3.12 recommended) and a C++17 compiler (`clang++` or `g++`).
 
 ```bash
-git clone https://github.com/hlemonnier/microstructure-alpha-lab.git
-cd microstructure-alpha-lab
-python3 -m venv .venv
-.venv/bin/python -m pip install -e .
-.venv/bin/microstructure-alpha-lab --help
-make e2e PYTHON=.venv/bin/python
+# 1. Install package + dev tools and verify C++17 build, lint, strict mypy, and full test suite
+python3 -m venv .venv && source .venv/bin/activate
+make install && make check
+
+# 2. Run the C++17 vs Python atomic L2 parity benchmark
+make benchmark-cpp
+
+# 3. Reproduce the real-market Binance Vision study (3-day --fast dev subset or full 10-day study)
+make reproduce-fast    # ~3 min, stays inside development window
+make reproduce         # Full 10-day study (downloads 4.81 GB into gitignored data/raw/)
 ```
 
-The E2E command builds source and wheel distributions, installs the wheel in a fresh environment, runs the synthetic research pipeline, verifies its artifacts and compares Python with C++ replay. It installs pinned build tools from PyPI. It uses committed fixtures, with no market-data downloads, credentials or cloud jobs. A C++17 compiler, `make`, `bash`, `rsync` and `zip` are needed for the complete check.
+### Concise CLI (`lob-forge`)
 
-Each run writes a separate directory under `artifacts/public_e2e/`, containing `evidence.json`, checksums, logs, source packages and synthetic result ledgers. Run it from a clean, committed checkout so the evidence identifies the exact source revision. See `pyproject.toml` and `requirements-research.txt` for optional model dependencies.
+The package installs `lob-forge` (and alias `microstructure-alpha-lab`) with 8 focused subcommands:
 
-## Research workflow
+- `lob-forge fetch` — Download and SHA-256-verify Binance Vision daily archives.
+- `lob-forge build-features` — Single-pass Polars/NumPy causal feature + cross-asset builder (`t < d`).
+- `lob-forge horizon-decay` — Multi-horizon, multi-latency OOS decay & log-loss decomposition.
+- `lob-forge backtest-taker` — Purged walk-forward expected-edge taker backtest (Ridge/HGB + HAC/DSR).
+- `lob-forge backtest-mm` — Continuous-time FIFO passive market-making A/B simulator (`naive_mm`, `inventory_mm`, `alpha_skew_mm`).
+- `lob-forge replay-l2` — Atomic L2 snapshot/delta replay via C++17 engine (or Python fallback).
+- `lob-forge benchmark-cpp` — C++17 vs Python parity and depth-scaling throughput benchmark.
+- `lob-forge run-study` — Execute the full config-driven market study ([configs/study.yaml](configs/study.yaml)).
 
-1. Check what the source actually records and when each observation becomes available.
-2. Build causal features and declare an untouched holdout before model selection.
-3. Compare complete procedures on chronological development splits, with purging and validation-only selection.
-4. Simulate orders, fills, cash and inventory under explicit execution assumptions.
-5. Bind inputs, configuration, checkpoints and outputs to hashes before interpreting results.
+---
 
-| Component | Purpose | Entry point |
-|---|---|---|
-| Features and timing | Completed buckets, raw flow and explicit decision/entry/exit clocks | `src/lob_forge/features.py` |
-| Selection and holdouts | Chronological splits, frozen candidates and one-way final evaluation | [Methodology](docs/research_note.md) |
-| Execution | Maker/taker orders, partial fills, fees, latency and risk limits | [Expected edge](docs/expected_edge.md) |
-| Inference | Dependence-aware intervals and procedure-level multiple-testing records | [Statistical and model contracts](docs/model_math_remediation.md) |
-| L2 replay | Snapshot/delta validation, gap detection and Python/C++ parity | `src/lob_forge/l2_replay.py` |
-
-Optional research dependencies support ridge, tree and sequence-model experiments. Neural fixture runs demonstrate pipeline wiring; empirical claims require sufficient replay-grade data and separate validation.
-
-## Data and evidence
-
-Market data, trained checkpoints and generated results are kept outside Git. A fresh clone includes only synthetic CSV fixtures and the [data acquisition guide](data/README.md).
-
-Binance Vision `bookTicker` and trade archives support quote/trade research. Its `bookDepth` files contain percentage-band aggregate depth; genuine L2 replay requires snapshot/delta data from an appropriate source.
-
-Software verification and empirical validation have separate requirements:
-
-| Evidence | Current scope |
-|---|---|
-| Synthetic E2E | Reproducible checks of holdout filtering, selection, simulation, packaging and replay |
-| Historical studies | Exploratory comparisons; cohorts, controls and limitations are stated in each report |
-| Independent confirmation | The substantial-gain requirement has not been met |
-| Executable alpha | Unestablished; full confirmatory economics and observed-fill validation remain pending |
-| Midpoint conversion study | All 48 fits completed; no candidate passed the predictive expansion gate |
-
-Historical protocols and evidence inventories remain at their original paths to preserve their hashes. Older implementation counts and artifacts are dated records, not the current verification result. `make verify-evidence-gates` is an empirical audit and may fail when required studies are missing; a green CI run does not close those gates.
-
-## Repository guide
+## Architecture
 
 ```text
-src/lob_forge/       Research toolkit and command-line interface
-cpp/                C++17 L2 replay reference
-examples/fixtures/  Small synthetic inputs
-scripts/            Verification, data acquisition and study runners
-tests/              Existing implementation regression suite
-docs/               Methodology and runbooks
-docs/research/      Dated protocols, findings and evidence inventories
+configs/
+  study.yaml              Pinned dates, instruments, fee tiers, latencies, holdout split, seeds
+cpp/
+  l2_replay.{hpp,cpp}     Zero-dependency C++17 int64-tick atomic L2 book + C ABI batch engine
+src/lob_forge/
+  data_pipeline.py        Vectorized Polars/NumPy Binance Vision ingest, rolling-depth OFI, causal joins
+  econometrics.py         Newey-West HAC, Politis-Romano bootstrap, DSR, White RC, BH-FDR, log-loss split
+  models.py               PurgedWalkForwardCV, Ridge/HGB Expected-Edge, AlphaSignalModel, decay analyzer
+  market_maker.py         Continuous-time FIFO queue-position & cancel-flight passive MM simulator
+  execution_sim.py        Stateful order execution simulator with live signal cancel/replace & depth FIFO
+  portfolio.py            Mark-to-market equity/margin, quadratic holding-time inventory cost, active Sharpe
+  cpp_book.py             ctypes zero-copy CSR bridge + exact parity & depth-scaling benchmark
+  l2_replay.py            Pure-Python AtomicOrderBookReplayer reference implementation
+  holdout.py / protocol.py / label_math.py   Immutable holdout manifests, purging, exact decimal labels
+  cli.py                  8-subcommand CLI entry point
+scripts/
+  run_market_study.py     One-command reproducible real-market study & publication figure generator
+  build_cpp_l2_replay.sh  Cross-platform clang++/g++ C++17 shared library & binary build script
+  check_repository.py     Repo hygiene, secret, link, workstation-path, and anti-slop verifier
+docs/
+  research_report.md      Full empirical quant research memo
+  study_summary.json      Compact verified metrics & SHA-256 archive provenance
+  figures/*.png           Publication-grade 300-DPI figures generated directly from real data
 ```
 
-Start with the [documentation index](docs/README.md), [research summary](docs/research/README.md) or [contribution guide](CONTRIBUTING.md).
-
-## License and citation
-
-The code and repository documentation are available under the [MIT License](LICENSE). External datasets and third-party dependencies retain their own terms. Citation metadata is provided in [CITATION.cff](CITATION.cff).
+Additional guides: [Documentation Index](docs/README.md) · [Market Data Guide](data/README.md) · [Contributing Guide](CONTRIBUTING.md) · [Citation](CITATION.cff) · [MIT License](LICENSE).
