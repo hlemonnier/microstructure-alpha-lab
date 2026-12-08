@@ -507,8 +507,8 @@ def _build_sim_buffers(prepared: PreparedTickStream, cancel_ahead_fraction: floa
     if has_gaps and cancel_ahead_fraction > 0.0:
         bid_factor = 1.0 - cancel_ahead_fraction * prepared.raw_bid_drop_ratio
         ask_factor = 1.0 - cancel_ahead_fraction * prepared.raw_ask_drop_ratio
-        bid_zero_prefix = np.cumsum((bid_factor <= 1e-15).astype(np.int32))
-        ask_zero_prefix = np.cumsum((ask_factor <= 1e-15).astype(np.int32))
+        bid_zero_prefix = np.cumsum(bid_factor <= 1e-15, dtype=np.int32)
+        ask_zero_prefix = np.cumsum(ask_factor <= 1e-15, dtype=np.int32)
         bid_log_prefix = np.cumsum(np.log(np.where(bid_factor > 1e-15, bid_factor, 1.0)))
         ask_log_prefix = np.cumsum(np.log(np.where(ask_factor > 1e-15, ask_factor, 1.0)))
     else:

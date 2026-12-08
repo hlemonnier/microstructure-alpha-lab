@@ -1225,11 +1225,11 @@ class OnlineRLSAlpha:
         p += p.T
         p *= 0.5
         diag = p.diagonal()
-        if float(diag.min()) < self.min_p_diag:
+        if float(np.min(diag)) < self.min_p_diag:
             idx = np.flatnonzero(diag < self.min_p_diag)
             p[idx, idx] = self.min_p_diag
             diag = p.diagonal()
-        if float(diag.max()) > self.max_p_diag:
+        if float(np.max(diag)) > self.max_p_diag:
             # PSD-preserving symmetric diagonal scaling D P D.
             scale = np.minimum(1.0, np.sqrt(self.max_p_diag / np.maximum(diag, self.min_p_diag)))
             p *= scale[:, None]
