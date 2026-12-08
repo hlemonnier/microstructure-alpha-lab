@@ -38,12 +38,18 @@ from lob_forge.l2_replay import (
     L2Side,
     iter_l2_events,
 )
+from lob_forge.l2_study import L2StudyConfig, run_real_l2_study
 from lob_forge.market_maker import (
     AlphaSignalStream,
+    EventDrivenAlphaWeights,
     MarketMakerConfig,
     RawTickStream,
+    build_event_driven_alpha_stream,
     compare_mm_strategies,
+    fit_event_driven_alpha_weights,
+    predict_event_driven_alpha,
     prepare_tick_stream,
+    run_mm_latency_pareto_sweep,
 )
 from lob_forge.models import (
     AlphaBackend,
@@ -51,6 +57,11 @@ from lob_forge.models import (
     analyze_horizon_latency_decay,
     decay_results_to_dataframe,
     run_purged_taker_walk_forward,
+)
+from lob_forge.portfolio_mm import (
+    PortfolioMMConfig,
+    compare_portfolio_mm_modes,
+    estimate_causal_betas,
 )
 
 
@@ -75,6 +86,37 @@ def _parse_str_list(raw: str) -> list[str]:
     return values
 
 
+def _parse_symbol_path_map(entries: Sequence[str], *, flag: str) -> dict[str, Path]:
+    mapping: dict[str, Path] = {}
+    for raw in entries:
+        if "=" not in raw:
+            raise ValueError(f"{flag} entries must use SYMBOL=PATH format, got: {raw!r}")
+        sym_raw, path_raw = raw.split("=", maxsplit=1)
+        sym = sym_raw.strip().upper()
+        path_str = path_raw.strip()
+        if not sym or not path_str:
+            raise ValueError(f"{flag} entries must have non-empty SYMBOL and PATH, got: {raw!r}")
+        mapping[sym] = Path(path_str)
+    if not mapping:
+        raise ValueError(f"{flag} requires at least one SYMBOL=PATH entry")
+    return mapping
+
+
+def _parse_symbol_float_map(raw: str | None) -> dict[str, float]:
+    if raw is None or not raw.strip():
+        return {}
+    mapping: dict[str, float] = {}
+    for token in raw.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise ValueError(f"Expected SYMBOL=VALUE pairs, got: {tok!r}")
+        sym_raw, val_raw = tok.split("=", maxsplit=1)
+        mapping[sym_raw.strip().upper()] = float(val_raw.strip())
+    return mapping
+
+
 def _read_table(path: Path) -> pl.DataFrame:
     if path.suffix.lower() == ".parquet":
         return pl.read_parquet(path)
@@ -92,6 +134,21 @@ def _write_table(df: pl.DataFrame, path: Path) -> None:
 def _write_json(payload: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _load_alpha_signals(path: Path) -> AlphaSignalStream:
+    sig_df = _read_table(path)
+    ts_col = "signal_ts_ms" if "signal_ts_ms" in sig_df.columns else "decision_time_ms"
+    vol = (
+        np.asarray(sig_df["vol_bps"].cast(pl.Float64).to_numpy(), dtype=np.float64)
+        if "vol_bps" in sig_df.columns
+        else None
+    )
+    return AlphaSignalStream(
+        signal_ts_ms=np.asarray(sig_df[ts_col].cast(pl.Int64).to_numpy(), dtype=np.int64),
+        alpha_bps=np.asarray(sig_df["alpha_bps"].cast(pl.Float64).to_numpy(), dtype=np.float64),
+        vol_bps=vol,
+    )
 
 
 def _select_feature_cols(df: pl.DataFrame) -> list[str]:
@@ -315,22 +372,27 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
     trades = read_agg_trades(args.trades)
     raw_stream = RawTickStream.from_streams(quotes, trades)
 
-    signals: AlphaSignalStream | None = None
-    if args.signals is not None:
-        sig_df = _read_table(args.signals)
-        ts_col = "signal_ts_ms" if "signal_ts_ms" in sig_df.columns else "decision_time_ms"
-        vol = (
-            np.asarray(sig_df["vol_bps"].cast(pl.Float64).to_numpy(), dtype=np.float64)
-            if "vol_bps" in sig_df.columns
-            else None
-        )
-        signals = AlphaSignalStream(
-            signal_ts_ms=np.asarray(sig_df[ts_col].cast(pl.Int64).to_numpy(), dtype=np.int64),
-            alpha_bps=np.asarray(sig_df["alpha_bps"].cast(pl.Float64).to_numpy(), dtype=np.float64),
-            vol_bps=vol,
-        )
+    signals_1hz: AlphaSignalStream | None = _load_alpha_signals(args.signals) if args.signals is not None else None
+    event_weights: EventDrivenAlphaWeights | None = None
+    signals_event: AlphaSignalStream | None = None
+    if args.event_driven or args.pareto:
+        if args.train_quotes is not None and args.train_trades is not None:
+            tr_q = read_book_ticker(args.train_quotes)
+            tr_t = read_agg_trades(args.train_trades)
+            tr_stream = RawTickStream.from_streams(tr_q, tr_t)
+            event_weights = fit_event_driven_alpha_weights(
+                tr_stream,
+                horizon_ms=1000,
+                latency_ms=args.order_latency_ms,
+                min_interval_ms=args.event_min_interval_ms,
+            )
+            signals_event = predict_event_driven_alpha(raw_stream, event_weights)
+        else:
+            signals_event = build_event_driven_alpha_stream(
+                raw_stream,
+                min_interval_ms=args.event_min_interval_ms,
+            )
 
-    prepared = prepare_tick_stream(raw_stream, signals)
     base_cfg = MarketMakerConfig(
         quote_notional=args.quote_notional,
         max_inventory_notional=args.max_inventory_notional,
@@ -343,10 +405,53 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
         cancel_ahead_fraction=args.cancel_ahead_fraction,
         alpha_skew_weight=args.alpha_skew_weight,
         alpha_cancel_threshold_bps=args.alpha_cancel_threshold_bps,
+        queue_preserve_fraction=args.queue_preserve_fraction,
+        hysteresis_override_bps=args.hysteresis_override_bps,
+        passive_offset_ticks=args.passive_offset_ticks,
+        vol_spread_mult=args.vol_spread_mult,
+        min_spread_bps=args.min_spread_bps,
     )
+
+    if args.pareto:
+        sweep = run_mm_latency_pareto_sweep(
+            raw_stream,
+            base_config=base_cfg,
+            signals_1hz=signals_1hz,
+            signals_event=signals_event,
+            event_weights=event_weights,
+            latencies_ms=args.latencies_ms,
+            passive_offset_grid=args.passive_offsets,
+            vol_spread_grid=args.vol_spread_mults,
+            queue_preserve_grid=args.queue_preserve_fractions,
+            maker_fee_tiers_bps=args.maker_fee_grid,
+            pareto_latency_ms=args.pareto_latency_ms,
+        )
+        payload: dict[str, Any] = sweep.to_dict()
+        if event_weights is not None:
+            payload["event_alpha_weights"] = event_weights.to_dict()
+        if args.output is not None:
+            _write_json(payload, args.output)
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(
+                f"MM Latency & Pareto Sweep: {len(sweep.latency_curve)} latency points, "
+                f"{len(sweep.pareto_grid)} Pareto grid points ({len(sweep.pareto_frontier)} frontier)"
+            )
+            for pt in sweep.latency_curve:
+                if pt.strategy_label in {"alpha_skew_mm_event", "queue_preserve_mm"}:
+                    print(
+                        f"  {pt.strategy_label:<20} L={pt.latency_ms:3d}ms fills={pt.fills_total:6d} "
+                        f"RS={pt.realized_spread_bps:+.4f}bps AS={pt.adverse_selection_bps:+.4f}bps "
+                        f"flight={pt.cancel_flight_fill_pct:5.1f}%"
+                    )
+        return 0
+
+    active_signals = signals_event if args.event_driven else signals_1hz
+    prepared = prepare_tick_stream(raw_stream, active_signals)
     results = compare_mm_strategies(
         prepared,
-        signals,
+        active_signals,
         base_config=base_cfg,
         strategies=tuple(args.strategies),
     )
@@ -357,14 +462,14 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(
-            f"{'Strategy':<15} {'Fills':>7} {'Turnover($)':>13} {'AS_1s(bps)':>11} "
+            f"{'Strategy':<18} {'Fills':>7} {'Turnover($)':>13} {'AS_1s(bps)':>11} "
             f"{'RS_1s(bps)':>11} {'NetPnL($)':>11} {'Net(bps)':>9}"
         )
         for name, res in results.items():
             as_1s = res.adverse_selection_bps.get(1000, float("nan"))
             rs_1s = res.realized_spread_bps.get(1000, float("nan"))
             print(
-                f"{name:<15} {res.fills_total:7d} {res.turnover_notional:13.2f} "
+                f"{name:<18} {res.fills_total:7d} {res.turnover_notional:13.2f} "
                 f"{as_1s:11.4f} {rs_1s:11.4f} {res.net_flattened_pnl_usd:11.2f} {res.net_pnl_bps_on_turnover:9.4f}"
             )
     return 0
@@ -449,6 +554,162 @@ def _cmd_replay_l2(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_l2_study(args: argparse.Namespace) -> int:
+    cfg = L2StudyConfig(
+        source_id=args.source,
+        symbols=tuple(sym.upper() for sym in args.symbols),
+        session_dates=tuple(args.dates),
+        horizons_ms=tuple(args.horizons_ms),
+        latency_ms=args.latency_ms,
+        grid_ms=args.grid_ms,
+        include_hgb=not args.no_hgb,
+        max_events_per_archive=args.max_events,
+    )
+    result = run_real_l2_study(
+        cfg,
+        raw_root=args.raw_root,
+        processed_root=args.processed_root,
+        download_missing=not args.no_download,
+        recompute=args.recompute,
+        require_cpp=not args.allow_python_fallback,
+    )
+    payload = result.to_dict()
+    if args.output is not None:
+        _write_json(payload, args.output)
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        tel = result.pooled_summary["telemetry"]
+        print(
+            f"Real L2 Multi-Level Study ({result.source_id}, symbols={','.join(result.symbols)}, "
+            f"dates={','.join(result.session_dates)}):"
+        )
+        print(
+            f"  C++17 Replay: {tel['total_atomic_events']:,d} events, "
+            f"{tel['total_level_updates']:,d} level updates, "
+            f"{tel['cpp_levels_per_sec'] / 1e6:.2f}M lvl/s, "
+            f"all_parity_passed={tel['all_parity_passed']} ({tel['days_replayed']} archives)"
+        )
+        for sym, sym_res in result.by_symbol.items():
+            for row in sym_res.horizon_results:
+                if row.model_name == "ridge" and row.band_name == "L1+L2..L10":
+                    print(
+                        f"  {sym:<8} H={row.horizon_ms:4d}ms Ridge L1+L2..L10: "
+                        f"R2={row.oos_r2_bps:7.2f}bps (dR2={row.delta_r2_vs_l1_bps:+6.2f}bps, "
+                        f"HAC t={row.hac_t_stat:+5.2f}, IC={row.oos_spearman_ic:.4f})"
+                    )
+    return 0
+
+
+def _cmd_backtest_portfolio_mm(args: argparse.Namespace) -> int:
+    quote_paths = _parse_symbol_path_map(args.quotes, flag="--quotes")
+    trade_paths = _parse_symbol_path_map(args.trades, flag="--trades")
+    symbols = sorted(quote_paths.keys())
+    if set(trade_paths.keys()) != set(symbols):
+        raise ValueError(
+            f"--quotes symbols {symbols} must match --trades symbols {sorted(trade_paths.keys())}"
+        )
+    hedge_symbol = args.hedge_symbol.upper()
+    if hedge_symbol not in quote_paths:
+        raise ValueError(f"--hedge-symbol '{hedge_symbol}' must appear in --quotes")
+
+    streams: dict[str, RawTickStream] = {}
+    for sym in symbols:
+        q = read_book_ticker(quote_paths[sym])
+        t = read_agg_trades(trade_paths[sym])
+        streams[sym] = RawTickStream.from_streams(q, t)
+
+    signals_map: dict[str, AlphaSignalStream | None] | None = None
+    if args.signals is not None:
+        sig_paths = _parse_symbol_path_map(args.signals, flag="--signals")
+        signals_map = {sym: _load_alpha_signals(sig_paths[sym]) if sym in sig_paths else None for sym in symbols}
+
+    beta_est_dict: dict[str, Any] | None = None
+    betas: dict[str, float] = {hedge_symbol: 1.0}
+    if args.beta_train_quotes is not None:
+        tr_q_paths = _parse_symbol_path_map(args.beta_train_quotes, flag="--beta-train-quotes")
+        tr_streams: dict[str, RawTickStream] = {}
+        for sym, path in tr_q_paths.items():
+            q = read_book_ticker(path)
+            tr_streams[sym] = RawTickStream(
+                quote_ts_ms=np.asarray(q.ts_ms, dtype=np.int64),
+                bid=np.asarray(q.bid, dtype=np.float64),
+                bid_qty=np.asarray(q.bid_qty, dtype=np.float64),
+                ask=np.asarray(q.ask, dtype=np.float64),
+                ask_qty=np.asarray(q.ask_qty, dtype=np.float64),
+                trade_ts_ms=np.empty(0, dtype=np.int64),
+                trade_price=np.empty(0, dtype=np.float64),
+                trade_qty=np.empty(0, dtype=np.float64),
+                trade_is_sell=np.empty(0, dtype=np.bool_),
+            )
+        beta_est = estimate_causal_betas(
+            tr_streams,
+            hedge_symbol=hedge_symbol,
+            return_interval_ms=args.beta_return_interval_ms,
+        )
+        betas.update(beta_est.betas)
+        beta_est_dict = beta_est.to_dict()
+    if args.betas is not None:
+        betas.update(_parse_symbol_float_map(args.betas))
+    for sym in symbols:
+        betas.setdefault(sym, 1.0)
+
+    tick_map = _parse_symbol_float_map(args.tick_sizes)
+    lot_map = _parse_symbol_float_map(args.lot_sizes)
+
+    base_mm = MarketMakerConfig(
+        strategy=args.strategy,
+        quote_notional=args.quote_notional,
+        max_inventory_notional=args.max_inventory_notional,
+        maker_fee_bps=args.maker_fee_bps,
+        order_latency_ms=args.order_latency_ms,
+        cancel_latency_ms=args.cancel_latency_ms,
+    )
+    port_cfg = PortfolioMMConfig(
+        hedge_symbol=hedge_symbol,
+        base_config=base_mm,
+        asset_tick_sizes=tick_map,
+        asset_lot_sizes=lot_map,
+        betas=betas,
+        local_inv_weight=args.local_inv_weight,
+        portfolio_delta_weight=args.portfolio_delta_weight,
+        max_portfolio_beta_delta_usd=args.max_portfolio_beta_delta_usd,
+        hedge_trigger_usd=args.hedge_trigger_usd,
+        hedge_target_usd=args.hedge_target_usd,
+        hedge_cooldown_ms=args.hedge_cooldown_ms,
+        hedge_taker_fee_bps=args.hedge_taker_fee_bps,
+        initial_capital=args.initial_capital,
+    )
+    results = compare_portfolio_mm_modes(
+        streams,
+        signals_map,
+        base_config=port_cfg,
+        modes=tuple(args.modes),
+    )
+    payload: dict[str, Any] = {
+        "betas": betas,
+        "beta_estimate": beta_est_dict,
+        "modes": {mode: res.to_dict(include_series=False) for mode, res in results.items()},
+    }
+    if args.output is not None:
+        _write_json(payload, args.output)
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"{'Mode':<24} {'NetPnL($)':>11} {'MaxDD($)':>10} {'PeakDelta($)':>13} "
+            f"{'Hedges':>7} {'HedgeCost($)':>13} {'DD_Red%':>8}"
+        )
+        for mode, res in results.items():
+            dd_red = res.drawdown_reduction_pct if res.drawdown_reduction_pct is not None else 0.0
+            print(
+                f"{mode:<24} {res.total_net_pnl_usd:11.2f} {res.portfolio_max_drawdown_usd:10.2f} "
+                f"{res.peak_abs_net_beta_delta_usd:13.2f} {res.hedge_trade_count:7d} "
+                f"{res.total_hedge_cost_usd:13.2f} {dd_red:+7.1f}%"
+            )
+    return 0
+
+
 def _cmd_benchmark_cpp(args: argparse.Namespace) -> int:
     result = benchmark_l2_replay(
         num_events=args.events,
@@ -515,7 +776,7 @@ def _cmd_run_study(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lob-forge",
-        description="Microstructure Alpha Lab: causal crypto microstructure research, execution simulation, and C++17 L2 replay.",
+        description="Microstructure Alpha Lab: causal crypto microstructure research, passive/portfolio MM, and C++17 L2 replay.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -588,10 +849,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_taker.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_taker.set_defaults(func=_cmd_backtest_taker)
 
-    p_mm = sub.add_parser("backtest-mm", help="Run FIFO passive market-making and adverse-selection backtest.")
+    p_mm = sub.add_parser("backtest-mm", help="Run FIFO passive MM, event-driven alpha, and latency/Pareto sweep.")
     p_mm.add_argument("--quotes", type=Path, required=True, help="Raw bookTicker quotes path.")
     p_mm.add_argument("--trades", type=Path, required=True, help="Raw aggTrades path.")
-    p_mm.add_argument("--signals", type=Path, default=None, help="Optional causal alpha signal table (.parquet/.csv).")
+    p_mm.add_argument("--signals", type=Path, default=None, help="Optional causal 1Hz alpha signal table (.parquet/.csv).")
+    p_mm.add_argument("--event-driven", action="store_true", help="Use strictly causal sub-second event-driven alpha stream.")
+    p_mm.add_argument("--train-quotes", type=Path, default=None, help="Optional dev-day quotes for OOS event-alpha fitting.")
+    p_mm.add_argument("--train-trades", type=Path, default=None, help="Optional dev-day trades for OOS event-alpha fitting.")
+    p_mm.add_argument("--event-min-interval-ms", type=int, default=50, help="Minimum event-alpha trigger interval in ms.")
+    p_mm.add_argument("--pareto", action="store_true", help="Run latency breakeven + Realized Spread vs Fill Rate Pareto sweep.")
+    p_mm.add_argument("--latencies-ms", type=_parse_int_list, default=[0, 1, 2, 5, 10, 25, 100])
+    p_mm.add_argument("--passive-offsets", type=_parse_int_list, default=[0, 1, 2])
+    p_mm.add_argument("--vol-spread-mults", type=_parse_float_list, default=[0.0, 0.25, 0.5])
+    p_mm.add_argument("--queue-preserve-fractions", type=_parse_float_list, default=[0.0, 0.35, 0.7])
+    p_mm.add_argument("--maker-fee-grid", type=_parse_float_list, default=[-0.2, 0.0])
+    p_mm.add_argument("--pareto-latency-ms", type=int, default=None)
     p_mm.add_argument("--strategies", type=_parse_str_list, default=["naive_mm", "inventory_mm", "alpha_skew_mm"])
     p_mm.add_argument("--order-latency-ms", type=int, default=25)
     p_mm.add_argument("--cancel-latency-ms", type=int, default=25)
@@ -604,6 +876,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mm.add_argument("--cancel-ahead-fraction", type=float, default=0.5)
     p_mm.add_argument("--alpha-skew-weight", type=float, default=1.0)
     p_mm.add_argument("--alpha-cancel-threshold-bps", type=float, default=0.5)
+    p_mm.add_argument("--queue-preserve-fraction", type=float, default=0.35)
+    p_mm.add_argument("--hysteresis-override-bps", type=float, default=0.75)
+    p_mm.add_argument("--passive-offset-ticks", type=int, default=0)
+    p_mm.add_argument("--vol-spread-mult", type=float, default=0.0)
+    p_mm.add_argument("--min-spread-bps", type=float, default=0.0)
     p_mm.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
     p_mm.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_mm.set_defaults(func=_cmd_backtest_mm)
@@ -620,6 +897,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_l2.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_l2.set_defaults(func=_cmd_replay_l2)
 
+    p_l2_study = sub.add_parser(
+        "l2-study",
+        help="Run the real multi-level L2 C++17 replay and depth-band OOS predictability study.",
+    )
+    p_l2_study.add_argument("--source", choices=["bybit", "tardis"], default="bybit")
+    p_l2_study.add_argument("--symbols", type=_parse_str_list, default=["BTCUSDT", "ETHUSDT"])
+    p_l2_study.add_argument("--dates", type=_parse_str_list, default=["2024-03-25", "2024-03-26"])
+    p_l2_study.add_argument("--horizons-ms", type=_parse_int_list, default=[100, 500, 1000, 5000])
+    p_l2_study.add_argument("--latency-ms", type=int, default=25)
+    p_l2_study.add_argument("--grid-ms", type=int, default=1000)
+    p_l2_study.add_argument("--raw-root", type=Path, default=Path("data/raw"))
+    p_l2_study.add_argument("--processed-root", type=Path, default=Path("data/processed/l2"))
+    p_l2_study.add_argument("--max-events", type=int, default=None, help="Optional event cap per archive.")
+    p_l2_study.add_argument("--no-hgb", action="store_true", help="Skip HGB robustness check.")
+    p_l2_study.add_argument("--no-download", action="store_true", help="Require L2 archives to exist locally.")
+    p_l2_study.add_argument("--recompute", action="store_true", help="Ignore cached L2 feature parquets.")
+    p_l2_study.add_argument("--allow-python-fallback", action="store_true", help="Allow Python L2 fallback if C++ unavailable.")
+    p_l2_study.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
+    p_l2_study.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_l2_study.set_defaults(func=_cmd_l2_study)
+
+    p_pmm = sub.add_parser(
+        "backtest-portfolio-mm",
+        help="Run synchronized multi-asset beta-neutral portfolio MM and BTC hedging comparison.",
+    )
+    p_pmm.add_argument("--quotes", nargs="+", required=True, help="Per-symbol quotes as SYMBOL=PATH pairs.")
+    p_pmm.add_argument("--trades", nargs="+", required=True, help="Per-symbol trades as SYMBOL=PATH pairs.")
+    p_pmm.add_argument("--signals", nargs="+", default=None, help="Optional per-symbol alpha tables as SYMBOL=PATH.")
+    p_pmm.add_argument(
+        "--beta-train-quotes",
+        nargs="+",
+        default=None,
+        help="Optional prior/dev-day quotes as SYMBOL=PATH for causal OLS beta estimation.",
+    )
+    p_pmm.add_argument("--beta-return-interval-ms", type=int, default=60000)
+    p_pmm.add_argument("--betas", default=None, help="Optional explicit betas (e.g., ETHUSDT=0.95,SOLUSDT=1.09).")
+    p_pmm.add_argument("--tick-sizes", default=None, help="Optional per-symbol ticks (e.g., BTCUSDT=0.1,ETHUSDT=0.01).")
+    p_pmm.add_argument("--lot-sizes", default=None, help="Optional per-symbol lots (e.g., BTCUSDT=0.001,SOLUSDT=1.0).")
+    p_pmm.add_argument("--hedge-symbol", default="BTCUSDT", help="Anchor hedge symbol (default: BTCUSDT).")
+    p_pmm.add_argument(
+        "--modes",
+        type=_parse_str_list,
+        default=["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"],
+    )
+    p_pmm.add_argument("--strategy", choices=["naive_mm", "inventory_mm", "alpha_skew_mm"], default="alpha_skew_mm")
+    p_pmm.add_argument("--order-latency-ms", type=int, default=25)
+    p_pmm.add_argument("--cancel-latency-ms", type=int, default=25)
+    p_pmm.add_argument("--maker-fee-bps", type=float, default=0.0)
+    p_pmm.add_argument("--hedge-taker-fee-bps", type=float, default=2.0)
+    p_pmm.add_argument("--quote-notional", type=float, default=10000.0)
+    p_pmm.add_argument("--max-inventory-notional", type=float, default=50000.0)
+    p_pmm.add_argument("--local-inv-weight", type=float, default=0.5)
+    p_pmm.add_argument("--portfolio-delta-weight", type=float, default=0.5)
+    p_pmm.add_argument("--max-portfolio-beta-delta-usd", type=float, default=35000.0)
+    p_pmm.add_argument("--hedge-trigger-usd", type=float, default=35000.0)
+    p_pmm.add_argument("--hedge-target-usd", type=float, default=15000.0)
+    p_pmm.add_argument("--hedge-cooldown-ms", type=int, default=15000)
+    p_pmm.add_argument("--initial-capital", type=float, default=150000.0)
+    p_pmm.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
+    p_pmm.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_pmm.set_defaults(func=_cmd_backtest_portfolio_mm)
+
     p_bench = sub.add_parser("benchmark-cpp", help="Benchmark C++17 integer-tick L2 engine vs pure Python.")
     p_bench.add_argument("--events", type=int, default=100_000, help="Number of synthetic L2 events (default: 100000).")
     p_bench.add_argument("--depth", type=int, default=20, help="Book depth per side (default: 20).")
@@ -633,7 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_study = sub.add_parser("run-study", help="Run the full reproducible real-market microstructure study.")
     p_study.add_argument("--config", type=Path, default=Path("configs/study.yaml"), help="Path to study YAML config.")
-    p_study.add_argument("--fast", action="store_true", help="Run bounded 3-day laptop reproduction subset.")
+    p_study.add_argument("--fast", action="store_true", help="Run bounded fast reproduction subset.")
     p_study.add_argument("--skip-download", action="store_true", help="Require archives to exist in local cache.")
     p_study.add_argument("--output-summary", type=Path, default=None, help="Override summary JSON destination.")
     p_study.add_argument("--figures-dir", type=Path, default=None, help="Override figures output directory.")

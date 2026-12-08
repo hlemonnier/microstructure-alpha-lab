@@ -1,10 +1,11 @@
-"""Offline unit and integration tests for the concise lob-forge CLI."""
+"""Offline unit and integration tests for the 10-subcommand lob-forge CLI."""
 
 from __future__ import annotations
 
 import csv
 import io
 import json
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -16,13 +17,22 @@ from lob_forge.cli import build_parser, main
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _write_synthetic_quotes_and_trades(tmp_path: Path, n_seconds: int = 180) -> tuple[Path, Path]:
-    rng = np.random.default_rng(7)
-    base_ts = 1_711_584_000_000  # 2024-03-28 00:00:00 UTC
-    quotes_path = tmp_path / "BTCUSDT-bookTicker-2024-03-28.csv"
-    trades_path = tmp_path / "BTCUSDT-aggTrades-2024-03-28.csv"
+def _write_synthetic_quotes_and_trades(
+    tmp_path: Path,
+    *,
+    symbol: str = "BTCUSDT",
+    date_str: str = "2024-03-28",
+    base_price: float = 70_000.0,
+    tick_size: float = 0.1,
+    n_seconds: int = 180,
+    seed: int = 7,
+    base_ts: int = 1_711_584_000_000,
+) -> tuple[Path, Path]:
+    rng = np.random.default_rng(seed)
+    quotes_path = tmp_path / f"{symbol}-bookTicker-{date_str}.csv"
+    trades_path = tmp_path / f"{symbol}-aggTrades-{date_str}.csv"
 
-    mid = 70_000.0
+    mid = base_price
     quote_rows: list[list[object]] = []
     trade_rows: list[list[object]] = []
     uid = 1
@@ -30,19 +40,19 @@ def _write_synthetic_quotes_and_trades(tmp_path: Path, n_seconds: int = 180) -> 
     for sec in range(n_seconds):
         for sub in (100, 400, 700, 950):
             ts = base_ts + sec * 1000 + sub
-            shock = float(rng.normal(0.0, 0.8))
-            mid = max(60_000.0, round((mid + shock) * 10.0) / 10.0)
-            bid = round(mid - 0.1, 1)
-            ask = round(mid + 0.1, 1)
+            shock = float(rng.normal(0.0, tick_size * 8.0))
+            mid = max(base_price * 0.5, round((mid + shock) / tick_size) * tick_size)
+            bid = round(mid - tick_size, 4)
+            ask = round(mid + tick_size, 4)
             bqty = round(float(rng.uniform(0.5, 4.0)), 3)
             aqty = round(float(rng.uniform(0.5, 4.0)), 3)
-            quote_rows.append([uid, f"{bid:.2f}", f"{bqty:.3f}", f"{ask:.2f}", f"{aqty:.3f}", ts, ts + 2])
+            quote_rows.append([uid, f"{bid:.4f}", f"{bqty:.3f}", f"{ask:.4f}", f"{aqty:.3f}", ts, ts + 2])
             uid += 1
             if sub in (400, 950):
                 is_sell = bool(rng.random() < 0.5)
                 px = bid if is_sell else ask
                 qty = round(float(rng.uniform(0.05, 1.5)), 3)
-                trade_rows.append([tid, f"{px:.2f}", f"{qty:.3f}", tid, tid, ts + 5, str(is_sell).lower()])
+                trade_rows.append([tid, f"{px:.4f}", f"{qty:.3f}", tid, tid, ts + 5, str(is_sell).lower()])
                 tid += 1
 
     with quotes_path.open("w", encoding="utf-8", newline="") as handle:
@@ -62,7 +72,66 @@ def _write_synthetic_quotes_and_trades(tmp_path: Path, n_seconds: int = 180) -> 
     return quotes_path, trades_path
 
 
-def test_cli_registers_exactly_eight_concise_subcommands() -> None:
+def _write_synthetic_bybit_l2_zip(raw_root: Path, *, symbol: str, session_date: str, start_ts_ms: int, seed: int) -> Path:
+    rng = np.random.default_rng(seed)
+    zip_path = raw_root / "l2" / "bybit" / symbol / f"{session_date}_{symbol}_ob500.data.zip"
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    mid = 60_000.0 if symbol == "BTCUSDT" else 3_200.0
+    tick = 0.1 if symbol == "BTCUSDT" else 0.01
+    lines: list[str] = []
+    uid = 100
+    seq = 1000
+    ts = start_ts_ms
+
+    def _ladder(center: float) -> tuple[list[list[str]], list[list[str]]]:
+        bs = [[f"{center - (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 3.0):.4f}"] for k in range(12)]
+        aks = [[f"{center + (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 3.0):.4f}"] for k in range(12)]
+        return bs, aks
+
+    bids, asks = _ladder(mid)
+    lines.append(
+        json.dumps(
+            {
+                "topic": f"orderbook.500.{symbol}",
+                "type": "snapshot",
+                "ts": ts + 2,
+                "cts": ts,
+                "data": {"s": symbol, "b": bids, "a": asks, "seq": seq, "u": uid},
+            }
+        )
+    )
+
+    for step in range(1, 200):
+        ts += 500
+        seq += 5
+        uid += 1
+        if step % 10 == 0:
+            mid = round(mid + float(rng.choice([-1, 1])) * tick, 2)
+            b_u, a_u = _ladder(mid)
+            ev_type = "snapshot"
+        else:
+            k = int(rng.integers(0, 10))
+            b_u = [[f"{mid - (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 4.0):.4f}"]]
+            a_u = [[f"{mid + (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 4.0):.4f}"]]
+            ev_type = "delta"
+        lines.append(
+            json.dumps(
+                {
+                    "topic": f"orderbook.500.{symbol}",
+                    "type": ev_type,
+                    "ts": ts + 2,
+                    "cts": ts,
+                    "data": {"s": symbol, "b": b_u, "a": a_u, "seq": seq, "u": uid},
+                }
+            )
+        )
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{session_date}_{symbol}_ob500.data", "\n".join(lines) + "\n")
+    return zip_path
+
+
+def test_cli_registers_exactly_ten_concise_subcommands() -> None:
     parser = build_parser()
     subparsers_action = next(a for a in parser._actions if getattr(a, "choices", None) is not None)
     assert set(subparsers_action.choices.keys()) == {
@@ -72,6 +141,8 @@ def test_cli_registers_exactly_eight_concise_subcommands() -> None:
         "backtest-taker",
         "backtest-mm",
         "replay-l2",
+        "l2-study",
+        "backtest-portfolio-mm",
         "benchmark-cpp",
         "run-study",
     }
@@ -193,7 +264,7 @@ def test_cli_build_features_horizon_decay_taker_and_mm_offline(tmp_path: Path) -
                 "--signals",
                 str(sig_path),
                 "--strategies",
-                "naive_mm,inventory_mm,alpha_skew_mm",
+                "naive_mm,inventory_mm,alpha_skew_mm,queue_preserve_mm",
                 "--quote-notional",
                 "5000",
                 "--max-inventory-notional",
@@ -205,11 +276,159 @@ def test_cli_build_features_horizon_decay_taker_and_mm_offline(tmp_path: Path) -
         )
     assert rc == 0
     mm_data = json.loads(buf.getvalue())
-    assert set(mm_data.keys()) == {"naive_mm", "inventory_mm", "alpha_skew_mm"}
+    assert set(mm_data.keys()) == {"naive_mm", "inventory_mm", "alpha_skew_mm", "queue_preserve_mm"}
     assert mm_out.is_file()
 
 
-def test_cli_replay_l2_and_benchmark_cpp(tmp_path: Path) -> None:
+def test_cli_backtest_mm_event_driven_and_pareto_offline(tmp_path: Path) -> None:
+    tr_q, tr_t = _write_synthetic_quotes_and_trades(tmp_path, date_str="2024-03-27", n_seconds=90, seed=11)
+    ev_q, ev_t = _write_synthetic_quotes_and_trades(
+        tmp_path, date_str="2024-03-28", n_seconds=90, seed=12, base_ts=1_711_584_000_000 + 86_400_000
+    )
+
+    ev_out = tmp_path / "mm_event.json"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(
+            [
+                "backtest-mm",
+                "--quotes",
+                str(ev_q),
+                "--trades",
+                str(ev_t),
+                "--train-quotes",
+                str(tr_q),
+                "--train-trades",
+                str(tr_t),
+                "--event-driven",
+                "--strategies",
+                "alpha_skew_mm,queue_preserve_mm",
+                "--queue-preserve-fraction",
+                "0.35",
+                "--hysteresis-override-bps",
+                "0.6",
+                "--quote-notional",
+                "5000",
+                "--max-inventory-notional",
+                "20000",
+                "--output",
+                str(ev_out),
+                "--json",
+            ]
+        )
+    assert rc == 0
+    ev_data = json.loads(buf.getvalue())
+    assert set(ev_data.keys()) == {"alpha_skew_mm", "queue_preserve_mm"}
+    assert ev_out.is_file()
+
+    pareto_out = tmp_path / "mm_pareto.json"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(
+            [
+                "backtest-mm",
+                "--quotes",
+                str(ev_q),
+                "--trades",
+                str(ev_t),
+                "--pareto",
+                "--latencies-ms",
+                "0,25",
+                "--passive-offsets",
+                "0,1",
+                "--vol-spread-mults",
+                "0.0,0.25",
+                "--queue-preserve-fractions",
+                "0.0,0.35",
+                "--quote-notional",
+                "5000",
+                "--max-inventory-notional",
+                "20000",
+                "--output",
+                str(pareto_out),
+                "--json",
+            ]
+        )
+    assert rc == 0
+    pareto_data = json.loads(buf.getvalue())
+    assert len(pareto_data["latency_curve"]) == 8
+    assert len(pareto_data["pareto_grid"]) == 8
+    assert pareto_out.is_file()
+
+
+def test_cli_backtest_portfolio_mm_offline(tmp_path: Path) -> None:
+    btc_tr_q, _ = _write_synthetic_quotes_and_trades(
+        tmp_path, symbol="BTCUSDT", date_str="2024-03-27", base_price=70_000.0, tick_size=0.1, n_seconds=120, seed=21
+    )
+    eth_tr_q, _ = _write_synthetic_quotes_and_trades(
+        tmp_path, symbol="ETHUSDT", date_str="2024-03-27", base_price=3_500.0, tick_size=0.01, n_seconds=120, seed=22
+    )
+    btc_ev_q, btc_ev_t = _write_synthetic_quotes_and_trades(
+        tmp_path,
+        symbol="BTCUSDT",
+        date_str="2024-03-28",
+        base_price=70_000.0,
+        tick_size=0.1,
+        n_seconds=90,
+        seed=23,
+        base_ts=1_711_584_000_000 + 86_400_000,
+    )
+    eth_ev_q, eth_ev_t = _write_synthetic_quotes_and_trades(
+        tmp_path,
+        symbol="ETHUSDT",
+        date_str="2024-03-28",
+        base_price=3_500.0,
+        tick_size=0.01,
+        n_seconds=90,
+        seed=24,
+        base_ts=1_711_584_000_000 + 86_400_000,
+    )
+    out_path = tmp_path / "portfolio_mm.json"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(
+            [
+                "backtest-portfolio-mm",
+                "--quotes",
+                f"BTCUSDT={btc_ev_q}",
+                f"ETHUSDT={eth_ev_q}",
+                "--trades",
+                f"BTCUSDT={btc_ev_t}",
+                f"ETHUSDT={eth_ev_t}",
+                "--beta-train-quotes",
+                f"BTCUSDT={btc_tr_q}",
+                f"ETHUSDT={eth_tr_q}",
+                "--beta-return-interval-ms",
+                "5000",
+                "--tick-sizes",
+                "BTCUSDT=0.1,ETHUSDT=0.01",
+                "--lot-sizes",
+                "BTCUSDT=0.001,ETHUSDT=0.001",
+                "--hedge-symbol",
+                "BTCUSDT",
+                "--strategy",
+                "inventory_mm",
+                "--quote-notional",
+                "5000",
+                "--max-inventory-notional",
+                "20000",
+                "--hedge-trigger-usd",
+                "12000",
+                "--hedge-target-usd",
+                "4000",
+                "--output",
+                str(out_path),
+                "--json",
+            ]
+        )
+    assert rc == 0
+    payload = json.loads(buf.getvalue())
+    assert payload["betas"]["BTCUSDT"] == 1.0
+    assert set(payload["modes"].keys()) == {"isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"}
+    assert out_path.is_file()
+
+
+def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
     fixture = REPO_ROOT / "examples" / "fixtures" / "l2_replay_fixture.csv"
     out_l2 = tmp_path / "l2.json"
     buf = io.StringIO()
@@ -221,6 +440,44 @@ def test_cli_replay_l2_and_benchmark_cpp(tmp_path: Path) -> None:
     assert l2_res["events_applied"] == 4
     assert l2_res["events_rejected"] == 1
     assert "SEQUENCE_GAP" in l2_res["error_counts"]
+
+    # Offline real-schema Bybit L2 study subcommand
+    raw_root = tmp_path / "data" / "raw"
+    proc_root = tmp_path / "data" / "processed" / "l2"
+    _write_synthetic_bybit_l2_zip(raw_root, symbol="BTCUSDT", session_date="2024-03-25", start_ts_ms=1_711_324_800_000, seed=31)
+    _write_synthetic_bybit_l2_zip(
+        raw_root, symbol="BTCUSDT", session_date="2024-03-26", start_ts_ms=1_711_324_800_000 + 86_400_000, seed=32
+    )
+    out_l2_study = tmp_path / "l2_study.json"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(
+            [
+                "l2-study",
+                "--source",
+                "bybit",
+                "--symbols",
+                "BTCUSDT",
+                "--dates",
+                "2024-03-25,2024-03-26",
+                "--horizons-ms",
+                "500,1000",
+                "--raw-root",
+                str(raw_root),
+                "--processed-root",
+                str(proc_root),
+                "--no-hgb",
+                "--no-download",
+                "--allow-python-fallback",
+                "--output",
+                str(out_l2_study),
+                "--json",
+            ]
+        )
+    assert rc == 0
+    l2_study_res = json.loads(buf.getvalue())
+    assert l2_study_res["pooled_summary"]["telemetry"]["all_parity_passed"] is True
+    assert out_l2_study.is_file()
 
     out_bench = tmp_path / "bench.json"
     buf = io.StringIO()
