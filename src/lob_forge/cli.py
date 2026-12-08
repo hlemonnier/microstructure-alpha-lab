@@ -29,6 +29,14 @@ from lob_forge.data_pipeline import (
     read_book_ticker,
 )
 from lob_forge.data_sources import NormalizedL2Row, normalize_l2_row
+from lob_forge.dislocation_strategy import (
+    DislocationConfig,
+    ExecutionMode,
+    build_dislocation_feature_matrices,
+    extract_executable_quotes_at_latency,
+    fit_dual_horizon_model,
+    simulate_dislocation_strategy,
+)
 from lob_forge.l2_replay import (
     DEFAULT_OFI_LEVELS,
     DEFAULT_PRICE_SCALE,
@@ -773,6 +781,118 @@ def _cmd_run_study(args: argparse.Namespace) -> int:
     return int(completed.returncode)
 
 
+def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
+    train_df = _read_table(args.train_features).sort("decision_time_ms")
+    eval_df = _read_table(args.eval_features).sort("decision_time_ms")
+
+    if "source_date" not in train_df.columns:
+        train_df = train_df.with_columns(pl.lit("train").alias("source_date"))
+    if "source_date" not in eval_df.columns:
+        eval_df = eval_df.with_columns(pl.lit("eval").alias("source_date"))
+
+    btc_combined: pl.DataFrame | None = None
+    if args.btc_train_features is not None and args.btc_eval_features is not None:
+        btc_tr = _read_table(args.btc_train_features).sort("decision_time_ms")
+        btc_ev = _read_table(args.btc_eval_features).sort("decision_time_ms")
+        btc_combined = pl.concat([btc_tr, btc_ev], how="diagonal_relaxed").sort("decision_time_ms")
+
+    combined = pl.concat([train_df, eval_df], how="diagonal_relaxed").sort("decision_time_ms")
+    n_train = train_df.height
+    x_fast_all, x_slow_all = build_dislocation_feature_matrices(
+        combined,
+        btc_reference_df=btc_combined,
+        basis_fast_halflife_s=float(args.basis_fast_halflife_s),
+        basis_slow_halflife_s=float(args.basis_slow_halflife_s),
+        cross_asset_delay_ms=int(args.cross_asset_delay_ms),
+    )
+
+    y_fast_col = str(args.fast_target_col)
+    y_slow_col = str(args.slow_target_col)
+    if y_fast_col not in train_df.columns or y_slow_col not in train_df.columns:
+        raise ValueError(f"Training features must include {y_fast_col!r} and {y_slow_col!r}")
+
+    y_fast_tr = train_df[y_fast_col].to_numpy().astype(np.float64)
+    y_slow_tr = train_df[y_slow_col].to_numpy().astype(np.float64)
+    model = fit_dual_horizon_model(
+        x_fast_all[:n_train],
+        y_fast_tr,
+        x_slow_all[:n_train],
+        y_slow_tr,
+        fast_ridge_alpha=float(args.fast_ridge_alpha),
+        slow_ridge_alpha=float(args.slow_ridge_alpha),
+    )
+    p1_eval, p60_eval = model.predict(x_fast_all[n_train:], x_slow_all[n_train:])
+
+    quotes = read_book_ticker(args.eval_quotes)
+    trades = read_agg_trades(args.eval_trades) if args.eval_trades is not None else None
+    eval_ts = eval_df["decision_time_ms"].to_numpy().astype(np.int64)
+    eval_dates = [str(d) for d in eval_df["source_date"].to_list()]
+    exec_quotes = extract_executable_quotes_at_latency(eval_ts, quotes, latency_ms=int(args.latency_ms))
+
+    raw_by_day = (
+        {d: (quotes, trades) for d in sorted(set(eval_dates))}
+        if trades is not None
+        else None
+    )
+
+    results_by_mode: dict[str, dict[str, object]] = {}
+    for raw_mode in args.modes:
+        if raw_mode not in ("hysteresis_taker", "timed_taker", "timed_hybrid"):
+            raise ValueError(f"Unsupported mode: {raw_mode!r}")
+        mode_typed = cast(ExecutionMode, raw_mode)
+        if mode_typed == "timed_hybrid" and raw_by_day is None:
+            raise ValueError("--eval-trades is required when mode includes 'timed_hybrid'")
+        cfg = DislocationConfig(
+            mode=mode_typed,
+            enter_threshold_bps=float(args.enter_threshold_bps),
+            exit_threshold_bps=float(args.exit_threshold_bps),
+            taker_fee_bps=float(args.taker_fee_bps),
+            maker_fee_bps=float(args.maker_fee_bps),
+            latency_ms=int(args.latency_ms),
+            cancel_latency_ms=int(args.cancel_latency_ms),
+            max_hold_s=int(args.max_hold_s),
+            max_passive_wait_ms=int(args.max_passive_wait_ms),
+            order_notional=float(args.order_notional),
+            tick_size=float(args.tick_size),
+            lot_size=float(args.lot_size),
+            queue_position_scale=float(args.queue_position_scale),
+        )
+        res = simulate_dislocation_strategy(
+            symbol=str(args.symbol),
+            session_dates=eval_dates,
+            decision_time_ms=eval_ts,
+            p1_bps=p1_eval,
+            p60_bps=p60_eval,
+            exec_quotes=exec_quotes,
+            config=cfg,
+            raw_ticks_by_day=raw_by_day,
+            bootstrap_n_boot=int(args.bootstrap_samples),
+            bootstrap_seed=int(args.seed),
+        )
+        results_by_mode[raw_mode] = res.to_dict()
+
+    payload = {
+        "symbol": str(args.symbol),
+        "n_train": int(n_train),
+        "n_eval": int(eval_df.height),
+        "modes": results_by_mode,
+    }
+    if args.output is not None:
+        _write_json(payload, args.output)
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        for mode_name, mdata in results_by_mode.items():
+            hac = cast(dict[str, float], mdata["hourly_hac"])
+            print(
+                f"{args.symbol} {mode_name:16s} | trades={mdata['n_trades']} "
+                f"net={float(cast(float, mdata['total_net_bps'])):+.2f}bp "
+                f"passive_exit={float(cast(float, mdata['passive_exit_fraction'])) * 100:.1f}% "
+                f"HAC_t={hac['t_stat']:+.2f}"
+            )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lob-forge",
@@ -958,6 +1078,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_pmm.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
     p_pmm.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_pmm.set_defaults(func=_cmd_backtest_portfolio_mm)
+
+    p_disloc = sub.add_parser(
+        "backtest-dislocation",
+        help="Run two-horizon dislocation alpha with stateful hysteresis & FIFO passive-unwind execution.",
+    )
+    p_disloc.add_argument("--symbol", default="BTCUSDT", help="Instrument symbol label.")
+    p_disloc.add_argument("--train-features", type=Path, required=True, help="Training features+targets table.")
+    p_disloc.add_argument("--eval-features", type=Path, required=True, help="Evaluation features table.")
+    p_disloc.add_argument("--eval-quotes", type=Path, required=True, help="Raw evaluation bookTicker quotes.")
+    p_disloc.add_argument("--eval-trades", type=Path, default=None, help="Raw evaluation aggTrades (for timed_hybrid).")
+    p_disloc.add_argument("--btc-train-features", type=Path, default=None, help="Optional BTC train features for rel_btc.")
+    p_disloc.add_argument("--btc-eval-features", type=Path, default=None, help="Optional BTC eval features for rel_btc.")
+    p_disloc.add_argument("--fast-target-col", default="mid_ret_L25_H1000")
+    p_disloc.add_argument("--slow-target-col", default="mid_ret_L25_H60000")
+    p_disloc.add_argument(
+        "--modes",
+        type=_parse_str_list,
+        default=["hysteresis_taker", "timed_taker", "timed_hybrid"],
+    )
+    p_disloc.add_argument("--enter-threshold-bps", type=float, default=3.5)
+    p_disloc.add_argument("--exit-threshold-bps", type=float, default=0.0)
+    p_disloc.add_argument("--taker-fee-bps", type=float, default=1.0)
+    p_disloc.add_argument("--maker-fee-bps", type=float, default=0.0)
+    p_disloc.add_argument("--latency-ms", type=int, default=25)
+    p_disloc.add_argument("--cancel-latency-ms", type=int, default=25)
+    p_disloc.add_argument("--max-hold-s", type=int, default=300)
+    p_disloc.add_argument("--max-passive-wait-ms", type=int, default=30000)
+    p_disloc.add_argument("--order-notional", type=float, default=10000.0)
+    p_disloc.add_argument("--tick-size", type=float, default=0.1)
+    p_disloc.add_argument("--lot-size", type=float, default=0.001)
+    p_disloc.add_argument("--queue-position-scale", type=float, default=1.0)
+    p_disloc.add_argument("--fast-ridge-alpha", type=float, default=500.0)
+    p_disloc.add_argument("--slow-ridge-alpha", type=float, default=10000.0)
+    p_disloc.add_argument("--basis-fast-halflife-s", type=float, default=300.0)
+    p_disloc.add_argument("--basis-slow-halflife-s", type=float, default=1800.0)
+    p_disloc.add_argument("--cross-asset-delay-ms", type=int, default=1000)
+    p_disloc.add_argument("--bootstrap-samples", type=int, default=500)
+    p_disloc.add_argument("--seed", type=int, default=42)
+    p_disloc.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
+    p_disloc.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_disloc.set_defaults(func=_cmd_backtest_dislocation)
 
     p_bench = sub.add_parser("benchmark-cpp", help="Benchmark C++17 integer-tick L2 engine vs pure Python.")
     p_bench.add_argument("--events", type=int, default=100_000, help="Number of synthetic L2 events (default: 100000).")

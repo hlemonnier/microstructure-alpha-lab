@@ -1,4 +1,4 @@
-"""Offline unit and integration tests for the 10-subcommand lob-forge CLI."""
+"""Offline unit and integration tests for the 11-subcommand lob-forge CLI."""
 
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ def _write_synthetic_bybit_l2_zip(raw_root: Path, *, symbol: str, session_date: 
     return zip_path
 
 
-def test_cli_registers_exactly_ten_concise_subcommands() -> None:
+def test_cli_registers_exactly_eleven_concise_subcommands() -> None:
     parser = build_parser()
     subparsers_action = next(a for a in parser._actions if getattr(a, "choices", None) is not None)
     assert set(subparsers_action.choices.keys()) == {
@@ -140,6 +140,7 @@ def test_cli_registers_exactly_ten_concise_subcommands() -> None:
         "horizon-decay",
         "backtest-taker",
         "backtest-mm",
+        "backtest-dislocation",
         "replay-l2",
         "l2-study",
         "backtest-portfolio-mm",
@@ -489,3 +490,59 @@ def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
     assert bench_res["mismatches"] == 0
     if bench_res["cpp_available"]:
         assert bench_res["parity_verified"] is True
+
+
+def test_cli_backtest_dislocation_offline(tmp_path: Path) -> None:
+    from lob_forge.dislocation_strategy import FAST_TIMING_FEATURE_COLS, SLOW_BASE_FEATURE_COLS
+
+    rng = np.random.default_rng(99)
+    base_ts = 1_711_584_000_000
+    n_tr, n_ev = 180, 120
+    all_base = sorted(set(FAST_TIMING_FEATURE_COLS) | set(SLOW_BASE_FEATURE_COLS))
+
+    def _make_df(start_ts: int, n: int, day: str) -> pl.DataFrame:
+        ts = start_ts + np.arange(n, dtype=np.int64) * 1_000
+        d: dict[str, object] = {"decision_time_ms": ts, "source_date": [day] * n}
+        for c in all_base:
+            d[c] = rng.normal(0.0, 1.0, size=n).astype(np.float64)
+        d["mid_ret_L25_H1000"] = 0.5 * np.asarray(d["top_imbalance"], dtype=np.float64) + rng.normal(0.0, 0.2, size=n)
+        d["mid_ret_L25_H60000"] = -2.5 * np.asarray(d["spot_perp_basis_bps"], dtype=np.float64) + rng.normal(
+            0.0, 0.5, size=n
+        )
+        return pl.DataFrame(d)
+
+    tr_path = tmp_path / "train.parquet"
+    ev_path = tmp_path / "eval.parquet"
+    _make_df(base_ts - 86_400_000, n_tr, "2024-03-27").write_parquet(tr_path)
+    _make_df(base_ts, n_ev, "2024-03-28").write_parquet(ev_path)
+    q_path, t_path = _write_synthetic_quotes_and_trades(tmp_path, n_seconds=n_ev, base_ts=base_ts, seed=13)
+    out_json = tmp_path / "dislocation.json"
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(
+            [
+                "backtest-dislocation",
+                "--symbol",
+                "BTCUSDT",
+                "--train-features",
+                str(tr_path),
+                "--eval-features",
+                str(ev_path),
+                "--eval-quotes",
+                str(q_path),
+                "--eval-trades",
+                str(t_path),
+                "--enter-threshold-bps",
+                "2.0",
+                "--bootstrap-samples",
+                "50",
+                "--output",
+                str(out_json),
+                "--json",
+            ]
+        )
+    assert rc == 0
+    payload = json.loads(buf.getvalue())
+    assert set(payload["modes"].keys()) == {"hysteresis_taker", "timed_taker", "timed_hybrid"}
+    assert out_json.is_file()
