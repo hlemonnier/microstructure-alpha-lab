@@ -3,7 +3,7 @@
 [![CI](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Empirical crypto market microstructure research platform investigating five concrete quantitative trading questions on real exchange tick data: **why short-horizon order-flow alpha fails as a taker strategy across regimes, when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, and how portfolio beta-skewing compares against BTC-perp delta hedging.**
+Empirical crypto market microstructure research platform investigating six concrete quantitative trading questions on real exchange tick data: **why fixed-5s order-flow taker alpha fails across regimes (`0/48`), how two-horizon dislocation alpha + sub-second timing + FIFO passive unwind overcomes the taker fee wall (`12/16` BH-FDR survivors up to `2.0 bps` taker fees), when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, and how portfolio beta-skewing compares against BTC-perp delta hedging.**
 
 Built on a strictly causal Polars/NumPy pipeline, delayed-release Online RLS, dependence-aware econometric inference (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, Benjamini-Hochberg FDR), a continuous-time FIFO passive & multi-asset beta-neutral portfolio MM simulator, and a **zero-dependency C++17 integer-tick atomic L2 engine** achieving **`9.14M` events/sec (`116.5x` vs Python, `183.3x` at `depth=100`)** synthetically and **`10.31M` level updates/sec (`31.0x` vs Python, `0` parity mismatches)** on real 500-level Bybit L2 archives.
 
@@ -25,25 +25,29 @@ flowchart LR
 
     subgraph Research["Empirical Research Modules (Purged + Embargoed OOS)"]
         MOD["Alpha Models (Ridge, HGB, Delayed-Release OnlineRLSAlpha)"]
-        MM["FIFO Passive MM (Event-Driven Alpha, queue_preserve_mm, Pareto Sweep)"]
+        DIS["Study F Dislocation (1s+60s Dual Horizon + FIFO Passive Unwind)"]
+        MM["FIFO Passive MM (Event-Driven Alpha, queue_preserve_mm, Pareto & Rebate Map)"]
         PMM["Portfolio MM (Causal Betas, Beta-Skew, Latency BTC Taker Hedge)"]
         L2S["Multi-Level L2 Study (L1 vs L2..L5 vs L6..L10 + Book Slope)"]
     end
 
     subgraph Inference["Inference & Reproducible Artifacts"]
         ECON["Econometrics (Newey-West HAC, Stationary Bootstrap, DSR, White RC, BH-FDR)"]
-        OUT["docs/study_summary.json + 8 Publication Figures + Research Report"]
+        OUT["docs/study_summary.json + 9 Publication Figures + Research Report"]
     end
 
     BV --> DP
+    BV --> DIS
     BV --> MM
     BV --> PMM
     L2F --> CPP
     DP --> MOD
+    DP --> DIS
     MOD --> MM
     MOD --> PMM
     CPP --> L2S
     MOD --> ECON
+    DIS --> ECON
     MM --> ECON
     PMM --> ECON
     L2S --> ECON
@@ -66,11 +70,15 @@ All metrics below come directly from our pinned, SHA-256-verified **20-day multi
 | **C. Cross-Asset Lead** | 1s $\Delta R^2$ (`25ms` delay): Volatile / Calm (bps) | **+17.2 / +11.8** | **+19.5 / +59.2** | **+14.1 / +6.7** | BTC lead dominates ETH/SOL across regimes (`HAC t = +3.03 to +6.35`) |
 | **D. Real 500-Lvl L2** | Purged 1s $\Delta R^2$ (`L1+L2..L10` vs L1, Bybit C++17) | **+37.6 bps** (`+7.3`) | **+48.8 bps** (`+9.5`) | — | `281.9M` lvl updates @ `10.31M/s` (`0` diff); `book_slope_imbalance` drives lift |
 | **E. Portfolio MM** | `portfolio_beta_skew_mm` vs `isolated_mm` (Vol / Calm) | Peak $\Delta$ **-64% / -66%** | MaxDD **-11.9% / -11.3%** | HrVar **-26.9% / -24.7%** | `$0` hedge cost beats `2 bps` BTC taker hedging (`+$11.2k`, `t = +6.95` vol) |
+| **F. Dislocation Hybrid** | Pooled 6d Holdout (`timed_hybrid`, `0.0bp` Maker, `L=25ms`) | `1.0bp`: **+125.1 bps** (`t=+2.75`) | `1.7bp`: **+102.0 bps** (`t=+2.28`) | `2.0bp`: **+92.2 bps** (`t=+2.07`) | **12/16** pooled BH-FDR pass (`8/8` hybrid, `92.8%` passive exits, `6/6` days @ `1.0bp`) |
+| **B2. MM Queue Map** | Front-of-Queue (`q=0.00`) vs Back (`q=1.00`) Breakeven | Calm `-0.006` / `-0.342` | Calm `-0.160` / `-0.785` | Calm `-0.650` / `-0.894` | Front-of-queue flips net positive at `-0.2` VIP9 rebate on BTC (`+0.194` calm / `+0.035` vol) & calm ETH (`+0.040`) |
 | **C++17 L2 Engine** | Zero-Copy Batch (`100k` ev, `depth=20`, `0` mismatches) | **9.14M ev/s** (`109 ns`) | **116.5x** vs Python | **183.3x** at `depth=100` | Real Bybit 500-level parity verified `4/4` PASS (`max_abs_diff = 0.0`) |
 
 ---
 
 ## Empirical Highlights
+
+![Study F: Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Breakeven Map](docs/figures/dislocation_alpha_hybrid.png)
 
 ![Multi-Regime Robustness & Causal Online RLS Adaptation](docs/figures/multi_regime_rls.png)
 
@@ -103,13 +111,14 @@ make reproduce         # Full 20-day multi-regime + real 500-level L2 + portfoli
 
 ### Concise CLI (`lob-forge`)
 
-The package installs `lob-forge` (and alias `microstructure-alpha-lab`) with **10 focused subcommands**:
+The package installs `lob-forge` (and alias `microstructure-alpha-lab`) with **11 focused subcommands**:
 
 - `lob-forge fetch` — Download and SHA-256-verify Binance Vision daily archives.
 - `lob-forge build-features` — Single-pass Polars/NumPy causal feature + cross-asset builder (`t < d`).
 - `lob-forge horizon-decay` — Multi-horizon, multi-latency OOS decay & 3-class log-loss decomposition.
 - `lob-forge backtest-taker` — Purged walk-forward expected-edge taker backtest (Ridge/HGB + HAC/DSR).
 - `lob-forge backtest-mm` — Continuous-time FIFO passive MM (`naive_mm`, `inventory_mm`, `alpha_skew_mm`, `queue_preserve_mm`), `--event-driven` sub-second alpha, and `--pareto` latency/Pareto sweep.
+- `lob-forge backtest-dislocation` — Two-horizon (`1s + 60s`) dislocation alpha with stateful hysteresis and back-of-queue FIFO passive-unwind execution.
 - `lob-forge replay-l2` — Atomic L2 snapshot/delta CSV replay via C++17 engine (or Python fallback).
 - `lob-forge l2-study` — Real multi-level exchange L2 C++17 replay and purged depth-band OOS study (Bybit/Tardis).
 - `lob-forge backtest-portfolio-mm` — Synchronized multi-asset beta-neutral portfolio MM & BTC taker hedging comparison.
@@ -122,29 +131,30 @@ The package installs `lob-forge` (and alias `microstructure-alpha-lab`) with **1
 
 ```text
 configs/
-  study.yaml              Pinned 20-day multi-regime dates, B2 Pareto grid, Study D L2, Study E portfolio MM
+  study.yaml              Pinned 20-day multi-regime dates, B2 Pareto/rebate grid, Study D L2, Study E portfolio MM, Study F dislocation
 cpp/
   l2_replay.{hpp,cpp}     Zero-dependency C++17 int64-tick atomic L2 book + C ABI batch engine
 src/lob_forge/
   data_pipeline.py        Vectorized Polars/NumPy Binance Vision ingest, rolling-depth OFI, causal joins
   econometrics.py         Newey-West HAC, Politis-Romano bootstrap, DSR, White RC, BH-FDR, autocorrelation, log-loss split
   models.py               PurgedWalkForwardCV, Ridge/HGB Expected-Edge, delayed-release OnlineRLSAlpha, decay analyzer
-  market_maker.py         Continuous-time FIFO MM, event-driven alpha, queue_preserve_mm hysteresis, latency/Pareto sweep
+  dislocation_strategy.py Two-horizon (1s+60s) dislocation alpha, stateful hysteresis & back-of-queue FIFO passive unwind
+  market_maker.py         Continuous-time FIFO MM, event-driven alpha, queue_preserve_mm hysteresis, Pareto & queue-rebate maps
   portfolio_mm.py         Synchronized multi-asset FIFO portfolio MM, causal OLS betas, beta-skew & latency BTC hedging
   l2_study.py             Real Bybit/Tardis multi-level L2 C++17 replay, depth-band OFI/book-slope features & OOS study
   l2_ingest.py / data_sources.py   Deterministic SHA-256 L2 archive loaders & canonical row normalizers
   execution_sim.py / portfolio.py  Stateful execution simulator & mark-to-market accounting
   cpp_book.py / l2_replay.py       Zero-copy ctypes CSR bridge & pure-Python reference replayer
   holdout.py / protocol.py / label_math.py   Immutable holdout manifests, purging, exact decimal labels
-  cli.py                  10-subcommand CLI entry point
+  cli.py                  11-subcommand CLI entry point
 scripts/
-  run_market_study.py     One-command reproducible multi-regime + real L2 + portfolio MM study & 8-figure generator
+  run_market_study.py     One-command reproducible multi-regime + real L2 + portfolio MM + Study F runner & 9-figure generator
   build_cpp_l2_replay.sh  Cross-platform clang++/g++ C++17 shared library & binary build script
   check_repository.py     Repo hygiene, secret, link, workstation-path, and anti-slop verifier
 docs/
-  research_report.md      Full empirical quant research memo (Studies A, A-RLS, B, B2, C, D, E)
+  research_report.md      Full empirical quant research memo (Studies A, A-RLS, B, B2, C, D, E, F)
   study_summary.json      Compact verified metrics & SHA-256 archive provenance
-  figures/*.png           8 publication-grade 300-DPI figures generated directly from real data
+  figures/*.png           9 publication-grade 300-DPI figures generated directly from real data
 ```
 
 Additional guides: [Documentation Index](docs/README.md) · [Market Data Guide](data/README.md) · [Contributing Guide](CONTRIBUTING.md) · [Citation](CITATION.cff) · [MIT License](LICENSE).
