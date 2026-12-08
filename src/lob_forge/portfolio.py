@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from lob_forge.econometrics import autocorrelation
+
 
 @dataclass(frozen=True)
 class PortfolioConfig:
@@ -418,7 +420,7 @@ def simulate_fixed_notional_portfolio(
         max_concurrency=max_concurrency,
         max_inventory=max_inventory,
         daily_sharpe=selected_sharpe,
-        daily_autocorrelation=_autocorrelation(selected_returns),
+        daily_autocorrelation=autocorrelation(selected_returns),
         calmar_like=total_net / abs(max_drawdown) if max_drawdown else 0.0,
         kill_switch_triggered=kill_switch,
         risk_measurement_basis=basis_label,
@@ -639,17 +641,6 @@ def _sharpe(values: list[float], *, periods_per_year: float = 365.0) -> float:
     variance = sum((value - mean) ** 2 for value in values) / (len(values) - 1)
     std = math.sqrt(max(0.0, variance))
     return mean / std * math.sqrt(periods_per_year) if std else 0.0
-
-
-def _autocorrelation(values: list[float], *, lag: int = 1) -> float:
-    if lag <= 0 or len(values) <= lag:
-        return 0.0
-    mean = sum(values) / len(values)
-    denominator = sum((value - mean) ** 2 for value in values)
-    if denominator == 0.0:
-        return 0.0
-    numerator = sum((values[index] - mean) * (values[index - lag] - mean) for index in range(lag, len(values)))
-    return numerator / denominator
 
 
 def _max_drawdown(values: list[float]) -> float:

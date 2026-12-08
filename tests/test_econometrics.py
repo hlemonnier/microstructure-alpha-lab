@@ -5,6 +5,7 @@ import pytest
 from scipy import stats
 
 from lob_forge.econometrics import (
+    autocorrelation,
     benjamini_hochberg,
     bonferroni,
     decompose_log_loss,
@@ -177,3 +178,31 @@ def test_decompose_log_loss_exact_identity_and_volatility_vs_direction_separatio
         dec_vol.movement_binary_log_loss + dec_vol.movement_rate * dec_vol.conditional_direction_log_loss,
         abs=1e-12,
     )
+
+
+def test_autocorrelation_exact_formula_edge_cases_and_validation() -> None:
+    # Exact hand-computed values on [1, 2, 3, 4]: mean=2.5, centered=[-1.5, -0.5, 0.5, 1.5], denom=5.0.
+    vals = [1.0, 2.0, 3.0, 4.0]
+    assert autocorrelation(vals, lag=1) == pytest.approx(1.25 / 5.0, rel=1e-12)
+    assert autocorrelation(np.asarray(vals), lag=2) == pytest.approx(-1.5 / 5.0, rel=1e-12)
+
+    # Alternating series has strongly negative lag-1 autocorrelation.
+    alt = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+    assert autocorrelation(alt, lag=1) == pytest.approx(-5.0 / 6.0, rel=1e-12)
+
+    # Short series (len <= lag) and zero-variance series return 0.0.
+    assert autocorrelation([], lag=1) == 0.0
+    assert autocorrelation([42.0], lag=1) == 0.0
+    assert autocorrelation([1.0, 2.0], lag=2) == 0.0
+    assert autocorrelation([5.0, 5.0, 5.0, 5.0], lag=1) == 0.0
+
+    # Validation errors.
+    with pytest.raises(ValueError, match="lag must be positive"):
+        autocorrelation(vals, lag=0)
+    with pytest.raises(ValueError, match="lag must be positive"):
+        autocorrelation(vals, lag=-2)
+    for bad in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="finite"):
+            autocorrelation([1.0, bad], lag=1)
+        with pytest.raises(ValueError, match="finite"):
+            autocorrelation([bad], lag=1)

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from lob_forge.econometrics import autocorrelation
 from lob_forge.portfolio import (
     PortfolioConfig,
     Trade,
@@ -448,3 +449,20 @@ def test_active_day_sharpe_is_invariant_to_multi_week_calendar_gaps() -> None:
     res_cal = simulate_fixed_notional_portfolio(gapped, cal_cfg)
     assert res_cal.daily_sharpe == pytest.approx(res_gap.calendar_day_sharpe)
     assert res_cal.risk_measurement_basis == "mark_to_market_equity_calendar_days"
+
+
+def test_portfolio_daily_autocorrelation_uses_econometrics_implementation() -> None:
+    day = 86_400_000
+    trades = [
+        Trade(0 * day, 0 * day + 1000, 1, 100.0, 101.0, notional=1000.0),
+        Trade(1 * day, 1 * day + 1000, 1, 100.0, 102.0, notional=1000.0),
+        Trade(2 * day, 2 * day + 1000, 1, 100.0, 103.0, notional=1000.0),
+        Trade(3 * day, 3 * day + 1000, 1, 100.0, 104.0, notional=1000.0),
+    ]
+    cfg = PortfolioConfig(capital=10_000.0, base_notional=1000.0, max_notional=1000.0)
+    res = simulate_fixed_notional_portfolio(trades, cfg)
+    daily_returns = [row.return_on_capital for row in res.daily_risk]
+    assert res.daily_autocorrelation == pytest.approx(autocorrelation(daily_returns), rel=1e-12)
+
+    empty_res = simulate_fixed_notional_portfolio([], cfg)
+    assert empty_res.daily_autocorrelation == 0.0

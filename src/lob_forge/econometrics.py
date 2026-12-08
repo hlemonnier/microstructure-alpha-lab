@@ -8,6 +8,7 @@ Implements:
 - White's (2000) Reality Check for data snooping across M tested strategies.
 - Benjamini-Hochberg (FDR) and Bonferroni (FWER) multiple-testing adjustments.
 - Exact 3-class log-loss decomposition into movement (volatility) and conditional direction.
+- Finite-validated sample lag-k autocorrelation for return and risk diagnostics.
 """
 
 from __future__ import annotations
@@ -718,3 +719,26 @@ def _binary_entropy(rate: float) -> float:
     if rate <= 0.0 or rate >= 1.0:
         return 0.0
     return float(-(rate * math.log(rate) + (1.0 - rate) * math.log(1.0 - rate)))
+
+
+def autocorrelation(values: ArrayLike, *, lag: int = 1) -> float:
+    """Sample lag-k autocorrelation with finite validation and zero-variance guard.
+
+    Computes sum((x[t] - mean) * (x[t - lag] - mean)) / sum((x - mean)^2).
+    Returns 0.0 when len(values) <= lag or variance is zero.
+    """
+    if lag <= 0:
+        raise ValueError("lag must be positive")
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"values must be 1D, got shape {arr.shape}")
+    if not bool(np.isfinite(arr).all()):
+        raise ValueError("values must contain only finite values")
+    if arr.size <= lag:
+        return 0.0
+    centered = arr - float(np.mean(arr))
+    denominator = float(np.dot(centered, centered))
+    if denominator == 0.0:
+        return 0.0
+    numerator = float(np.dot(centered[lag:], centered[:-lag]))
+    return numerator / denominator
