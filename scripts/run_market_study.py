@@ -1,23 +1,32 @@
-"""Reproducible end-to-end real-market Binance Vision microstructure study runner.
+"""Reproducible end-to-end real-market microstructure study runner (Phase 2).
 
 Executes:
   - SHA-256-verified Binance Vision archive download / cache validation (data/raw)
+    across two contrasting 10-day regimes (volatile Mar 2024 + calm Aug 2023 =
+    20 full 24h UTC days, 14 dev + 6 untouched terminal holdout days)
   - Strictly causal single-pass Polars/NumPy feature + target caching (data/processed)
-  - Immutable terminal holdout partitioning (dev vs untouched holdout)
-  - Study A: 8x5 Horizon x Latency decay surface, log-loss decomposition, and
-    purged walk-forward expected-edge taker backtest with HAC/bootstrap/DSR/White RC
-  - Study B: FIFO passive market-making & adverse-selection A/B backtest
-    (naive_mm vs inventory_mm vs alpha_skew_mm across latencies & maker fee tiers)
-  - Study C: Causal Spot-Perp and BTC->ETH/SOL cross-asset lead-lag attribution
-    across 25ms/50ms publisher delays, UTC sessions, and volatility terciles
+  - Immutable terminal holdout partitioning per regime
+  - Study A (Multi-Regime): 8x5 Horizon x Latency decay surface, log-loss decomposition,
+    purged walk-forward expected-edge taker backtest (HAC/bootstrap/DSR/White RC/BH-FDR),
+    and strictly causal delayed-release Online RLS vs Daily Batch Ridge comparison
+  - Study B + B2: FIFO passive market-making A/B attribution, event-driven sub-second
+    causal alpha, queue-preserving hysteresis (`queue_preserve_mm`), latency breakeven
+    curve (0..100ms), and Realized Spread vs Fill Rate / Turnover Pareto frontier
+  - Study C (Multi-Regime): Causal Spot-Perp and BTC->ETH/SOL cross-asset lead-lag
+    attribution across 25ms/50ms publisher delays, UTC sessions, and volatility terciles
+  - Study D: Real multi-level 500-level L2 exchange replay wired directly through the
+    C++17 integer-tick atomic L2 engine (`libl2_replay`) + depth-band OOS attribution
+  - Study E: Synchronized multi-asset beta-neutral portfolio MM & BTC-perp delta hedging
+    (`isolated_mm` vs `portfolio_beta_skew_mm` vs `portfolio_btc_hedge_mm`)
   - C++17 integer-tick L2 engine vs Python parity & depth-scaling benchmark
-  - Publication-grade figures (docs/figures/*.png) and compact docs/study_summary.json
+  - 8 publication-grade 300-DPI figures (docs/figures/*.png) & compact docs/study_summary.json
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import gc
 import hashlib
 import json
 import math
@@ -26,7 +35,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import matplotlib
 
@@ -63,28 +72,45 @@ from lob_forge.econometrics import (
     whites_reality_check,
 )
 from lob_forge.holdout import assert_terminal_holdout_partition
+from lob_forge.l2_study import L2StudyConfig, run_real_l2_study
 from lob_forge.market_maker import (
     AlphaSignalStream,
+    EventDrivenAlphaWeights,
     MarketMakerConfig,
     MarketMakerResult,
+    MMLatencyParetoSweepResult,
     RawTickStream,
     aggregate_market_maker_sessions,
+    aggregate_mm_latency_pareto_sweeps,
     compare_mm_strategies,
+    fit_event_driven_alpha_weights,
+    predict_event_driven_alpha,
     prepare_tick_stream,
     reprice_with_maker_fee,
+    run_mm_latency_pareto_sweep,
     simulate_market_maker,
 )
 from lob_forge.models import (
     AlphaBackend,
     AlphaSignalModel,
+    CVFold,
     FoldStandardizer,
     HGBExpectedEdge,
     PurgedWalkForwardCV,
     RidgeExpectedEdge,
+    RLSModelMetrics,
+    compare_batch_vs_online_rls,
     long_net_edge_bps,
     run_purged_taker_walk_forward,
     short_net_edge_bps,
     simulate_non_overlapping_taker,
+)
+from lob_forge.portfolio_mm import (
+    PortfolioMMConfig,
+    PortfolioMMResult,
+    aggregate_portfolio_mm_sessions,
+    compare_portfolio_mm_modes,
+    estimate_causal_betas,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -117,7 +143,7 @@ def _sanitize_json(obj: Any) -> Any:
     if isinstance(obj, (np.bool_,)):
         return bool(obj)
     if isinstance(obj, Path):
-        return obj.as_posix()
+        return obj.name
     return obj
 
 
@@ -145,6 +171,38 @@ def _archive_path(raw_root: Path, market: str, dataset: str, symbol: str, date_v
     return raw_root / key
 
 
+def _extract_regimes(cfg: Mapping[str, Any], mode: str) -> dict[str, dict[str, Any]]:
+    """Extract and validate chronological dev/holdout date windows across configured regimes."""
+    regimes_raw = cfg.get("regimes")
+    regimes: dict[str, dict[str, Any]] = {}
+    if isinstance(regimes_raw, Mapping) and regimes_raw:
+        for reg_id, rcfg in regimes_raw.items():
+            date_block = rcfg[mode]
+            dev = [str(d) for d in date_block["dev_dates"]]
+            ho = [str(d) for d in date_block["holdout_dates"]]
+            assert_terminal_holdout_partition(dev, ho)
+            regimes[str(reg_id)] = {
+                "label": str(rcfg.get("label", reg_id)),
+                "dev_dates": dev,
+                "holdout_dates": ho,
+                "rationale": str(rcfg.get("rationale", "")).strip(),
+            }
+        return regimes
+
+    date_cfg = cfg["dates"][mode]
+    dev = [str(d) for d in date_cfg["dev_dates"]]
+    ho = [str(d) for d in date_cfg["holdout_dates"]]
+    assert_terminal_holdout_partition(dev, ho)
+    return {
+        "volatile_2024q1": {
+            "label": "Primary Regime",
+            "dev_dates": dev,
+            "holdout_dates": ho,
+            "rationale": str(date_cfg.get("rationale", "")).strip(),
+        }
+    }
+
+
 def ensure_archives(
     cfg: Mapping[str, Any],
     *,
@@ -160,8 +218,9 @@ def ensure_archives(
     verify_cs = bool(cfg["sampling"].get("verify_checksums", True))
     workers = int(cfg["sampling"].get("download_workers", 6))
 
+    unique_dates = sorted(set(dates))
     jobs: list[tuple[str, str, str, str]] = []
-    for day in dates:
+    for day in unique_dates:
         for sym in symbols:
             jobs.append((day, perp_market, str(ds_cfg["perp_quotes"]), sym))
             jobs.append((day, perp_market, str(ds_cfg["perp_trades"]), sym))
@@ -240,6 +299,7 @@ def build_or_load_daily_caches(
     primary_lat = int(cfg["study_a_horizon_taker"]["primary_latency_ms"])
     primary_taker_h = int(cfg["study_a_horizon_taker"]["primary_horizon_ms"])
     mm_alpha_h = int(cfg["study_b_market_making"]["alpha_horizon_ms"])
+    rls_h = int(cfg["study_a_horizon_taker"].get("online_rls", {}).get("horizon_ms", mm_alpha_h))
     delays_ms = [int(d) for d in cfg["study_c_cross_asset"]["cross_feed_delays_ms"]]
     primary_delay = int(cfg["study_c_cross_asset"]["primary_delay_ms"])
     secondary_delays = [d for d in delays_ms if d != primary_delay]
@@ -249,7 +309,7 @@ def build_or_load_daily_caches(
         for sym in symbols
     }
 
-    for day in dates:
+    for day in sorted(set(dates)):
         all_cached = all(
             (processed_root / f"{sym}_{day}_features.parquet").is_file()
             and (processed_root / f"{sym}_{day}_targets.parquet").is_file()
@@ -291,7 +351,6 @@ def build_or_load_daily_caches(
                 max_quote_age_ms=max_quote_age_ms,
                 ofi_normalization="rolling_mean_depth",
             )
-            # Enforce exact calendar date label matching archive date
             feat_df = feat_df.with_columns(pl.lit(day).alias("source_date"))
 
             use_btc_peer = sym != "BTCUSDT" and btc_quotes is not None
@@ -305,7 +364,6 @@ def build_or_load_daily_caches(
                 max_quote_age_ms=max_quote_age_ms,
             )
 
-            # Attach additional cross-feed delay sensitivity columns (e.g., 50ms)
             slim_base = feat_df.select(["decision_time_ms", "mid"])
             for sec_delay in secondary_delays:
                 extra_df = add_cross_asset_features(
@@ -351,7 +409,7 @@ def build_or_load_daily_caches(
                         spread_recorded = True
                     if need_labels and tgt.label is not None:
                         target_cols[f"label_{tag}"] = tgt.label.astype(np.int8)
-                    if lat == primary_lat and hor in {primary_taker_h, mm_alpha_h}:
+                    if lat == primary_lat and hor in {primary_taker_h, mm_alpha_h, rls_h}:
                         target_cols[f"exit_ts_{tag}"] = tgt.exit_ts_ms.astype(np.int64)
 
             target_df = pl.DataFrame(target_cols)
@@ -374,6 +432,65 @@ def build_or_load_daily_caches(
         print(f"[cache] Built features+targets for {day} ({len(symbols)} symbols) in {time.perf_counter() - t0:.1f}s", flush=True)
 
     return raw_stats
+
+
+def _compute_regime_stats(
+    processed_root: Path,
+    symbols: Sequence[str],
+    dates: Sequence[str],
+) -> dict[str, Any]:
+    """Compute per-symbol volume and realized volatility stats across a regime window."""
+    by_symbol: dict[str, Any] = {}
+    rv_pct_list: list[float] = []
+    rv_60s_list: list[float] = []
+    for sym in symbols:
+        vol_totals = {"quote_rows": 0, "perp_trade_rows": 0, "spot_trade_rows": 0, "feature_rows": 0, "stale_rows": 0}
+        daily_1m_rv: dict[str, float] = {}
+        rv_60s_vals: list[NDArray[np.float64]] = []
+        spread_vals: list[NDArray[np.float64]] = []
+        for day in dates:
+            meta = json.loads((processed_root / f"{sym}_{day}_meta.json").read_text(encoding="utf-8"))
+            for key in vol_totals:
+                vol_totals[key] += int(meta[key])
+            df = pl.read_parquet(
+                processed_root / f"{sym}_{day}_features.parquet",
+                columns=["decision_time_ms", "mid", "spread_bps", "rv_60s_bps", "is_stale"],
+            ).filter(~pl.col("is_stale"))
+            rv_arr = np.asarray(df["rv_60s_bps"].cast(pl.Float64).to_numpy(), dtype=np.float64)
+            sp_arr = np.asarray(df["spread_bps"].cast(pl.Float64).to_numpy(), dtype=np.float64)
+            mid_arr = np.asarray(df["mid"].cast(pl.Float64).to_numpy(), dtype=np.float64)
+            rv_60s_vals.append(rv_arr[np.isfinite(rv_arr)])
+            spread_vals.append(sp_arr[np.isfinite(sp_arr)])
+            # 1-minute subsampled realized daily volatility (%).
+            stride = 60 if mid_arr.size >= 120 else max(1, mid_arr.size // 10)
+            m_1m = mid_arr[::stride]
+            if m_1m.size >= 2:
+                r_1m = np.diff(m_1m) / np.where(m_1m[:-1] > 0.0, m_1m[:-1], 1.0)
+                r_1m = r_1m[np.isfinite(r_1m)]
+                daily_1m_rv[day] = float(math.sqrt(float(np.sum(r_1m * r_1m))) * 100.0)
+            else:
+                daily_1m_rv[day] = 0.0
+
+        all_rv = np.concatenate(rv_60s_vals) if rv_60s_vals else np.empty(0, dtype=np.float64)
+        all_sp = np.concatenate(spread_vals) if spread_vals else np.empty(0, dtype=np.float64)
+        mean_1m_rv = float(np.mean(list(daily_1m_rv.values()))) if daily_1m_rv else 0.0
+        mean_rv_60s = float(np.mean(all_rv)) if all_rv.size > 0 else 0.0
+        rv_pct_list.append(mean_1m_rv)
+        rv_60s_list.append(mean_rv_60s)
+        by_symbol[sym] = {
+            "raw_volume": vol_totals,
+            "mean_daily_1m_rv_pct": mean_1m_rv,
+            "daily_1m_rv_pct": daily_1m_rv,
+            "mean_rv_60s_bps": mean_rv_60s,
+            "median_rv_60s_bps": float(np.median(all_rv)) if all_rv.size > 0 else 0.0,
+            "mean_spread_bps": float(np.mean(all_sp)) if all_sp.size > 0 else 0.0,
+        }
+
+    return {
+        "by_symbol": by_symbol,
+        "avg_daily_1m_rv_pct": float(np.mean(rv_pct_list)) if rv_pct_list else 0.0,
+        "avg_rv_60s_bps": float(np.mean(rv_60s_list)) if rv_60s_list else 0.0,
+    }
 
 
 def _load_symbol_frames(
@@ -616,7 +733,6 @@ def _evaluate_frozen_holdout_taker(
         ho_net_l = long_net_edge_bps(ho_lg_pred, fee_bps)
         ho_net_s = short_net_edge_bps(ho_sg_pred, fee_bps)
 
-        # Build strategy matrix across all thresholds for White's Reality Check vs always-flat (0.0)
         strat_cols: list[NDArray[np.float64]] = []
         chosen_gross = np.zeros(ho_idx.size, dtype=np.float64)
         chosen_net = np.zeros(ho_idx.size, dtype=np.float64)
@@ -709,6 +825,7 @@ def run_study_a(
     processed_root: Path,
     dev_dates: Sequence[str],
     holdout_dates: Sequence[str],
+    regime_tag: str = "",
 ) -> dict[str, Any]:
     """Study A: Horizon & latency decay + purged walk-forward & holdout taker economics."""
     symbols: list[str] = list(cfg["universe"]["symbols"])
@@ -737,7 +854,6 @@ def run_study_a(
         feat_df, tgt_df = _load_symbol_frames(processed_root, sym, all_dates)
         full_cols = _full_causal_feature_cols(sym)
 
-        # A1: Full 8x5 decay surface (train on dev, test strictly on untouched holdout)
         decay_holdout = _evaluate_decay_surface(
             feat_df,
             tgt_df,
@@ -751,7 +867,6 @@ def run_study_a(
             embargo_ms=embargo_ms,
         )
 
-        # Prepare primary taker table (L=primary_l, H=primary_h)
         tag = f"L{primary_l}_H{primary_h}"
         taker_df = feat_df.with_columns(
             [
@@ -763,7 +878,6 @@ def run_study_a(
             ]
         ).filter((~pl.col("is_stale")) & pl.col("target_valid"))
 
-        # A2a: Development Walk-Forward OOS (strictly inside dev_dates!)
         dev_only_df = taker_df.filter(pl.col("source_date").is_in(list(dev_dates)))
         splitter = PurgedWalkForwardCV(purge_ms=purge_ms, embargo_ms=embargo_ms)
         dev_date_list = [str(d) for d in dev_only_df["source_date"].to_list()]
@@ -829,7 +943,8 @@ def run_study_a(
             "taker_holdout": holdout_results,
             "always_flat_control": {"total_net_bps": 0.0, "n_trades": 0, "sharpe_bar": 0.0},
         }
-        print(f"[study_a] Completed {sym} (40-cell decay + Ridge/HGB taker backtests)", flush=True)
+        prefix = f"[study_a:{regime_tag}]" if regime_tag else "[study_a]"
+        print(f"{prefix} Completed {sym} ({len(decay_holdout)}-cell decay + Ridge/HGB taker backtests)", flush=True)
 
     bh_res = benjamini_hochberg(all_bh_pvals, q=0.05) if all_bh_pvals else None
     return {
@@ -845,6 +960,183 @@ def run_study_a(
             "adjusted_p_values": list(bh_res.adjusted_p_values) if bh_res else [],
             "rejected": list(bh_res.rejected) if bh_res else [],
         },
+        "symbols": per_symbol,
+    }
+
+
+def _rls_metrics_dict(m: RLSModelMetrics) -> dict[str, Any]:
+    return asdict(m)
+
+
+def run_study_a_online_rls(
+    cfg: Mapping[str, Any],
+    *,
+    processed_root: Path,
+    dev_dates: Sequence[str],
+    holdout_dates: Sequence[str],
+    regime_tag: str = "",
+) -> dict[str, Any]:
+    """Compare strictly causal delayed-release Online RLS vs daily-retrained Batch Ridge."""
+    symbols: list[str] = list(cfg["universe"]["symbols"])
+    sa = cfg["study_a_horizon_taker"]
+    rls_cfg = sa.get("online_rls", {})
+    horizon_ms = int(rls_cfg.get("horizon_ms", cfg["study_b_market_making"]["alpha_horizon_ms"]))
+    latency_ms = int(rls_cfg.get("latency_ms", sa["primary_latency_ms"]))
+    half_lives = tuple(float(h) for h in rls_cfg.get("half_lives_sec", [1800.0, 7200.0, 28800.0, 86400.0]))
+    ridge_alpha = float(rls_cfg.get("ridge_alpha", 100.0))
+    std_mode = cast(Literal["online", "warm_start", "none"], str(rls_cfg.get("standardize", "online")))
+    clip_z = float(rls_cfg.get("clip_z", 10.0))
+    purge_ms = int(sa["purge_gap_ms"])
+    embargo_ms = int(sa["embargo_ms"])
+    tag = f"L{latency_ms}_H{horizon_ms}"
+    all_dates = list(dev_dates) + list(holdout_dates)
+
+    per_symbol: dict[str, Any] = {}
+    for sym in symbols:
+        t0 = time.perf_counter()
+        feat_df, tgt_df = _load_symbol_frames(processed_root, sym, all_dates)
+        full_cols = _full_causal_feature_cols(sym)
+        if f"mid_ret_{tag}" not in tgt_df.columns:
+            continue
+
+        d_ts_raw = np.asarray(feat_df["decision_time_ms"].to_numpy(), dtype=np.int64)
+        valid_raw = np.asarray(tgt_df[f"valid_{tag}"].to_numpy(), dtype=np.bool_)
+        if f"exit_ts_{tag}" in tgt_df.columns:
+            ex_ts_raw = np.asarray(tgt_df[f"exit_ts_{tag}"].to_numpy(), dtype=np.int64)
+        else:
+            ex_ts_raw = np.where(valid_raw, d_ts_raw + latency_ms + horizon_ms, -1).astype(np.int64)
+        y_raw = np.asarray(tgt_df[f"mid_ret_{tag}"].cast(pl.Float64).to_numpy(), dtype=np.float64)
+        y_clean = np.where(valid_raw & np.isfinite(y_raw), y_raw, np.nan)
+
+        rls_df = feat_df.with_columns(
+            [
+                pl.Series("mid_ret_bps", y_clean),
+                pl.Series("exit_ts_ms", ex_ts_raw),
+            ]
+        ).filter(~pl.col("is_stale"))
+
+        # 1) Strictly inside development window: select half-life via expanding daily walk-forward.
+        dev_only_df = rls_df.filter(pl.col("source_date").is_in(list(dev_dates)))
+        dev_date_list = [str(d) for d in dev_only_df["source_date"].to_list()]
+        dev_ts = np.asarray(dev_only_df["decision_time_ms"].to_numpy(), dtype=np.int64)
+        dev_ex = np.asarray(dev_only_df["exit_ts_ms"].to_numpy(), dtype=np.int64)
+        # Ensure purge uses conservative positive exit_ts for invalid sentinel rows.
+        dev_ex_purge = np.where(dev_ex >= dev_ts, dev_ex, dev_ts + latency_ms + horizon_ms)
+        splitter = PurgedWalkForwardCV(purge_ms=purge_ms, embargo_ms=embargo_ms)
+        dev_folds = splitter.split_by_dates(
+            dev_date_list,
+            timestamps_ms=dev_ts,
+            label_end_ms=dev_ex_purge,
+            min_train_days=2 if len(dev_dates) >= 4 else 1,
+            val_days=0,
+            test_days=1,
+        )
+        dev_summary: dict[str, Any] = {}
+        dev_selected_hl = half_lives[-1]
+        if dev_folds:
+            dev_comp = compare_batch_vs_online_rls(
+                dev_only_df,
+                full_cols,
+                dev_folds,
+                target_col="mid_ret_bps",
+                half_lives_sec=half_lives,
+                ridge_alpha=ridge_alpha,
+                standardize=std_mode,
+                clip_z=clip_z,
+            )
+            if dev_comp.best_online_rls.half_life_seconds is not None:
+                dev_selected_hl = float(dev_comp.best_online_rls.half_life_seconds)
+            dev_summary = {
+                "batch_ridge": _rls_metrics_dict(dev_comp.batch_ridge),
+                "online_rls": [_rls_metrics_dict(m) for m in dev_comp.online_rls],
+                "best_online_rls": _rls_metrics_dict(dev_comp.best_online_rls),
+                "dev_selected_half_life_sec": dev_selected_hl,
+            }
+
+        # 2) Untouched terminal holdout: daily expanding folds (dev + prior holdout days -> day h_i).
+        all_date_arr = np.asarray(rls_df["source_date"].to_numpy(), dtype=object)
+        all_d_ts = np.asarray(rls_df["decision_time_ms"].to_numpy(), dtype=np.int64)
+        all_ex_ts = np.asarray(rls_df["exit_ts_ms"].to_numpy(), dtype=np.int64)
+        all_ex_purge = np.where(all_ex_ts >= all_d_ts, all_ex_ts, all_d_ts + latency_ms + horizon_ms)
+
+        ho_folds: list[CVFold] = []
+        for ho_idx, ho_day in enumerate(holdout_dates):
+            tr_days = list(dev_dates) + list(holdout_dates[:ho_idx])
+            te_idx = np.flatnonzero(all_date_arr == ho_day)
+            if te_idx.size == 0:
+                continue
+            test_start_ts = int(np.min(all_d_ts[te_idx]))
+            tr_raw = np.flatnonzero(np.isin(all_date_arr, tr_days))
+            tr_ok = (all_d_ts[tr_raw] < test_start_ts - purge_ms - embargo_ms) & (
+                all_ex_purge[tr_raw] < test_start_ts - embargo_ms
+            )
+            tr_idx = tr_raw[tr_ok]
+            if tr_idx.size < 20:
+                continue
+            ho_folds.append(
+                CVFold(
+                    fold=ho_idx,
+                    train_idx=tr_idx,
+                    val_idx=np.empty(0, dtype=np.int64),
+                    test_idx=te_idx,
+                    train_purged=int(tr_raw.size - tr_idx.size),
+                    val_purged=0,
+                    train_dates=tuple(tr_days),
+                    val_dates=(),
+                    test_dates=(ho_day,),
+                )
+            )
+
+        ho_comp = compare_batch_vs_online_rls(
+            rls_df,
+            full_cols,
+            ho_folds,
+            target_col="mid_ret_bps",
+            half_lives_sec=half_lives,
+            ridge_alpha=ridge_alpha,
+            standardize=std_mode,
+            clip_z=clip_z,
+        )
+        selected_ho_metric = next(
+            (m for m in ho_comp.online_rls if m.half_life_seconds is not None and abs(m.half_life_seconds - dev_selected_hl) < 1e-6),
+            ho_comp.best_online_rls,
+        )
+        selected_name = selected_ho_metric.model_name
+        per_symbol[sym] = {
+            "dev_walk_forward": dev_summary,
+            "dev_selected_half_life_sec": dev_selected_hl,
+            "holdout": {
+                "batch_ridge": _rls_metrics_dict(ho_comp.batch_ridge),
+                "online_rls": [_rls_metrics_dict(m) for m in ho_comp.online_rls],
+                "best_online_rls": _rls_metrics_dict(ho_comp.best_online_rls),
+                "dev_selected_online_rls": _rls_metrics_dict(selected_ho_metric),
+                "intraday_hourly_mse_diff_selected": {
+                    str(hr): float(val) for hr, val in ho_comp.intraday_hourly_mse_diff.get(selected_name, {}).items()
+                },
+                "intraday_hourly_ic_batch": {
+                    str(hr): float(val) for hr, val in ho_comp.intraday_hourly_ic.get("batch_ridge", {}).items()
+                },
+                "intraday_hourly_ic_selected": {
+                    str(hr): float(val) for hr, val in ho_comp.intraday_hourly_ic.get(selected_name, {}).items()
+                },
+            },
+        }
+        hac_t = selected_ho_metric.mse_improvement_hac.t_stat if selected_ho_metric.mse_improvement_hac else 0.0
+        prefix = f"[online_rls:{regime_tag}]" if regime_tag else "[online_rls]"
+        print(
+            f"{prefix} {sym} ({time.perf_counter() - t0:.1f}s): "
+            f"Batch R2={100*ho_comp.batch_ridge.oos_r2:.2f}% -> "
+            f"RLS(hl={int(dev_selected_hl)}s) R2={100*selected_ho_metric.oos_r2:.2f}% "
+            f"(dMSE={selected_ho_metric.mse_improvement_pct:+.3f}%, HAC t={hac_t:+.2f})",
+            flush=True,
+        )
+
+    return {
+        "horizon_ms": horizon_ms,
+        "latency_ms": latency_ms,
+        "half_lives_sec": [float(h) for h in half_lives],
+        "ridge_alpha": ridge_alpha,
+        "standardize": std_mode,
         "symbols": per_symbol,
     }
 
@@ -950,6 +1242,48 @@ def _hourly_paired_stats(
     }
 
 
+def _portfolio_hourly_paired_stats(
+    res_a: PortfolioMMResult,
+    res_b: PortfolioMMResult,
+    *,
+    bootstrap_samples: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Paired hourly portfolio PnL delta statistics (mode A minus mode B)."""
+    n_hours = min(len(res_a.portfolio_hourly_pnl), len(res_b.portfolio_hourly_pnl))
+    if n_hours < 4:
+        total_delta = (
+            float(sum(res_a.portfolio_hourly_pnl[:n_hours]) - sum(res_b.portfolio_hourly_pnl[:n_hours]))
+            if n_hours > 0
+            else 0.0
+        )
+        return {
+            "n_hours": n_hours,
+            "total_delta_usd": total_delta,
+            "mean_hourly_delta_usd": total_delta / n_hours if n_hours > 0 else 0.0,
+            "hac": None,
+            "bootstrap": None,
+        }
+    deltas = np.asarray(
+        [res_a.portfolio_hourly_pnl[i] - res_b.portfolio_hourly_pnl[i] for i in range(n_hours)],
+        dtype=np.float64,
+    )
+    hac = newey_west_hac(deltas)
+    boot = stationary_bootstrap_ci(
+        deltas,
+        expected_block_size=min(6.0, max(2.0, len(deltas) / 6.0)),
+        samples=bootstrap_samples,
+        seed=seed,
+    )
+    return {
+        "n_hours": n_hours,
+        "total_delta_usd": float(np.sum(deltas)),
+        "mean_hourly_delta_usd": float(np.mean(deltas)),
+        "hac": asdict(hac),
+        "bootstrap": asdict(boot),
+    }
+
+
 def run_study_b(
     cfg: Mapping[str, Any],
     *,
@@ -957,6 +1291,9 @@ def run_study_b(
     processed_root: Path,
     dev_dates: Sequence[str],
     holdout_dates: Sequence[str],
+    include_dev_wf: bool = True,
+    include_stress_latencies: bool = True,
+    regime_tag: str = "",
 ) -> dict[str, Any]:
     """Study B: FIFO Passive Market-Making & Adverse Selection on real raw ticks."""
     symbols: list[str] = list(cfg["universe"]["symbols"])
@@ -968,7 +1305,7 @@ def run_study_b(
     alpha_h = int(sb["alpha_horizon_ms"])
     primary_lat = int(sb["order_latency_ms"])
     primary_cxl_lat = int(sb["cancel_latency_ms"])
-    latency_stress_list = [int(x) for x in sb["latency_stress_ms"]]
+    latency_stress_list = [int(x) for x in sb["latency_stress_ms"]] if include_stress_latencies else [primary_lat]
     fee_tiers = [float(f) for f in sb["maker_fee_tiers_bps"]]
     markout_horizons = tuple(int(h) for h in sb["markout_horizons_ms"])
     quote_notional = float(sb["quote_notional_usd"])
@@ -989,7 +1326,6 @@ def run_study_b(
         feat_df, tgt_df = _load_symbol_frames(processed_root, sym, all_dates)
         full_cols = _full_causal_feature_cols(sym)
 
-        # 1. Calibrate (alpha_skew_weight, alpha_cancel_threshold_bps) strictly on dev[-1]
         cal_day = dev_dates[-1]
         cal_train_dates = dev_dates[:-1] if len(dev_dates) > 1 else dev_dates
         cal_signals = _train_causal_alpha_for_dates(
@@ -1049,7 +1385,6 @@ def run_study_b(
 
         del q_cal, t_cal, prep_cal
 
-        # 2. Generate frozen holdout alpha streams (full cross-asset + perp-only for Study C MM attribution)
         ho_signals_full = _train_causal_alpha_for_dates(
             feat_df, tgt_df, full_cols, train_dates=dev_dates, eval_dates=holdout_dates, alpha_tag=alpha_tag
         )
@@ -1057,57 +1392,54 @@ def run_study_b(
             feat_df, tgt_df, BASE_FEATURE_COLS, train_dates=dev_dates, eval_dates=holdout_dates, alpha_tag=alpha_tag
         )
 
-        # 3. Also run expanding walk-forward OOS across dev_dates[2:] (or dev_dates[-1:] in --fast)
-        dev_wf_days = list(dev_dates[2:]) if len(dev_dates) >= 4 else [dev_dates[-1]]
-        dev_wf_signals: dict[str, AlphaSignalStream] = {}
-        for day in dev_wf_days:
-            prior_days = [d for d in dev_dates if d < day]
-            if prior_days:
-                dev_wf_signals[day] = _train_causal_alpha_for_dates(
-                    feat_df, tgt_df, full_cols, train_dates=prior_days, eval_dates=[day], alpha_tag=alpha_tag
-                )[day]
-
-        base_cfg_primary = MarketMakerConfig(
-            quote_notional=quote_notional,
-            max_inventory_notional=max_inv_notional,
-            tick_size=tick_size,
-            lot_size=lot_size,
-            maker_fee_bps=0.0,
-            order_latency_ms=primary_lat,
-            cancel_latency_ms=primary_cxl_lat,
-            queue_position_scale=q_scale,
-            cancel_ahead_fraction=cxl_ahead,
-            alpha_skew_weight=best_params["alpha_skew_weight"],
-            alpha_cancel_threshold_bps=best_params["alpha_cancel_threshold_bps"],
-            markout_horizons_ms=markout_horizons,
-            initial_capital=max(50_000.0, max_inv_notional * 2.0),
-        )
-
-        # Replay Dev WF OOS days at primary latency
         dev_sessions: dict[str, list[MarketMakerResult]] = {
             "naive_mm": [],
             "inventory_mm": [],
             "alpha_skew_mm": [],
         }
-        for day in dev_wf_days:
-            sig = dev_wf_signals.get(day)
-            if sig is None:
-                continue
-            q_day = read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, day))
-            t_day = read_agg_trades(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, day))
-            prep = prepare_tick_stream(RawTickStream.from_streams(q_day, t_day), sig)
-            res_map = compare_mm_strategies(
-                prep,
-                sig,
-                base_config=base_cfg_primary,
-                strategies=("naive_mm", "inventory_mm", "alpha_skew_mm"),
-                return_fills=True,
-            )
-            for k, v in res_map.items():
-                dev_sessions[k].append(v)
-            del q_day, t_day, prep
+        if include_dev_wf:
+            dev_wf_days = list(dev_dates[2:]) if len(dev_dates) >= 4 else [dev_dates[-1]]
+            dev_wf_signals: dict[str, AlphaSignalStream] = {}
+            for day in dev_wf_days:
+                prior_days = [d for d in dev_dates if d < day]
+                if prior_days:
+                    dev_wf_signals[day] = _train_causal_alpha_for_dates(
+                        feat_df, tgt_df, full_cols, train_dates=prior_days, eval_dates=[day], alpha_tag=alpha_tag
+                    )[day]
 
-        # Replay Untouched Terminal Holdout days across primary + stress latencies + perp-only ablation
+            base_cfg_primary = MarketMakerConfig(
+                quote_notional=quote_notional,
+                max_inventory_notional=max_inv_notional,
+                tick_size=tick_size,
+                lot_size=lot_size,
+                maker_fee_bps=0.0,
+                order_latency_ms=primary_lat,
+                cancel_latency_ms=primary_cxl_lat,
+                queue_position_scale=q_scale,
+                cancel_ahead_fraction=cxl_ahead,
+                alpha_skew_weight=best_params["alpha_skew_weight"],
+                alpha_cancel_threshold_bps=best_params["alpha_cancel_threshold_bps"],
+                markout_horizons_ms=markout_horizons,
+                initial_capital=max(50_000.0, max_inv_notional * 2.0),
+            )
+            for day in dev_wf_days:
+                sig = dev_wf_signals.get(day)
+                if sig is None:
+                    continue
+                q_day = read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, day))
+                t_day = read_agg_trades(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, day))
+                prep = prepare_tick_stream(RawTickStream.from_streams(q_day, t_day), sig)
+                res_map = compare_mm_strategies(
+                    prep,
+                    sig,
+                    base_config=base_cfg_primary,
+                    strategies=("naive_mm", "inventory_mm", "alpha_skew_mm"),
+                    return_fills=True,
+                )
+                for k, v in res_map.items():
+                    dev_sessions[k].append(v)
+                del q_day, t_day, prep
+
         ho_sessions_by_lat: dict[int, dict[str, list[MarketMakerResult]]] = {
             lat: {"naive_mm": [], "inventory_mm": [], "alpha_skew_mm": []}
             for lat in latency_stress_list
@@ -1148,7 +1480,6 @@ def run_study_b(
                 for k, v in res_map.items():
                     ho_sessions_by_lat[lat][k].append(v)
 
-            # Perp-only alpha ablation at primary latency
             perp_cfg = MarketMakerConfig(
                 strategy="alpha_skew_mm",
                 quote_notional=quote_notional,
@@ -1168,7 +1499,6 @@ def run_study_b(
             ho_sessions_perp_only.append(simulate_market_maker(prep_full, perp_cfg, sig_perp, return_fills=True))
             del q_day, t_day, raw_day, prep_full
 
-        # Aggregate sessions & compute exact fee-tier sweeps
         dev_agg = {k: aggregate_market_maker_sessions(v) for k, v in dev_sessions.items() if v}
         ho_agg_by_lat: dict[str, dict[str, Any]] = {}
         fee_sweeps_holdout: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1201,16 +1531,25 @@ def run_study_b(
         ho_primary_alpha = aggregate_market_maker_sessions(ho_sessions_by_lat[primary_lat]["alpha_skew_mm"])
         ho_perp_only_alpha = aggregate_market_maker_sessions(ho_sessions_perp_only)
 
-        # Combined OOS (dev_wf + holdout) for larger multi-day paired inference
-        comb_naive = aggregate_market_maker_sessions(
-            dev_sessions["naive_mm"] + ho_sessions_by_lat[primary_lat]["naive_mm"]
-        )
-        comb_inv = aggregate_market_maker_sessions(
-            dev_sessions["inventory_mm"] + ho_sessions_by_lat[primary_lat]["inventory_mm"]
-        )
-        comb_alpha = aggregate_market_maker_sessions(
-            dev_sessions["alpha_skew_mm"] + ho_sessions_by_lat[primary_lat]["alpha_skew_mm"]
-        )
+        combined_paired: dict[str, Any] = {}
+        if dev_sessions["naive_mm"]:
+            comb_naive = aggregate_market_maker_sessions(
+                dev_sessions["naive_mm"] + ho_sessions_by_lat[primary_lat]["naive_mm"]
+            )
+            comb_inv = aggregate_market_maker_sessions(
+                dev_sessions["inventory_mm"] + ho_sessions_by_lat[primary_lat]["inventory_mm"]
+            )
+            comb_alpha = aggregate_market_maker_sessions(
+                dev_sessions["alpha_skew_mm"] + ho_sessions_by_lat[primary_lat]["alpha_skew_mm"]
+            )
+            combined_paired = {
+                "alpha_vs_naive": _hourly_paired_stats(
+                    comb_alpha, comb_naive, bootstrap_samples=boot_samples, seed=seed + 10
+                ),
+                "alpha_vs_inventory": _hourly_paired_stats(
+                    comb_alpha, comb_inv, bootstrap_samples=boot_samples, seed=seed + 11
+                ),
+            }
 
         per_symbol[sym] = {
             "tick_size": tick_size,
@@ -1240,17 +1579,11 @@ def run_study_b(
                     - ho_primary_alpha.adverse_selection_bps.get(1000, 0.0)
                 ),
             },
-            "combined_oos_paired_inference": {
-                "alpha_vs_naive": _hourly_paired_stats(
-                    comb_alpha, comb_naive, bootstrap_samples=boot_samples, seed=seed + 10
-                ),
-                "alpha_vs_inventory": _hourly_paired_stats(
-                    comb_alpha, comb_inv, bootstrap_samples=boot_samples, seed=seed + 11
-                ),
-            },
+            "combined_oos_paired_inference": combined_paired,
         }
+        prefix = f"[study_b:{regime_tag}]" if regime_tag else "[study_b]"
         print(
-            f"[study_b] Completed {sym} in {time.perf_counter() - t_sym:.1f}s "
+            f"{prefix} Completed {sym} in {time.perf_counter() - t_sym:.1f}s "
             f"(HO AS_1s: naive={ho_primary_naive.adverse_selection_bps.get(1000, 0.0):.3f}, "
             f"inv={ho_primary_inv.adverse_selection_bps.get(1000, 0.0):.3f}, "
             f"alpha={ho_primary_alpha.adverse_selection_bps.get(1000, 0.0):.3f} bps)",
@@ -1267,6 +1600,296 @@ def run_study_b(
         "maker_fee_tiers_bps": fee_tiers,
         "markout_horizons_ms": list(markout_horizons),
         "calibration_trials_total": mm_trials_per_symbol * len(symbols),
+        "symbols": per_symbol,
+    }
+
+
+def _run_b2_day_worker(task: dict[str, Any]) -> tuple[str, str, MMLatencyParetoSweepResult, int, float]:
+    """Top-level picklable worker executing one (symbol, holdout_day) Study B2 sweep."""
+    sym: str = task["symbol"]
+    day: str = task["day"]
+    q_path = Path(task["q_path"])
+    t_path = Path(task["t_path"])
+    weights: EventDrivenAlphaWeights = task["weights"]
+    sig_1hz: AlphaSignalStream = task["sig_1hz"]
+    base_cfg: MarketMakerConfig = task["base_cfg"]
+    latencies_ms: tuple[int, ...] = task["latencies_ms"]
+    passive_offsets: tuple[int, ...] = task["passive_offsets"]
+    vol_spreads: tuple[float, ...] = task["vol_spreads"]
+    queue_preserves: tuple[float, ...] = task["queue_preserves"]
+    fee_tiers: tuple[float, ...] = task["fee_tiers"]
+    pareto_latency_ms: int = task["pareto_latency_ms"]
+    markout_horizon_ms: int = task["markout_horizon_ms"]
+
+    t0 = time.perf_counter()
+    raw_day = RawTickStream.from_streams(read_book_ticker(q_path), read_agg_trades(t_path))
+    sig_ev = predict_event_driven_alpha(raw_day, weights)
+    n_sig = int(len(sig_ev.signal_ts_ms))
+    sig_std = float(np.std(sig_ev.alpha_bps)) if n_sig > 1 else 0.0
+    sweep = run_mm_latency_pareto_sweep(
+        raw_day,
+        base_config=base_cfg,
+        signals_1hz=sig_1hz,
+        signals_event=sig_ev,
+        latencies_ms=latencies_ms,
+        passive_offset_grid=passive_offsets,
+        vol_spread_grid=vol_spreads,
+        queue_preserve_grid=queue_preserves,
+        maker_fee_tiers_bps=fee_tiers,
+        pareto_latency_ms=pareto_latency_ms,
+        markout_horizon_ms=markout_horizon_ms,
+    )
+    print(f"[study_b2] Finished {sym} {day} ({n_sig:,d} event signals) in {time.perf_counter() - t0:.1f}s", flush=True)
+    return sym, day, sweep, n_sig, sig_std
+
+
+def run_study_b2_mm_frontier(
+    cfg: Mapping[str, Any],
+    *,
+    raw_root: Path,
+    processed_root: Path,
+    dev_dates: Sequence[str],
+    holdout_dates: Sequence[str],
+    workers: int = 1,
+) -> dict[str, Any] | None:
+    """Study B2: Event-driven alpha, queue-preserving hysteresis, latency frontier, & Pareto sweep."""
+    b2_cfg = cfg.get("study_b2_mm_frontier")
+    if not isinstance(b2_cfg, Mapping) or not b2_cfg.get("enabled", True):
+        return None
+
+    t_all = time.perf_counter()
+    perp_market = str(cfg["universe"]["perp_market"])
+    ds_cfg = cfg["universe"]["datasets"]
+    sb = cfg["study_b_market_making"]
+
+    symbols = [str(s) for s in b2_cfg.get("symbols", cfg["universe"]["symbols"]) if str(s) in cfg["universe"]["symbols"]]
+    alpha_h = int(b2_cfg.get("alpha_horizon_ms", sb["alpha_horizon_ms"]))
+    alpha_lat = int(b2_cfg.get("alpha_latency_ms", sb["order_latency_ms"]))
+    ev_min_ms = int(b2_cfg.get("event_min_interval_ms", 50))
+    latencies_ms = tuple(int(x) for x in b2_cfg.get("latencies_ms", [0, 1, 2, 5, 10, 25, 100]))
+    pareto_lat = int(b2_cfg.get("pareto_latency_ms", sb["order_latency_ms"]))
+    passive_offsets = tuple(int(x) for x in b2_cfg.get("passive_offset_grid", [0, 1, 2]))
+    vol_spreads = tuple(float(x) for x in b2_cfg.get("vol_spread_grid", [0.0, 0.25, 0.5]))
+    queue_preserves = tuple(float(x) for x in b2_cfg.get("queue_preserve_grid", [0.0, 0.35, 0.7]))
+    fee_tiers = tuple(float(x) for x in b2_cfg.get("maker_fee_tiers_bps", [-0.2, 0.0]))
+    markout_h = int(b2_cfg.get("markout_horizon_ms", 1000))
+    inv_skew_bps = float(b2_cfg.get("inventory_skew_bps", 0.15))
+    alpha_skew_w = float(b2_cfg.get("alpha_skew_weight", 0.5))
+    qpf_default = float(b2_cfg.get("queue_preserve_fraction", 0.35))
+    hyst_mult = float(b2_cfg.get("hysteresis_override_mult", 1.5))
+
+    quote_notional = float(sb["quote_notional_usd"])
+    max_inv_notional = float(sb["max_inventory_notional_usd"])
+    q_scale = float(sb["queue_position_scale"])
+    cxl_ahead = float(sb["cancel_ahead_fraction"])
+    alpha_tag = f"L{int(sb['order_latency_ms'])}_H{int(sb['alpha_horizon_ms'])}"
+    all_dates = list(dev_dates) + list(holdout_dates)
+
+    # Fit strictly OOS event-driven weights & dev-calibrate thresholds per symbol.
+    sym_meta: dict[str, dict[str, Any]] = {}
+    tasks: list[dict[str, Any]] = []
+
+    for sym in symbols:
+        tick_size, lot_size = _symbol_tick_lot(cfg, sym)
+        feat_df, tgt_df = _load_symbol_frames(processed_root, sym, all_dates)
+        full_cols = _full_causal_feature_cols(sym)
+        ho_signals_1hz = _train_causal_alpha_for_dates(
+            feat_df, tgt_df, full_cols, train_dates=dev_dates, eval_dates=holdout_dates, alpha_tag=alpha_tag
+        )
+
+        # Dev-only calibration on dev[-1] using event weights fitted strictly on prior dev days.
+        cal_day = dev_dates[-1]
+        cal_train_days = list(dev_dates[-3:-1]) if len(dev_dates) >= 3 else list(dev_dates[:-1] or dev_dates)
+        cal_train_streams = [
+            RawTickStream.from_streams(
+                read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, d)),
+                read_agg_trades(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, d)),
+            )
+            for d in cal_train_days
+        ]
+        cal_weights = fit_event_driven_alpha_weights(
+            cal_train_streams,
+            horizon_ms=alpha_h,
+            latency_ms=alpha_lat,
+            min_interval_ms=ev_min_ms,
+            purge_tail_ms=60_000,
+        )
+        del cal_train_streams
+        gc.collect()
+
+        cal_raw = RawTickStream.from_streams(
+            read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, cal_day)),
+            read_agg_trades(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, cal_day)),
+        )
+        cal_sig_ev = predict_event_driven_alpha(cal_raw, cal_weights)
+        ev_std = max(0.05, float(np.std(cal_sig_ev.alpha_bps))) if len(cal_sig_ev.alpha_bps) > 1 else 0.25
+        prep_cal = prepare_tick_stream(cal_raw, cal_sig_ev)
+
+        inv_cal = simulate_market_maker(
+            prep_cal,
+            MarketMakerConfig(
+                strategy="inventory_mm",
+                quote_notional=quote_notional,
+                max_inventory_notional=max_inv_notional,
+                tick_size=tick_size,
+                lot_size=lot_size,
+                maker_fee_bps=0.0,
+                order_latency_ms=pareto_lat,
+                cancel_latency_ms=pareto_lat,
+                queue_position_scale=q_scale,
+                cancel_ahead_fraction=cxl_ahead,
+                inventory_skew_bps=inv_skew_bps,
+                markout_horizons_ms=(markout_h,),
+                initial_capital=max(50_000.0, max_inv_notional * 2.0),
+            ),
+            cal_sig_ev,
+        )
+        min_fills_guard = max(5, int(0.15 * inv_cal.fills_total))
+        best_thr = round(1.25 * ev_std, 4)
+        best_hyst = round(best_thr * hyst_mult, 4)
+        best_score = -math.inf
+        for mult in (0.75, 1.25, 1.75):
+            thr = round(float(mult * ev_std), 4)
+            hyst_ov = round(float(thr * hyst_mult), 4)
+            cand = simulate_market_maker(
+                prep_cal,
+                MarketMakerConfig(
+                    strategy="queue_preserve_mm",
+                    quote_notional=quote_notional,
+                    max_inventory_notional=max_inv_notional,
+                    tick_size=tick_size,
+                    lot_size=lot_size,
+                    maker_fee_bps=0.0,
+                    order_latency_ms=pareto_lat,
+                    cancel_latency_ms=pareto_lat,
+                    queue_position_scale=q_scale,
+                    cancel_ahead_fraction=cxl_ahead,
+                    inventory_skew_bps=inv_skew_bps,
+                    alpha_skew_weight=alpha_skew_w,
+                    alpha_cancel_threshold_bps=thr,
+                    queue_preserve_fraction=qpf_default,
+                    hysteresis_override_bps=hyst_ov,
+                    markout_horizons_ms=(markout_h,),
+                    initial_capital=max(50_000.0, max_inv_notional * 2.0),
+                ),
+                cal_sig_ev,
+            )
+            if cand.fills_total < min_fills_guard:
+                continue
+            sc = float(cand.realized_spread_bps.get(markout_h, -999.0))
+            if sc > best_score:
+                best_score = sc
+                best_thr = thr
+                best_hyst = hyst_ov
+
+        del cal_raw, prep_cal, cal_sig_ev
+        gc.collect()
+
+        # Refit frozen holdout event-driven alpha strictly on trailing dev days (zero holdout leakage).
+        ho_train_days = list(dev_dates[-3:]) if len(dev_dates) >= 3 else list(dev_dates)
+        ho_train_streams = [
+            RawTickStream.from_streams(
+                read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, d)),
+                read_agg_trades(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, d)),
+            )
+            for d in ho_train_days
+        ]
+        ho_weights = fit_event_driven_alpha_weights(
+            ho_train_streams,
+            horizon_ms=alpha_h,
+            latency_ms=alpha_lat,
+            min_interval_ms=ev_min_ms,
+            purge_tail_ms=60_000,
+        )
+        del ho_train_streams
+        gc.collect()
+
+        base_cfg = MarketMakerConfig(
+            strategy="queue_preserve_mm",
+            quote_notional=quote_notional,
+            max_inventory_notional=max_inv_notional,
+            tick_size=tick_size,
+            lot_size=lot_size,
+            maker_fee_bps=0.0,
+            order_latency_ms=pareto_lat,
+            cancel_latency_ms=pareto_lat,
+            queue_position_scale=q_scale,
+            cancel_ahead_fraction=cxl_ahead,
+            inventory_skew_bps=inv_skew_bps,
+            alpha_skew_weight=alpha_skew_w,
+            alpha_cancel_threshold_bps=best_thr,
+            queue_preserve_fraction=qpf_default,
+            hysteresis_override_bps=best_hyst,
+            markout_horizons_ms=(markout_h,),
+            initial_capital=max(50_000.0, max_inv_notional * 2.0),
+        )
+        sym_meta[sym] = {
+            "train_dates": ho_train_days,
+            "dev_calibrated_params": {
+                "inventory_skew_bps": inv_skew_bps,
+                "alpha_skew_weight": alpha_skew_w,
+                "alpha_cancel_threshold_bps": best_thr,
+                "hysteresis_override_bps": best_hyst,
+                "queue_preserve_fraction": qpf_default,
+                "dev_event_alpha_std_bps": ev_std,
+            },
+            "event_alpha_weights": ho_weights.to_dict(),
+        }
+        for day in holdout_dates:
+            tasks.append(
+                {
+                    "symbol": sym,
+                    "day": day,
+                    "q_path": str(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, day)),
+                    "t_path": str(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, day)),
+                    "weights": ho_weights,
+                    "sig_1hz": ho_signals_1hz[day],
+                    "base_cfg": base_cfg,
+                    "latencies_ms": latencies_ms,
+                    "passive_offsets": passive_offsets,
+                    "vol_spreads": vol_spreads,
+                    "queue_preserves": queue_preserves,
+                    "fee_tiers": fee_tiers,
+                    "pareto_latency_ms": pareto_lat,
+                    "markout_horizon_ms": markout_h,
+                }
+            )
+
+    sweeps_by_sym: dict[str, list[tuple[str, MMLatencyParetoSweepResult, int, float]]] = {s: [] for s in symbols}
+    use_workers = min(max(1, workers), len(tasks))
+    if use_workers > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=use_workers) as pool:
+            for sym, day, sweep, n_sig, sig_std in pool.map(_run_b2_day_worker, tasks):
+                sweeps_by_sym[sym].append((day, sweep, n_sig, sig_std))
+    else:
+        for task in tasks:
+            sym, day, sweep, n_sig, sig_std = _run_b2_day_worker(task)
+            sweeps_by_sym[sym].append((day, sweep, n_sig, sig_std))
+
+    per_symbol: dict[str, Any] = {}
+    for sym in symbols:
+        entries = sorted(sweeps_by_sym[sym], key=lambda item: item[0])
+        agg = aggregate_mm_latency_pareto_sweeps([item[1] for item in entries])
+        total_sigs = sum(item[2] for item in entries)
+        mean_std = float(np.mean([item[3] for item in entries])) if entries else 0.0
+        per_symbol[sym] = {
+            **sym_meta[sym],
+            "holdout_event_signal_count": total_sigs,
+            "holdout_event_alpha_std_bps": mean_std,
+            "holdout_sweep": agg.to_dict(),
+        }
+
+    print(f"[study_b2] Completed {len(symbols)} symbols x {len(holdout_dates)} holdout days in {time.perf_counter() - t_all:.1f}s", flush=True)
+    return {
+        "symbols_evaluated": symbols,
+        "holdout_dates": list(holdout_dates),
+        "latencies_ms": list(latencies_ms),
+        "pareto_latency_ms": pareto_lat,
+        "passive_offset_grid": list(passive_offsets),
+        "vol_spread_grid": list(vol_spreads),
+        "queue_preserve_grid": list(queue_preserves),
+        "maker_fee_tiers_bps": list(fee_tiers),
+        "markout_horizon_ms": markout_h,
         "symbols": per_symbol,
     }
 
@@ -1335,6 +1958,7 @@ def run_study_c(
     processed_root: Path,
     dev_dates: Sequence[str],
     holdout_dates: Sequence[str],
+    regime_tag: str = "",
 ) -> dict[str, Any]:
     """Study C: Causal Spot-Perp and BTC->ETH/SOL lead-lag & regime attribution."""
     symbols: list[str] = list(cfg["universe"]["symbols"])
@@ -1373,7 +1997,6 @@ def run_study_c(
             & (d_ts + primary_lat + alpha_h < ho_start_ts - embargo_ms)
         )
 
-        # Volatility tercile cutoffs fit strictly on dev!
         dev_rv = rv_60s[tr_mask & np.isfinite(rv_60s)]
         q33, q67 = (float(np.quantile(dev_rv, 1.0 / 3.0)), float(np.quantile(dev_rv, 2.0 / 3.0))) if dev_rv.size > 10 else (0.0, 1.0)
 
@@ -1408,7 +2031,6 @@ def run_study_c(
             ablation_metrics[set_name] = metrics
             preds_by_set[set_name] = preds
 
-        # Paired hourly MSE-reduction test (best full cross-asset vs perp_only)
         full_key = f"perp_plus_spot_btc_{primary_delay}ms" if sym != "BTCUSDT" else f"perp_plus_spot_{primary_delay}ms"
         sq_err_base = (y_te - preds_by_set["perp_only"]) ** 2
         sq_err_full = (y_te - preds_by_set[full_key]) ** 2
@@ -1432,7 +2054,6 @@ def run_study_c(
             else None
         )
 
-        # Regime breakdown: UTC sessions & volatility terciles
         hr_te = utc_hr[ho_mask_all]
         rv_te = rv_60s[ho_mask_all]
         p_base = preds_by_set["perp_only"]
@@ -1461,10 +2082,11 @@ def run_study_c(
             "utc_sessions": session_breakdown,
             "volatility_terciles": vol_breakdown,
         }
+        prefix = f"[study_c:{regime_tag}]" if regime_tag else "[study_c]"
         print(
-            f"[study_c] Completed {sym}: Perp IC={ablation_metrics['perp_only']['spearman_ic']:.4f} -> "
+            f"{prefix} Completed {sym}: Perp IC={ablation_metrics['perp_only']['spearman_ic']:.4f} -> "
             f"Full IC={ablation_metrics[full_key]['spearman_ic']:.4f} "
-            f"(delta={per_symbol[sym]['delta_spearman_ic_full_vs_perp']:+.4f})",
+            f"(dR2={1e4 * per_symbol[sym]['delta_oos_r2_full_vs_perp']:+.1f} bps)",
             flush=True,
         )
 
@@ -1474,6 +2096,329 @@ def run_study_c(
         "cross_feed_delays_ms": delays,
         "primary_delay_ms": primary_delay,
         "symbols": per_symbol,
+    }
+
+
+def run_study_d_real_l2(
+    cfg: Mapping[str, Any],
+    *,
+    root: Path,
+    raw_root: Path,
+    skip_download: bool = False,
+    recompute: bool = False,
+    fast: bool = False,
+) -> dict[str, Any] | None:
+    """Study D: Real multi-level exchange L2 replay through C++17 engine & depth-band OOS study."""
+    sd = cfg.get("study_d_real_l2")
+    if not isinstance(sd, Mapping) or not sd.get("enabled", True):
+        return None
+    t0 = time.perf_counter()
+    processed_l2 = _resolve_path(str(sd.get("processed_dir", "data/processed/l2")), root)
+    max_events = int(sd["fast_max_events_per_archive"]) if fast and sd.get("fast_max_events_per_archive") else None
+    l2_cfg = L2StudyConfig(
+        source_id=str(sd.get("source_id", "bybit")),
+        symbols=tuple(str(s) for s in sd.get("symbols", ["BTCUSDT", "ETHUSDT"])),
+        session_dates=tuple(str(d) for d in sd.get("session_dates", ["2024-03-25", "2024-03-26"])),
+        horizons_ms=tuple(int(h) for h in sd.get("horizons_ms", [100, 500, 1000, 5000])),
+        latency_ms=int(sd.get("latency_ms", 25)),
+        grid_ms=int(sd.get("grid_ms", 1000)),
+        include_hgb=bool(sd.get("include_hgb", True)),
+        max_events_per_archive=max_events,
+    )
+    res = run_real_l2_study(
+        l2_cfg,
+        raw_root=raw_root,
+        processed_root=processed_l2,
+        download_missing=not skip_download,
+        recompute=recompute,
+        require_cpp=True,
+    )
+    tel = res.pooled_summary["telemetry"]
+    print(
+        f"[study_d] Completed real L2 study ({l2_cfg.source_id}) in {time.perf_counter() - t0:.1f}s: "
+        f"{tel['total_atomic_events']:,d} events, {tel['total_level_updates']:,d} lvl updates, "
+        f"{tel['cpp_levels_per_sec'] / 1e6:.2f}M lvl/s, parity={tel['all_parity_passed']}",
+        flush=True,
+    )
+    return res.to_dict()
+
+
+def _run_study_e_day_worker(task: dict[str, Any]) -> tuple[str, dict[str, PortfolioMMResult]]:
+    """Top-level picklable worker executing synchronized 3-asset portfolio MM for one holdout day."""
+    day: str = task["day"]
+    q_paths: dict[str, str] = task["q_paths"]
+    t_paths: dict[str, str] = task["t_paths"]
+    signals: dict[str, AlphaSignalStream | None] = task["signals"]
+    port_cfg: PortfolioMMConfig = task["port_cfg"]
+    modes: tuple[str, ...] = task["modes"]
+
+    t0 = time.perf_counter()
+    streams: dict[str, RawTickStream] = {}
+    for sym in q_paths:
+        streams[sym] = RawTickStream.from_streams(
+            read_book_ticker(Path(q_paths[sym])),
+            read_agg_trades(Path(t_paths[sym])),
+        )
+    res = compare_portfolio_mm_modes(streams, signals, base_config=port_cfg, modes=modes)
+    print(f"[study_e] Completed synchronized portfolio MM for {day} in {time.perf_counter() - t0:.1f}s", flush=True)
+    return day, res
+
+
+def _downsample_portfolio_series(res: PortfolioMMResult, max_points: int = 144) -> dict[str, list[float]]:
+    """Downsample stitched portfolio equity & net beta-delta curves compactly for reproducible plotting."""
+    ts = res.sampled_ts_ms
+    eq = res.sampled_equity_usd
+    delta = res.sampled_net_beta_delta_usd
+    gross = res.sampled_gross_inventory_usd
+    n = len(ts)
+    if n == 0:
+        return {"elapsed_hours": [], "equity_usd": [], "drawdown_usd": [], "net_beta_delta_usd": [], "gross_inventory_usd": []}
+    step = max(1, n // max_points)
+    idxs = list(range(0, n, step))
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+    t0 = ts[0]
+    eq_arr = np.asarray(eq, dtype=np.float64)
+    running_peak = np.maximum.accumulate(eq_arr)
+    dd_arr = running_peak - eq_arr
+    return {
+        "elapsed_hours": [round((ts[i] - t0) / 3_600_000.0, 3) for i in idxs],
+        "equity_usd": [round(float(eq[i]), 2) for i in idxs],
+        "drawdown_usd": [round(float(dd_arr[i]), 2) for i in idxs],
+        "net_beta_delta_usd": [round(float(delta[i]), 2) for i in idxs],
+        "gross_inventory_usd": [round(float(gross[i]), 2) for i in idxs],
+    }
+
+
+def run_study_e_portfolio_mm(
+    cfg: Mapping[str, Any],
+    *,
+    raw_root: Path,
+    processed_root: Path,
+    dev_dates: Sequence[str],
+    holdout_dates: Sequence[str],
+    study_b_result: Mapping[str, Any] | None = None,
+    workers: int = 1,
+    regime_tag: str = "",
+) -> dict[str, Any] | None:
+    """Study E: Synchronized multi-asset beta-neutral portfolio MM & BTC-perp delta hedging."""
+    se = cfg.get("study_e_portfolio_mm")
+    if not isinstance(se, Mapping) or not se.get("enabled", True):
+        return None
+
+    t0 = time.perf_counter()
+    symbols = [str(s) for s in se.get("symbols", cfg["universe"]["symbols"]) if str(s) in cfg["universe"]["symbols"]]
+    hedge_symbol = str(se.get("hedge_symbol", "BTCUSDT"))
+    if hedge_symbol not in symbols or len(symbols) < 2:
+        return None
+
+    perp_market = str(cfg["universe"]["perp_market"])
+    ds_cfg = cfg["universe"]["datasets"]
+    sb = cfg["study_b_market_making"]
+    inf = cfg["inference"]
+    boot_samples = int(inf["bootstrap_samples"])
+    seed = int(inf["random_seed"])
+    modes = tuple(str(m) for m in se.get("modes", ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"]))
+    alpha_tag = f"L{int(sb['order_latency_ms'])}_H{int(sb['alpha_horizon_ms'])}"
+    all_dates = list(dev_dates) + list(holdout_dates)
+
+    # 1. Estimate strictly causal OLS betas on dev_dates from cached 1s non-stale quotes (< holdout_start_ts).
+    ho_start_ts: int | None = None
+    for sym in symbols:
+        df_ho0 = pl.read_parquet(processed_root / f"{sym}_{holdout_dates[0]}_features.parquet", columns=["decision_time_ms"])
+        if df_ho0.height > 0:
+            first_ts = int(df_ho0["decision_time_ms"][0])
+            ho_start_ts = first_ts if ho_start_ts is None else min(ho_start_ts, first_ts)
+
+    dev_beta_sessions: list[dict[str, RawTickStream]] = []
+    for day in dev_dates:
+        sess: dict[str, RawTickStream] = {}
+        for sym in symbols:
+            df_d = pl.read_parquet(
+                processed_root / f"{sym}_{day}_features.parquet",
+                columns=["decision_time_ms", "bid", "ask", "bid_qty", "ask_qty", "is_stale"],
+            ).filter(~pl.col("is_stale"))
+            sess[sym] = RawTickStream(
+                quote_ts_ms=np.asarray(df_d["decision_time_ms"].to_numpy(), dtype=np.int64),
+                bid=np.asarray(df_d["bid"].cast(pl.Float64).to_numpy(), dtype=np.float64),
+                ask=np.asarray(df_d["ask"].cast(pl.Float64).to_numpy(), dtype=np.float64),
+                bid_qty=np.asarray(df_d["bid_qty"].cast(pl.Float64).to_numpy(), dtype=np.float64),
+                ask_qty=np.asarray(df_d["ask_qty"].cast(pl.Float64).to_numpy(), dtype=np.float64),
+                trade_ts_ms=np.empty(0, dtype=np.int64),
+                trade_price=np.empty(0, dtype=np.float64),
+                trade_qty=np.empty(0, dtype=np.float64),
+                trade_is_sell=np.empty(0, dtype=np.bool_),
+            )
+        dev_beta_sessions.append(sess)
+
+    beta_interval_ms = int(se.get("beta_return_interval_ms", 60_000))
+    # For short synthetic tests (< 10 minutes per day), adapt interval if needed.
+    first_h = dev_beta_sessions[0][hedge_symbol]
+    span_ms = int(first_h.quote_ts_ms[-1] - first_h.quote_ts_ms[0]) if len(first_h.quote_ts_ms) >= 2 else 0
+    if span_ms > 0 and span_ms < beta_interval_ms * 10:
+        beta_interval_ms = max(1000, span_ms // 20)
+    beta_est = estimate_causal_betas(
+        dev_beta_sessions,
+        hedge_symbol=hedge_symbol,
+        return_interval_ms=beta_interval_ms,
+        cutoff_ts_ms=ho_start_ts,
+    )
+
+    # 2. Build frozen holdout alpha streams + per-asset dev-calibrated alpha_skew_mm configs.
+    ho_signals_by_day: dict[str, dict[str, AlphaSignalStream | None]] = {d: {} for d in holdout_dates}
+    asset_configs: dict[str, MarketMakerConfig] = {}
+    tick_sizes: dict[str, float] = {}
+    lot_sizes: dict[str, float] = {}
+    order_lat = int(se.get("order_latency_ms", sb["order_latency_ms"]))
+    cancel_lat = int(se.get("cancel_latency_ms", sb["cancel_latency_ms"]))
+    maker_fee = float(se.get("maker_fee_bps", 0.0))
+    quote_notional = float(se.get("quote_notional_usd", sb["quote_notional_usd"]))
+    max_inv = float(se.get("max_inventory_notional_usd", sb["max_inventory_notional_usd"]))
+    q_scale = float(sb["queue_position_scale"])
+    cxl_ahead = float(sb["cancel_ahead_fraction"])
+    markout_horizons = tuple(int(h) for h in sb["markout_horizons_ms"])
+
+    for sym in symbols:
+        tk, lt = _symbol_tick_lot(cfg, sym)
+        tick_sizes[sym] = tk
+        lot_sizes[sym] = lt
+        feat_df, tgt_df = _load_symbol_frames(processed_root, sym, all_dates)
+        full_cols = _full_causal_feature_cols(sym)
+        sym_sigs = _train_causal_alpha_for_dates(
+            feat_df, tgt_df, full_cols, train_dates=dev_dates, eval_dates=holdout_dates, alpha_tag=alpha_tag
+        )
+        for day in holdout_dates:
+            ho_signals_by_day[day][sym] = sym_sigs[day]
+
+        b_params = (
+            study_b_result["symbols"][sym]["dev_calibrated_params"]
+            if study_b_result is not None and sym in study_b_result.get("symbols", {})
+            else {"alpha_skew_weight": 1.0, "alpha_cancel_threshold_bps": 0.5}
+        )
+        asset_configs[sym] = MarketMakerConfig(
+            strategy="alpha_skew_mm",
+            quote_notional=quote_notional,
+            max_inventory_notional=max_inv,
+            tick_size=tk,
+            lot_size=lt,
+            maker_fee_bps=maker_fee,
+            order_latency_ms=order_lat,
+            cancel_latency_ms=cancel_lat,
+            queue_position_scale=q_scale,
+            cancel_ahead_fraction=cxl_ahead,
+            alpha_skew_weight=float(b_params["alpha_skew_weight"]),
+            alpha_cancel_threshold_bps=float(b_params["alpha_cancel_threshold_bps"]),
+            markout_horizons_ms=markout_horizons,
+            initial_capital=max(50_000.0, max_inv * 2.0),
+        )
+
+    port_cfg = PortfolioMMConfig(
+        hedge_symbol=hedge_symbol,
+        base_config=asset_configs[hedge_symbol],
+        asset_configs=asset_configs,
+        asset_tick_sizes=tick_sizes,
+        asset_lot_sizes=lot_sizes,
+        betas=beta_est.betas,
+        local_inv_weight=float(se.get("local_inv_weight", 0.5)),
+        portfolio_delta_weight=float(se.get("portfolio_delta_weight", 0.5)),
+        max_portfolio_beta_delta_usd=float(se.get("max_portfolio_beta_delta_usd", 35_000.0)),
+        hedge_trigger_usd=float(se.get("hedge_trigger_usd", 35_000.0)),
+        hedge_target_usd=float(se.get("hedge_target_usd", 15_000.0)),
+        hedge_cooldown_ms=int(se.get("hedge_cooldown_ms", 15_000)),
+        hedge_taker_fee_bps=float(se.get("hedge_taker_fee_bps", 2.0)),
+        initial_capital=float(se.get("initial_capital_usd", 150_000.0)),
+        equity_sample_interval_ms=int(se.get("equity_sample_interval_ms", 60_000)),
+    )
+
+    tasks: list[dict[str, Any]] = []
+    for day in holdout_dates:
+        tasks.append(
+            {
+                "day": day,
+                "q_paths": {
+                    sym: str(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, day))
+                    for sym in symbols
+                },
+                "t_paths": {
+                    sym: str(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, day))
+                    for sym in symbols
+                },
+                "signals": ho_signals_by_day[day],
+                "port_cfg": port_cfg,
+                "modes": modes,
+            }
+        )
+
+    day_outputs: list[tuple[str, dict[str, PortfolioMMResult]]] = []
+    use_workers = min(max(1, workers), len(tasks))
+    if use_workers > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=use_workers) as pool:
+            day_outputs = list(pool.map(_run_study_e_day_worker, tasks))
+    else:
+        for task in tasks:
+            day_outputs.append(_run_study_e_day_worker(task))
+
+    day_outputs.sort(key=lambda item: item[0])
+    agg_by_mode: dict[str, PortfolioMMResult] = {}
+    iso_sessions = [item[1]["isolated_mm"] for item in day_outputs if "isolated_mm" in item[1]]
+    iso_agg = aggregate_portfolio_mm_sessions(iso_sessions) if iso_sessions else None
+    for mode in modes:
+        sess_list = [item[1][mode] for item in day_outputs]
+        agg_by_mode[mode] = aggregate_portfolio_mm_sessions(sess_list, baseline=iso_agg)
+
+    paired: dict[str, Any] = {}
+    if "isolated_mm" in agg_by_mode and "portfolio_beta_skew_mm" in agg_by_mode:
+        paired["beta_skew_vs_isolated"] = _portfolio_hourly_paired_stats(
+            agg_by_mode["portfolio_beta_skew_mm"], agg_by_mode["isolated_mm"], bootstrap_samples=boot_samples, seed=seed
+        )
+    if "isolated_mm" in agg_by_mode and "portfolio_btc_hedge_mm" in agg_by_mode:
+        paired["btc_hedge_vs_isolated"] = _portfolio_hourly_paired_stats(
+            agg_by_mode["portfolio_btc_hedge_mm"], agg_by_mode["isolated_mm"], bootstrap_samples=boot_samples, seed=seed + 1
+        )
+    if "portfolio_beta_skew_mm" in agg_by_mode and "portfolio_btc_hedge_mm" in agg_by_mode:
+        paired["btc_hedge_vs_beta_skew"] = _portfolio_hourly_paired_stats(
+            agg_by_mode["portfolio_btc_hedge_mm"],
+            agg_by_mode["portfolio_beta_skew_mm"],
+            bootstrap_samples=boot_samples,
+            seed=seed + 2,
+        )
+
+    prefix = f"[study_e:{regime_tag}]" if regime_tag else "[study_e]"
+    if "isolated_mm" in agg_by_mode and "portfolio_beta_skew_mm" in agg_by_mode and "portfolio_btc_hedge_mm" in agg_by_mode:
+        iso_r = agg_by_mode["isolated_mm"]
+        skew_r = agg_by_mode["portfolio_beta_skew_mm"]
+        hdg_r = agg_by_mode["portfolio_btc_hedge_mm"]
+        print(
+            f"{prefix} Completed in {time.perf_counter() - t0:.1f}s | "
+            f"PeakDelta: iso=${iso_r.peak_abs_net_beta_delta_usd:,.0f} -> "
+            f"skew=${skew_r.peak_abs_net_beta_delta_usd:,.0f} ({skew_r.beta_delta_reduction_pct:+.1f}%) -> "
+            f"hedge=${hdg_r.peak_abs_net_beta_delta_usd:,.0f} ({hdg_r.beta_delta_reduction_pct:+.1f}%) | "
+            f"MaxDD: iso=${iso_r.portfolio_max_drawdown_usd:,.0f} -> skew=${skew_r.portfolio_max_drawdown_usd:,.0f} -> "
+            f"hedge=${hdg_r.portfolio_max_drawdown_usd:,.0f} (hedgeCost=${hdg_r.total_hedge_cost_usd:,.0f})",
+            flush=True,
+        )
+
+    return {
+        "symbols": symbols,
+        "hedge_symbol": hedge_symbol,
+        "holdout_dates": list(holdout_dates),
+        "config": {
+            "order_latency_ms": order_lat,
+            "cancel_latency_ms": cancel_lat,
+            "maker_fee_bps": maker_fee,
+            "hedge_taker_fee_bps": port_cfg.hedge_taker_fee_bps,
+            "local_inv_weight": port_cfg.local_inv_weight,
+            "portfolio_delta_weight": port_cfg.portfolio_delta_weight,
+            "max_portfolio_beta_delta_usd": port_cfg.max_portfolio_beta_delta_usd,
+            "hedge_trigger_usd": port_cfg.hedge_trigger_usd,
+            "hedge_target_usd": port_cfg.hedge_target_usd,
+            "hedge_cooldown_ms": port_cfg.hedge_cooldown_ms,
+            "initial_capital_usd": port_cfg.initial_capital,
+        },
+        "causal_betas": beta_est.to_dict(),
+        "modes": {mode: res.to_dict(include_series=False) for mode, res in agg_by_mode.items()},
+        "paired_hourly_inference": paired,
+        "plot_series": {mode: _downsample_portfolio_series(res) for mode, res in agg_by_mode.items()},
     }
 
 
@@ -1495,7 +2440,7 @@ def _configure_matplotlib() -> None:
             "axes.titlesize": 11.5,
             "axes.titleweight": "bold",
             "axes.labelsize": 10,
-            "legend.fontsize": 8.8,
+            "legend.fontsize": 8.6,
             "legend.frameon": True,
             "legend.facecolor": "white",
             "legend.edgecolor": "#CBD5E1",
@@ -1510,8 +2455,14 @@ def _fmt_horizon_label(h_ms: int) -> str:
     return f"{h_ms}ms" if h_ms < 1000 else f"{h_ms // 1000}s"
 
 
+def _fmt_hl_label(hl_sec: float) -> str:
+    if hl_sec < 3600.0:
+        return f"{int(round(hl_sec / 60.0))}m"
+    return f"{hl_sec / 3600.0:.0f}h"
+
+
 def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[str]:
-    """Generate all 4 publication-grade 300-DPI figures directly from verified study summary."""
+    """Generate all publication-grade 300-DPI figures directly from verified study summary."""
     _configure_matplotlib()
     figures_dir.mkdir(parents=True, exist_ok=True)
     meta = summary["metadata"]
@@ -1616,7 +2567,6 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         "alpha_skew_mm": ("Alpha-Skew MM (Causal + Cancel)", PALETTE["teal"], "^", "-"),
     }
 
-    # Panel A: BTCUSDT Post-Fill Adverse Selection Curve (cleanly showing Alpha-Skew < Inventory MM and rebate gap)
     btc_mm_ho = sb["symbols"][primary_sym]["holdout_by_latency"][lat_primary_key]
     max_as = 0.0
     for strat_key, (label, color, marker, ls) in strat_styles.items():
@@ -1635,7 +2585,6 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     ax1.set_title(f"A. {primary_sym} Post-Fill Adverse Selection ({lat_primary_key} Latency)")
     ax1.legend(loc="upper left", fontsize=8.4)
 
-    # Panel B: Holdout Net Flattened PnL ($k) Across Assets & Strategies (0.0 bps vs -0.2 bps VIP rebate)
     x_sym = np.arange(len(symbols))
     w_mm = 0.25
     strat_order = ["naive_mm", "inventory_mm", "alpha_skew_mm"]
@@ -1655,7 +2604,6 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         ax2.bar(pos, pnl_0, width=w_mm * 0.92, color=color, alpha=0.88, label=f"{label.split(' (')[0]} (0 bps)", edgecolor="white")
         ax2.scatter(pos, pnl_reb, color="white", edgecolor=color, s=46, zorder=5, linewidth=1.8, label="_nolegend_")
 
-    # Add legend proxy for VIP rebate markers and annotate paired HAC t-stats cleanly above y=0
     ax2.scatter([], [], color="white", edgecolor="#1E293B", s=46, linewidth=1.8, label="With -0.2 bps VIP Rebate")
     y_top_mm = max(36.0, abs(min_pnl_k) * 0.22)
     for idx, sym in enumerate(symbols):
@@ -1757,7 +2705,6 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     ax1.set_title(f"A. Causal Spot-Perp & BTC Lead-Lag Lift ({_fmt_horizon_label(int(sc['horizon_ms']))})")
     ax1.legend(loc="upper right", fontsize=8.2)
 
-    # Panel B: Regime Breakdown (Baseline IC bars + annotated cross-asset ΔIC lift!)
     regimes = ["Asia\n(00-08)", "Europe\n(08-16)", "US\n(16-24)", "Low Vol\nTercile", "Mid Vol\nTercile", "High Vol\nTercile"]
     reg_x = np.arange(len(regimes))
     base_reg_ic: list[float] = []
@@ -1891,6 +2838,433 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     plt.close(fig)
     generated.append(p4.name)
 
+    # -------------------------------------------------------------------------
+    # Figure 5 (NEW): Study B2 — MM Latency Breakeven Curve & Pareto Frontier
+    # -------------------------------------------------------------------------
+    sb2 = summary.get("study_b2_mm_frontier")
+    if isinstance(sb2, Mapping) and sb2.get("symbols"):
+        b2_syms = list(sb2["symbols"].keys())
+        b2_sym = "BTCUSDT" if "BTCUSDT" in sb2["symbols"] else b2_syms[0]
+        sw = sb2["symbols"][b2_sym]["holdout_sweep"]
+        curve = sw.get("latency_curve", [])
+        pareto_grid = sw.get("pareto_grid", [])
+        pareto_front = sw.get("pareto_frontier", [])
+        lats = sorted({int(pt["latency_ms"]) for pt in curve})
+        lx = np.arange(len(lats))
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.6), constrained_layout=True)
+        b2_styles = {
+            "naive_mm": ("Naive MM", PALETTE["crimson"], "o", ":"),
+            "inventory_mm": ("Inventory MM", PALETTE["amber"], "s", "--"),
+            "alpha_skew_mm_1hz": ("Alpha-Skew (1Hz)", PALETTE["slate"], "D", "--"),
+            "alpha_skew_mm_event": ("Alpha-Skew (Event-Driven)", PALETTE["indigo"], "^", "-"),
+            "queue_preserve_mm": ("Queue-Preserve (Event + Hyst)", PALETTE["teal"], "P", "-"),
+        }
+        all_rs: list[float] = []
+        for skey, (lbl, col, mk, ls) in b2_styles.items():
+            pts = {int(pt["latency_ms"]): pt for pt in curve if pt["strategy_label"] == skey}
+            if not pts:
+                continue
+            xs = [i for i, lat in enumerate(lats) if lat in pts]
+            ys = [float(pts[lats[i]]["net_realized_spread_bps_by_fee"].get("-0.20", pts[lats[i]]["realized_spread_bps"])) for i in xs]
+            all_rs.extend(ys)
+            ax1.plot(xs, ys, label=lbl, color=col, marker=mk, linestyle=ls, linewidth=2.2, markersize=6.0)
+
+        ax1.axhline(0.0, color=PALETTE["emerald"], linestyle="--", linewidth=1.5, label="Net Breakeven (w/ -0.2 bps Rebate)")
+        ax1.set_xticks(lx)
+        ax1.set_xticklabels([f"{lat}ms" for lat in lats])
+        if all_rs:
+            ymin, ymax = min(all_rs), max(all_rs)
+            pad = max(0.08, 0.18 * (ymax - ymin + 0.1))
+            ax1.set_ylim(ymin - pad, max(0.08, ymax + pad * 1.4))
+        ax1.set_xlabel("Order & Cancel Round-Trip Flight Latency")
+        ax1.set_ylabel("Net 1s Realized Spread w/ -0.2 bps Rebate (bps)")
+        ax1.set_title(f"A. {b2_sym} Passive MM Latency Frontier (0ms to 100ms)")
+        ax1.legend(loc="lower left", fontsize=8.0, ncol=2)
+
+        # Panel B: Realized Spread vs Turnover ($M) Pareto Frontier at L = pareto_latency_ms
+        offset_colors = {0: PALETTE["crimson"], 1: PALETTE["amber"], 2: PALETTE["teal"]}
+        offset_markers = {0: "o", 1: "s", 2: "^"}
+        for off in sorted({int(pt["passive_offset_ticks"]) for pt in pareto_grid}):
+            sub = [pt for pt in pareto_grid if int(pt["passive_offset_ticks"]) == off and pt["fills_total"] > 0]
+            if not sub:
+                continue
+            tx = [float(pt["turnover_notional"]) / 1e6 for pt in sub]
+            ry = [float(pt["net_realized_spread_bps_by_fee"].get("-0.20", pt["realized_spread_bps"])) for pt in sub]
+            ax2.scatter(
+                tx,
+                ry,
+                color=offset_colors.get(off, PALETTE["navy"]),
+                marker=offset_markers.get(off, "o"),
+                s=52,
+                alpha=0.72,
+                edgecolor="white",
+                linewidth=0.7,
+                label=f"Offset = {off} tick{'s' if off != 1 else ''}",
+            )
+
+        if pareto_front:
+            pf_sorted = sorted(pareto_front, key=lambda pt: float(pt["turnover_notional"]))
+            fx = [float(pt["turnover_notional"]) / 1e6 for pt in pf_sorted]
+            fy = [float(pt["net_realized_spread_bps_by_fee"].get("-0.20", pt["realized_spread_bps"])) for pt in pf_sorted]
+            ax2.plot(fx, fy, color=PALETTE["navy"], linewidth=2.2, linestyle="-", zorder=4, label="Pareto Frontier")
+            ax2.scatter(fx, fy, facecolors="none", edgecolors=PALETTE["navy"], s=110, linewidth=1.8, zorder=5)
+            # Annotate at most 3 non-overlapping representative points (low, mid, high turnover)
+            pick_idxs = sorted({0, len(pf_sorted) // 2, len(pf_sorted) - 1})
+            for k_idx, pi in enumerate(pick_idxs):
+                pt = pf_sorted[pi]
+                lbl = f"off={pt['passive_offset_ticks']}, v={pt['vol_spread_mult']}, q={pt['queue_preserve_fraction']}"
+                dx = -28 if pi == len(pf_sorted) - 1 else 0
+                dy = 13 if k_idx % 2 == 0 else -18
+                ax2.annotate(
+                    lbl,
+                    xy=(fx[pi], fy[pi]),
+                    xytext=(dx, dy),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize=7.7,
+                    fontweight="bold",
+                    color=PALETTE["navy"],
+                    bbox={"boxstyle": "round,pad=0.20", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1", "alpha": 0.94},
+                )
+
+        x_lo, x_hi = ax2.get_xlim()
+        ax2.set_xlim(x_lo, x_hi + 0.08 * (x_hi - x_lo))
+        ax2.axhline(0.0, color=PALETTE["emerald"], linestyle="--", linewidth=1.4)
+        ax2.set_xlabel(f"Holdout Maker Turnover ($ Millions, L={int(sb2['pareto_latency_ms'])}ms)")
+        ax2.set_ylabel("Net 1s Realized Spread w/ -0.2 bps Rebate (bps)")
+        ax2.set_title(f"B. {b2_sym} Realized Spread vs Turnover Pareto Frontier (27 Configs)")
+        ax2.legend(loc="lower right", fontsize=8.0)
+
+        fig.suptitle(
+            f"Study B2: Event-Driven Alpha, Queue-Preserving Hysteresis & Passive MM Pareto Frontier\n{date_subtitle}",
+            fontsize=12,
+            fontweight="bold",
+        )
+        p5 = figures_dir / "mm_latency_pareto.png"
+        fig.savefig(p5)
+        plt.close(fig)
+        generated.append(p5.name)
+
+    # -------------------------------------------------------------------------
+    # Figure 6 (NEW): Study D — Real Multi-Level L2 Order-Book Study (C++17)
+    # -------------------------------------------------------------------------
+    sd = summary.get("study_d_real_l2")
+    if isinstance(sd, Mapping) and sd.get("by_symbol"):
+        l2_syms = list(sd["by_symbol"].keys())
+        l2_horizons = [int(h) for h in sd["horizons_ms"]]
+        tel = sd["pooled_summary"]["telemetry"]
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.6), constrained_layout=True)
+        hx = np.arange(len(l2_horizons))
+        h_labels = [_fmt_horizon_label(h) for h in l2_horizons]
+
+        band_specs = [
+            ("BTCUSDT", "L1+L2..L5", "BTC +L2..L5", "#93C5FD"),
+            ("BTCUSDT", "L1+L2..L10", "BTC +L2..L10 (Full)", PALETTE["navy"]),
+            ("ETHUSDT", "L1+L2..L5", "ETH +L2..L5", "#5EEAD4"),
+            ("ETHUSDT", "L1+L2..L10", "ETH +L2..L10 (Full)", PALETTE["teal"]),
+        ]
+        present_specs = [sp for sp in band_specs if sp[0] in sd["by_symbol"]]
+        bw = 0.18
+        max_lift = 10.0
+        min_lift = 0.0
+        for s_idx, (sym, bname, lbl, col) in enumerate(present_specs):
+            rows = [
+                r
+                for r in sd["by_symbol"][sym]["horizon_results"]
+                if r["model_name"] == "ridge" and r["band_name"] == bname
+            ]
+            by_h = {int(r["horizon_ms"]): r for r in rows}
+            ys = [float(by_h[h]["delta_r2_vs_l1_bps"]) if h in by_h else 0.0 for h in l2_horizons]
+            ts = [float(by_h[h]["hac_t_stat"]) if h in by_h else 0.0 for h in l2_horizons]
+            max_lift = max(max_lift, max(ys))
+            min_lift = min(min_lift, min(ys))
+            offs = (s_idx - 0.5 * (len(present_specs) - 1)) * bw
+            ax1.bar(hx + offs, ys, width=bw * 0.90, color=col, label=lbl, edgecolor="white")
+            if bname == "L1+L2..L10":
+                for i, (yv, tv) in enumerate(zip(ys, ts, strict=True)):
+                    ax1.text(
+                        hx[i] + offs,
+                        yv + max(1.2, max_lift * 0.03),
+                        f"t={tv:+.1f}",
+                        ha="center",
+                        va="bottom",
+                        fontsize=7.6,
+                        fontweight="bold",
+                        color=col,
+                    )
+
+        ax1.axhline(0.0, color="#334155", linewidth=0.9)
+        ax1.set_xticks(hx)
+        ax1.set_xticklabels(h_labels)
+        ax1.set_ylim(min(min_lift - 4.0, -5.0), max_lift * 1.28)
+        ax1.set_xlabel(f"Forecast Horizon (Execution Latency = {int(sd['latency_ms'])}ms)")
+        ax1.set_ylabel(r"Incremental OOS $\Delta R^2$ vs L1-Only (bps of variance)")
+        ax1.set_title("A. Multi-Level L2 Depth-Band Lift Over L1 Baseline (Ridge)")
+        ax1.legend(loc="upper right", fontsize=8.0, ncol=2)
+
+        # Panel B: Top standardized feature weights at H=1000ms + C++17 Telemetry Summary Box
+        ref_sym = l2_syms[0]
+        coef_ref = sd["by_symbol"][ref_sym].get("feature_coefficients_1000ms", {})
+        all_feats = sorted(coef_ref.keys(), key=lambda f: max(abs(float(sd["by_symbol"][s]["feature_coefficients_1000ms"].get(f, 0.0))) for s in l2_syms), reverse=True)[:8]
+        all_feats = list(reversed(all_feats))
+        feat_y = np.arange(len(all_feats), dtype=np.float64)
+        fh = 0.36
+        l2_sym_colors = {"BTCUSDT": PALETTE["navy"], "ETHUSDT": PALETTE["teal"]}
+        for s_idx, sym in enumerate(l2_syms[:2]):
+            cdict = sd["by_symbol"][sym].get("feature_coefficients_1000ms", {})
+            vals = [float(cdict.get(f, 0.0)) for f in all_feats]
+            shift = (-0.5 if s_idx == 0 else 0.5) * fh if len(l2_syms) >= 2 else 0.0
+            ax2.barh(feat_y + shift, vals, height=fh * 0.90, color=l2_sym_colors.get(sym, PALETTE["indigo"]), label=sym, edgecolor="white")
+        ax2.axvline(0.0, color="#334155", linewidth=0.9)
+        ax2.set_yticks(feat_y)
+        ax2.set_yticklabels(all_feats, fontsize=8.6)
+        ax2.set_xlabel("Standardized Ridge Coefficient (bps per 1σ, H=1s)")
+        ax2.set_title("B. Dominant L1 & Multi-Level L2 Predictors (H=1s)")
+        ax2.legend(loc="lower right", fontsize=8.4)
+
+        tel_text = (
+            f"C++17 Real L2 Replay ({sd['source_id'].upper()} 500-lvl)\n"
+            f"Events: {int(tel['total_atomic_events']):,d} ({int(tel['total_level_updates'])/1e6:.1f}M lvl upd)\n"
+            f"Speed: {float(tel['cpp_levels_per_sec'])/1e6:.2f}M lvl/s ({float(tel['mean_cpp_vs_python_speedup']):.1f}x vs Py)\n"
+            f"Parity: 0 diff | Seq gaps: {int(tel['sequence_gaps'])} | Crossed: {int(tel['crossed_book_detections'])}"
+        )
+        ax2.text(
+            0.98,
+            0.22,
+            tel_text,
+            transform=ax2.transAxes,
+            ha="right",
+            va="bottom",
+            fontsize=7.8,
+            family="monospace",
+            color="#0F172A",
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "#F8FAFC", "edgecolor": "#94A3B8", "alpha": 0.95},
+        )
+
+        l2_dates_str = f"{sd['session_dates'][0]} -> {sd['session_dates'][-1]}"
+        fig.suptitle(
+            f"Study D: Real 500-Level Exchange L2 Order-Book Study via C++17 Engine\n"
+            f"{sd['source_id'].upper()} Linear Perpetuals ({', '.join(l2_syms)}) | Purged Cross-Day OOS ({l2_dates_str}, 60s Purge + 60s Embargo)",
+            fontsize=12,
+            fontweight="bold",
+        )
+        p6 = figures_dir / "real_l2_multilevel_ofi.png"
+        fig.savefig(p6)
+        plt.close(fig)
+        generated.append(p6.name)
+
+    # -------------------------------------------------------------------------
+    # Figure 7 (NEW): Multi-Regime Comparison & Online RLS vs Daily Batch Ridge
+    # -------------------------------------------------------------------------
+    mr = summary.get("multi_regime")
+    if isinstance(mr, Mapping) and mr.get("regimes"):
+        reg_map = mr["regimes"]
+        reg_ids = list(reg_map.keys())
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.6), constrained_layout=True)
+
+        # Panel A: Calm vs Volatile 1s OOS R^2 (%) & Realized Volatility contrast across assets
+        rx = np.arange(len(symbols))
+        rw = 0.34 if len(reg_ids) >= 2 else 0.48
+        reg_colors = [PALETTE["navy"], PALETTE["teal"], PALETTE["amber"]]
+        max_r2_pct = 1.0
+        for r_idx, rid in enumerate(reg_ids[:2]):
+            rc = reg_map[rid]
+            r_label = rc["label"]
+            sa_r = rc.get("study_a") or summary["study_a_horizon_taker"]
+            p_lat_r = int(sa_r["primary_latency_ms"])
+            r2_vals = []
+            rv_vals = []
+            for sym in symbols:
+                rows = sa_r["symbols"][sym]["decay_surface_holdout"]
+                pt_1s = next((pt for pt in rows if int(pt["latency_ms"]) == p_lat_r and int(pt["horizon_ms"]) == 1000), rows[0])
+                r2_vals.append(100.0 * float(pt_1s["oos_r2"]))
+                rv_vals.append(float(rc["regime_stats"]["by_symbol"][sym]["mean_daily_1m_rv_pct"]))
+            max_r2_pct = max(max_r2_pct, max(r2_vals))
+            shift = (r_idx - 0.5) * rw if len(reg_ids) >= 2 else 0.0
+            bars_r = ax1.bar(rx + shift, r2_vals, width=rw * 0.90, color=reg_colors[r_idx], label=r_label, edgecolor="white")
+            for bi, (bar_obj, rv_v) in enumerate(zip(bars_r, rv_vals, strict=True)):
+                ax1.text(
+                    bar_obj.get_x() + bar_obj.get_width() / 2.0,
+                    bar_obj.get_height() + max(0.15, max_r2_pct * 0.025),
+                    f"{r2_vals[bi]:.2f}%\n(RV {rv_v:.1f}%)",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7.8,
+                    fontweight="bold",
+                    color=reg_colors[r_idx],
+                )
+
+        ax1.set_xticks(rx)
+        ax1.set_xticklabels(symbols)
+        ax1.set_ylim(0.0, max_r2_pct * 1.32)
+        ax1.set_ylabel("Untouched Holdout 1s OOS $R^2$ (%, L=25ms)")
+        ax1.set_title("A. Multi-Regime Predictability & Daily 1m Realized Volatility")
+        ax1.legend(loc="upper right", fontsize=8.3)
+
+        # Panel B: Strictly Causal Online RLS vs Daily Batch Ridge across Half-Lives (3-Asset Mean ΔMSE %)
+        first_rls = reg_map[reg_ids[0]].get("online_rls") or summary["study_a_online_rls"]
+        hls = [float(h) for h in first_rls["half_lives_sec"]]
+        hx_rls = np.arange(len(hls))
+        hl_labels = [_fmt_hl_label(h) for h in hls]
+        markers_r = ["o", "s", "^"]
+        all_dmse: list[float] = []
+        for r_idx, rid in enumerate(reg_ids[:2]):
+            rc = reg_map[rid]
+            rls_block = rc.get("online_rls") or summary["study_a_online_rls"]
+            mean_dmse: list[float] = []
+            mean_t: list[float] = []
+            for hl in hls:
+                d_list: list[float] = []
+                t_list: list[float] = []
+                for sym in symbols:
+                    if sym not in rls_block["symbols"]:
+                        continue
+                    ho_rls_list = rls_block["symbols"][sym]["holdout"]["online_rls"]
+                    match = next((m for m in ho_rls_list if m.get("half_life_seconds") is not None and abs(float(m["half_life_seconds"]) - hl) < 1e-6), None)
+                    if match is not None:
+                        d_list.append(float(match["mse_improvement_pct"]))
+                        if match.get("mse_improvement_hac"):
+                            t_list.append(float(match["mse_improvement_hac"]["t_stat"]))
+                mean_dmse.append(float(np.mean(d_list)) if d_list else 0.0)
+                mean_t.append(float(np.mean(t_list)) if t_list else 0.0)
+            all_dmse.extend(mean_dmse)
+            col = reg_colors[r_idx]
+            ax2.plot(
+                hx_rls,
+                mean_dmse,
+                marker=markers_r[r_idx],
+                linewidth=2.3,
+                markersize=6.5,
+                color=col,
+                label=rc["label"],
+            )
+            for i, (dv, tv) in enumerate(zip(mean_dmse, mean_t, strict=True)):
+                dy = 12 if r_idx == 0 else -28
+                ax2.annotate(
+                    f"{dv:+.2f}%\n(t={tv:+.1f})",
+                    xy=(hx_rls[i], dv),
+                    xytext=(0, dy),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize=7.6,
+                    fontweight="bold",
+                    color=col,
+                )
+
+        ax2.axhline(0.0, color=PALETTE["crimson"], linestyle="--", linewidth=1.3, label="Daily Batch Ridge Baseline (0.0%)")
+        ax2.set_xticks(hx_rls)
+        ax2.set_xticklabels(hl_labels)
+        if all_dmse:
+            lo_y = min(min(all_dmse) - 0.28, -0.28)
+            hi_y = max(max(all_dmse) + 0.26, 0.28)
+            ax2.set_ylim(lo_y, hi_y)
+        ax2.set_xlabel("Online RLS Exponential Forgetting Half-Life")
+        ax2.set_ylabel("Holdout OOS MSE Improvement vs Daily Batch Ridge (%)")
+        ax2.set_title("B. Strictly Causal Delayed-Release Online RLS vs Batch Ridge")
+        ax2.legend(loc="lower right", fontsize=8.0)
+
+        reg_sub = " vs ".join(
+            f"{reg_map[rid]['label'].split(' (')[0]} ({reg_map[rid]['dev_dates'][0]}..{reg_map[rid]['holdout_dates'][-1]})"
+            for rid in reg_ids[:2]
+        )
+        fig.suptitle(
+            f"Multi-Regime Robustness & Causal Online RLS Adaptation (20 Full 24h UTC Days)\n{reg_sub}",
+            fontsize=11.8,
+            fontweight="bold",
+        )
+        p7 = figures_dir / "multi_regime_rls.png"
+        fig.savefig(p7)
+        plt.close(fig)
+        generated.append(p7.name)
+
+    # -------------------------------------------------------------------------
+    # Figure 8 (NEW): Study E — Multi-Asset Beta-Neutral Portfolio MM & Hedging
+    # -------------------------------------------------------------------------
+    se = summary.get("study_e_portfolio_mm")
+    if isinstance(se, Mapping) and se.get("modes") and se.get("plot_series"):
+        modes_dict = se["modes"]
+        ps = se["plot_series"]
+        cfg_e = se["config"]
+        betas = se["causal_betas"]["betas"]
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.6), constrained_layout=True)
+        mode_styles = {
+            "isolated_mm": ("Isolated MM (Per-Asset)", PALETTE["crimson"], "-", 1.7),
+            "portfolio_beta_skew_mm": ("Portfolio Beta-Skew MM", PALETTE["amber"], "-", 2.0),
+            "portfolio_btc_hedge_mm": ("Portfolio BTC-Hedged MM", PALETTE["teal"], "-", 2.1),
+        }
+
+        for mkey, (lbl, col, ls, lw) in mode_styles.items():
+            if mkey not in ps:
+                continue
+            hrs = ps[mkey]["elapsed_hours"]
+            delta_series_k = [v / 1e3 for v in ps[mkey]["net_beta_delta_usd"]]
+            dd_series_k = [-v / 1e3 for v in ps[mkey]["drawdown_usd"]]
+            ax1.plot(hrs, delta_series_k, label=lbl, color=col, linestyle=ls, linewidth=lw, alpha=0.92)
+            ax2.plot(hrs, dd_series_k, label=lbl, color=col, linestyle=ls, linewidth=lw, alpha=0.92)
+
+        trig_k = float(cfg_e["hedge_trigger_usd"]) / 1e3
+        ax1.axhline(trig_k, color=PALETTE["navy"], linestyle="--", linewidth=1.2, alpha=0.75, label=f"BTC Hedge Band (±${trig_k:.0f}k)")
+        ax1.axhline(-trig_k, color=PALETTE["navy"], linestyle="--", linewidth=1.2, alpha=0.75, label="_nolegend_")
+        ax1.axhline(0.0, color="#64748B", linewidth=0.8, alpha=0.6)
+        y1_lo, y1_hi = ax1.get_ylim()
+        ax1.set_ylim(y1_lo, y1_hi + 0.22 * (y1_hi - y1_lo))
+        ax1.set_xlabel("Untouched Holdout Elapsed Time (Hours)")
+        ax1.set_ylabel("Portfolio Net BTC-Equivalent Beta Delta ($k)")
+        beta_str = ", ".join(f"β_{s[:3]}={float(b):.2f}" for s, b in sorted(betas.items()))
+        ax1.set_title(f"A. Live Net Beta Delta (30m Grid; {beta_str})")
+        ax1.legend(loc="upper right", fontsize=8.0, ncol=2)
+
+        ax2.axhline(0.0, color="#64748B", linewidth=0.8, alpha=0.6)
+        ax2.set_xlabel("Untouched Holdout Elapsed Time (Hours)")
+        ax2.set_ylabel("Portfolio Equity Drawdown from Peak ($k)")
+        ax2.set_title("B. Portfolio Drawdown & Hedge Cost vs Variance Reduction")
+        ax2.legend(loc="lower left", fontsize=8.2)
+
+        # Clean summary metrics inset in Panel B (exact tick-level peaks)
+        lines = ["Mode     | Peak Δ  | MaxDD   | HrVarRed | HedgeCost"]
+        for mkey, short_name in [
+            ("isolated_mm", "Isolated"),
+            ("portfolio_beta_skew_mm", "BetaSkew"),
+            ("portfolio_btc_hedge_mm", "BTCHedge"),
+        ]:
+            if mkey not in modes_dict:
+                continue
+            md = modes_dict[mkey]
+            pk_k = float(md["peak_abs_net_beta_delta_usd"]) / 1e3
+            dd_k = float(md["portfolio_max_drawdown_usd"]) / 1e3
+            vr = md.get("pnl_variance_reduction_pct")
+            vr_s = f"{float(vr):+7.1f}%" if vr is not None and mkey != "isolated_mm" else "    base"
+            hc_k = float(md["total_hedge_cost_usd"]) / 1e3
+            lines.append(f"{short_name:<8} | ${pk_k:5.1f}k | ${dd_k:5.1f}k | {vr_s:>8} |  ${hc_k:5.2f}k")
+        ax2.text(
+            0.98,
+            0.97,
+            "\n".join(lines),
+            transform=ax2.transAxes,
+            ha="right",
+            va="top",
+            fontsize=7.6,
+            family="monospace",
+            color="#0F172A",
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "#F8FAFC", "edgecolor": "#94A3B8", "alpha": 0.95},
+        )
+
+        ho_dates_e = se["holdout_dates"]
+        fig.suptitle(
+            f"Study E: Synchronized Multi-Asset Beta-Neutral Portfolio MM & BTC-Perp Hedging\n"
+            f"BTCUSDT + ETHUSDT + SOLUSDT | L={int(cfg_e['order_latency_ms'])}ms, Hedge Fee={float(cfg_e['hedge_taker_fee_bps']):.1f} bps | "
+            f"Untouched Holdout: {ho_dates_e[0]}..{ho_dates_e[-1]}",
+            fontsize=11.8,
+            fontweight="bold",
+        )
+        p8 = figures_dir / "portfolio_mm_hedging.png"
+        fig.savefig(p8)
+        plt.close(fig)
+        generated.append(p8.name)
+
     return generated
 
 
@@ -1904,8 +3278,9 @@ def run_study_from_config(
     figures_dir: Path | None = None,
     base_dir: Path | None = None,
     include_depth_scaling: bool = True,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Execute the full reproducible microstructure study from a YAML config file."""
+    """Execute the full reproducible Phase-2 microstructure study from a YAML config file."""
     t_start = time.perf_counter()
     cfg: dict[str, Any] = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     root = base_dir.resolve() if base_dir is not None else REPO_ROOT
@@ -1917,54 +3292,150 @@ def run_study_from_config(
     figs_path = figures_dir if figures_dir is not None else _resolve_path(cfg["paths"]["figures_dir"], root)
 
     mode = "fast" if fast else "full"
-    date_cfg = cfg["dates"][mode]
-    dev_dates = [str(d) for d in date_cfg["dev_dates"]]
-    holdout_dates = [str(d) for d in date_cfg["holdout_dates"]]
-    assert_terminal_holdout_partition(dev_dates, holdout_dates)
-    all_dates = dev_dates + holdout_dates
+    regimes = _extract_regimes(cfg, mode)
+    primary_regime_id = "volatile_2024q1" if "volatile_2024q1" in regimes else next(iter(regimes.keys()))
+    primary_dev = regimes[primary_regime_id]["dev_dates"]
+    primary_holdout = regimes[primary_regime_id]["holdout_dates"]
 
-    # 1. Verify / download raw archives & record SHA-256 manifest
-    provenance = ensure_archives(cfg, dates=all_dates, raw_root=raw_root, skip_download=skip_download)
+    all_dates_union: list[str] = []
+    for rinfo in regimes.values():
+        all_dates_union.extend(rinfo["dev_dates"])
+        all_dates_union.extend(rinfo["holdout_dates"])
+    all_dates_union = sorted(set(all_dates_union))
 
-    # Persist cryptographic holdout partition manifest inside gitignored data/processed/
+    # 1. Verify / download raw archives & record SHA-256 manifest across all regimes.
+    provenance = ensure_archives(cfg, dates=all_dates_union, raw_root=raw_root, skip_download=skip_download)
+
     holdout_manifest_path.parent.mkdir(parents=True, exist_ok=True)
     holdout_payload = {
         "study_name": cfg["study_name"],
         "mode": mode,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "dev_dates": dev_dates,
-        "holdout_dates": holdout_dates,
+        "primary_regime": primary_regime_id,
+        "dev_dates": primary_dev,
+        "holdout_dates": primary_holdout,
+        "regimes": {
+            rid: {"label": rinfo["label"], "dev_dates": rinfo["dev_dates"], "holdout_dates": rinfo["holdout_dates"]}
+            for rid, rinfo in regimes.items()
+        },
         "input_manifest_sha256": provenance["manifest_sha256"],
         "archive_count": provenance["file_count"],
         "total_bytes": provenance["total_bytes"],
     }
     holdout_manifest_path.write_text(json.dumps(holdout_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    # 2. Build / load daily causal feature & target caches
-    raw_stats = build_or_load_daily_caches(
+    # 2. Build / load daily causal feature & target caches across all regimes.
+    raw_stats_all = build_or_load_daily_caches(
         cfg,
-        dates=all_dates,
+        dates=all_dates_union,
         raw_root=raw_root,
         processed_root=processed_root,
         recompute=recompute_features,
     )
 
-    # 3. Study A
-    study_a = run_study_a(cfg, processed_root=processed_root, dev_dates=dev_dates, holdout_dates=holdout_dates)
+    symbols = list(cfg["universe"]["symbols"])
+    multi_regime_out: dict[str, Any] = {}
+    primary_study_a: dict[str, Any] = {}
+    primary_study_a_rls: dict[str, Any] = {}
+    primary_study_b: dict[str, Any] = {}
+    primary_study_c: dict[str, Any] = {}
 
-    # 4. Study B
-    study_b = run_study_b(
+    for reg_id, rinfo in regimes.items():
+        r_dev = rinfo["dev_dates"]
+        r_ho = rinfo["holdout_dates"]
+        r_all = r_dev + r_ho
+        is_primary = reg_id == primary_regime_id
+
+        reg_stats = _compute_regime_stats(processed_root, symbols, r_all)
+        st_a = run_study_a(cfg, processed_root=processed_root, dev_dates=r_dev, holdout_dates=r_ho, regime_tag=reg_id)
+        st_rls = run_study_a_online_rls(
+            cfg, processed_root=processed_root, dev_dates=r_dev, holdout_dates=r_ho, regime_tag=reg_id
+        )
+        st_b = run_study_b(
+            cfg,
+            raw_root=raw_root,
+            processed_root=processed_root,
+            dev_dates=r_dev,
+            holdout_dates=r_ho,
+            include_dev_wf=is_primary,
+            include_stress_latencies=is_primary,
+            regime_tag=reg_id,
+        )
+        st_c = run_study_c(cfg, processed_root=processed_root, dev_dates=r_dev, holdout_dates=r_ho, regime_tag=reg_id)
+
+        if is_primary:
+            primary_study_a = st_a
+            primary_study_a_rls = st_rls
+            primary_study_b = st_b
+            primary_study_c = st_c
+            multi_regime_out[reg_id] = {
+                "label": rinfo["label"],
+                "rationale": rinfo["rationale"],
+                "dev_dates": r_dev,
+                "holdout_dates": r_ho,
+                "regime_stats": reg_stats,
+                "study_ref": "top_level",
+            }
+        else:
+            multi_regime_out[reg_id] = {
+                "label": rinfo["label"],
+                "rationale": rinfo["rationale"],
+                "dev_dates": r_dev,
+                "holdout_dates": r_ho,
+                "regime_stats": reg_stats,
+                "study_a": st_a,
+                "online_rls": st_rls,
+                "study_b": st_b,
+                "study_c": st_c,
+            }
+
+    # 3. Study B2: Event-driven alpha, queue-preserving hysteresis, latency frontier & Pareto sweep.
+    study_b2 = run_study_b2_mm_frontier(
         cfg,
         raw_root=raw_root,
         processed_root=processed_root,
-        dev_dates=dev_dates,
-        holdout_dates=holdout_dates,
+        dev_dates=primary_dev,
+        holdout_dates=primary_holdout,
+        workers=workers,
     )
 
-    # 5. Study C
-    study_c = run_study_c(cfg, processed_root=processed_root, dev_dates=dev_dates, holdout_dates=holdout_dates)
+    # 4. Study D: Real multi-level exchange L2 study wired through C++17 engine.
+    study_d = run_study_d_real_l2(
+        cfg,
+        root=root,
+        raw_root=raw_root,
+        skip_download=skip_download,
+        recompute=recompute_features,
+        fast=fast,
+    )
 
-    # 6. C++17 L2 Engine Benchmark
+    # 5. Study E: Multi-asset beta-neutral portfolio MM & BTC hedging (primary + optional calm holdout).
+    study_e = run_study_e_portfolio_mm(
+        cfg,
+        raw_root=raw_root,
+        processed_root=processed_root,
+        dev_dates=primary_dev,
+        holdout_dates=primary_holdout,
+        study_b_result=primary_study_b,
+        workers=workers,
+        regime_tag=primary_regime_id,
+    )
+    if study_e is not None and "calm_2023q3" in regimes:
+        calm_info = regimes["calm_2023q3"]
+        study_e_calm = run_study_e_portfolio_mm(
+            cfg,
+            raw_root=raw_root,
+            processed_root=processed_root,
+            dev_dates=calm_info["dev_dates"],
+            holdout_dates=calm_info["holdout_dates"],
+            study_b_result=multi_regime_out["calm_2023q3"]["study_b"],
+            workers=workers,
+            regime_tag="calm_2023q3",
+        )
+        if study_e_calm is not None:
+            multi_regime_out["calm_2023q3"]["study_e_portfolio_mm"] = study_e_calm
+
+    # 6. C++17 L2 Engine Benchmark.
     cpp_cfg = cfg["cpp_benchmark"]
     cpp_bench = benchmark_l2_replay(
         num_events=int(cpp_cfg["n_events"]),
@@ -1975,8 +3446,9 @@ def run_study_from_config(
         include_depth_scaling=include_depth_scaling,
     ).to_dict()
 
-    # Compact SHA-256 summary by archive key (portable, zero workstation paths)
     compact_checksums = {item["key"]: item["sha256"] for item in provenance["files"]}
+    total_dev_days = sum(len(r["dev_dates"]) for r in regimes.values())
+    total_ho_days = sum(len(r["holdout_dates"]) for r in regimes.values())
 
     summary: dict[str, Any] = _sanitize_json(
         {
@@ -1984,21 +3456,34 @@ def run_study_from_config(
                 "study_name": cfg["study_name"],
                 "mode": mode,
                 "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-                "symbols": list(cfg["universe"]["symbols"]),
-                "dev_dates": dev_dates,
-                "holdout_dates": holdout_dates,
-                "date_rationale": str(date_cfg.get("rationale", "")).strip(),
+                "symbols": symbols,
+                "primary_regime": primary_regime_id,
+                "dev_dates": primary_dev,
+                "holdout_dates": primary_holdout,
+                "total_days": len(all_dates_union),
+                "total_dev_days": total_dev_days,
+                "total_holdout_days": total_ho_days,
+                "regime_ids": list(regimes.keys()),
+                "date_rationale": regimes[primary_regime_id]["rationale"],
                 "decision_grid_ms": int(cfg["sampling"]["decision_grid_ms"]),
                 "elapsed_seconds": round(time.perf_counter() - t_start, 2),
                 "archive_count": provenance["file_count"],
                 "total_archive_bytes": provenance["total_bytes"],
                 "input_manifest_sha256": provenance["manifest_sha256"],
                 "checksums_verified": provenance["checksums_verified"],
-                "raw_volume_by_symbol": raw_stats,
+                "raw_volume_by_symbol": raw_stats_all,
             },
-            "study_a_horizon_taker": study_a,
-            "study_b_market_making": study_b,
-            "study_c_cross_asset": study_c,
+            "study_a_horizon_taker": primary_study_a,
+            "study_a_online_rls": primary_study_a_rls,
+            "study_b_market_making": primary_study_b,
+            "study_b2_mm_frontier": study_b2,
+            "study_c_cross_asset": primary_study_c,
+            "study_d_real_l2": study_d,
+            "study_e_portfolio_mm": study_e,
+            "multi_regime": {
+                "primary_regime": primary_regime_id,
+                "regimes": multi_regime_out,
+            },
             "cpp_benchmark": cpp_bench,
             "input_archive_sha256": compact_checksums,
         }
@@ -2010,17 +3495,21 @@ def run_study_from_config(
     figures = generate_all_figures(summary, figs_path)
     summary["metadata"]["figures"] = figures
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"[done] Study summary written to {summary_path} ({summary_path.stat().st_size / 1024:.1f} KB); figures={figures}", flush=True)
+    print(
+        f"[done] Study summary written to {summary_path} ({summary_path.stat().st_size / 1024:.1f} KB); figures={figures}",
+        flush=True,
+    )
     return summary
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the reproducible real-market Binance Vision microstructure study.")
+    parser = argparse.ArgumentParser(description="Run the reproducible real-market microstructure study.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Study YAML config path.")
-    parser.add_argument("--fast", action="store_true", help="Run 3-day fast reproduction subset inside dev window.")
+    parser.add_argument("--fast", action="store_true", help="Run bounded fast reproduction subset inside dev windows.")
     parser.add_argument("--skip-download", action="store_true", help="Fail if any archive is missing from local cache.")
     parser.add_argument("--recompute-features", action="store_true", help="Ignore cached feature/target parquets.")
     parser.add_argument("--figures-only", action="store_true", help="Regenerate figures from existing summary JSON.")
+    parser.add_argument("--workers", type=int, default=3, help="Parallel worker processes for heavy holdout day sweeps.")
     parser.add_argument("--output-summary", type=Path, default=None, help="Override summary JSON destination.")
     parser.add_argument("--figures-dir", type=Path, default=None, help="Override figures output directory.")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -2041,6 +3530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         recompute_features=args.recompute_features,
         output_summary=args.output_summary,
         figures_dir=args.figures_dir,
+        workers=max(1, int(args.workers)),
     )
     return 0
 

@@ -1,10 +1,10 @@
-study_name: binance_um_microstructure_2024q1
+study_name: binance_um_microstructure_2024_phase2
 description: >
-  Causal multi-asset crypto perpetual futures microstructure study on official
-  SHA-256-verified Binance Vision archives (USD-M Perpetual bookTicker +
-  aggTrades, plus Spot aggTrades). Pre-specified as the final 10 consecutive
-  full 24-hour UTC days before Binance Vision discontinued daily bookTicker
-  archives on 2024-03-31.
+  Multi-regime causal crypto perpetual futures microstructure study on official
+  SHA-256-verified Binance Vision archives (20 full 24h UTC days across a calm
+  August 2023 regime and a volatile March 2024 regime; 14 dev + 6 untouched
+  terminal holdout days) paired with real 500-level Bybit L2 C++17 replay and
+  synchronized multi-asset beta-neutral portfolio market-making.
 
 paths:
   raw_data_dir: data/raw
@@ -35,6 +35,7 @@ universe:
     perp_trades: aggTrades
     spot_trades: aggTrades
 
+# Primary (volatile March 2024) dates preserved at top-level for backward compatibility.
 dates:
   full:
     dev_dates:
@@ -64,6 +65,57 @@ dates:
       3-day laptop reproduction subset strictly inside the full development
       window so fast exploratory reruns never inspect the full terminal holdout.
 
+regimes:
+  volatile_2024q1:
+    label: "Volatile Bull Regime (Mar 2024)"
+    full:
+      dev_dates:
+        - "2024-03-21"
+        - "2024-03-22"
+        - "2024-03-23"
+        - "2024-03-24"
+        - "2024-03-25"
+        - "2024-03-26"
+        - "2024-03-27"
+      holdout_dates:
+        - "2024-03-28"
+        - "2024-03-29"
+        - "2024-03-30"
+    fast:
+      dev_dates:
+        - "2024-03-25"
+        - "2024-03-26"
+      holdout_dates:
+        - "2024-03-27"
+    rationale: >
+      High-volatility March 2024 regime (final 10 consecutive bookTicker days
+      before Binance Vision discontinuation): 7d Thu-Wed dev + 3d Thu-Sat holdout.
+  calm_2023q3:
+    label: "Calm Range-Bound Regime (Aug 2023)"
+    full:
+      dev_dates:
+        - "2023-08-03"
+        - "2023-08-04"
+        - "2023-08-05"
+        - "2023-08-06"
+        - "2023-08-07"
+        - "2023-08-08"
+        - "2023-08-09"
+      holdout_dates:
+        - "2023-08-10"
+        - "2023-08-11"
+        - "2023-08-12"
+    fast:
+      dev_dates:
+        - "2023-08-07"
+        - "2023-08-08"
+      holdout_dates:
+        - "2023-08-09"
+    rationale: >
+      Low-volatility range-bound August 2023 regime mirroring the exact Thu-Wed
+      dev + Thu-Sat untouched holdout weekday cycle (~2.3x lower 3-asset realized
+      volatility than March 2024; 90/90 SHA-256-verified Binance Vision archives).
+
 sampling:
   decision_grid_ms: 1000
   max_quote_age_ms: 5000
@@ -79,6 +131,13 @@ study_a_horizon_taker:
   ridge_alphas: [1.0, 10.0, 100.0, 1000.0]
   purge_gap_ms: 60000
   embargo_ms: 60000
+  online_rls:
+    horizon_ms: 1000
+    latency_ms: 25
+    half_lives_sec: [1800, 7200, 28800, 86400]
+    ridge_alpha: 100.0
+    standardize: online
+    clip_z: 10.0
 
 study_b_market_making:
   alpha_horizon_ms: 1000
@@ -98,6 +157,27 @@ study_b_market_making:
   alpha_skew_weights: [0.5, 1.0, 2.0]
   adverse_cancel_thresholds_bps: [0.5, 1.0, 2.0]
 
+study_b2_mm_frontier:
+  enabled: true
+  symbols:
+    - BTCUSDT
+    - ETHUSDT
+    - SOLUSDT
+  alpha_horizon_ms: 1000
+  alpha_latency_ms: 25
+  event_min_interval_ms: 50
+  latencies_ms: [0, 1, 2, 5, 10, 25, 100]
+  pareto_latency_ms: 25
+  passive_offset_grid: [0, 1, 2]
+  vol_spread_grid: [0.0, 0.25, 0.5]
+  queue_preserve_grid: [0.0, 0.35, 0.7]
+  maker_fee_tiers_bps: [-0.2, 0.0]
+  markout_horizon_ms: 1000
+  inventory_skew_bps: 0.15
+  alpha_skew_weight: 0.5
+  queue_preserve_fraction: 0.35
+  hysteresis_override_mult: 1.5
+
 study_c_cross_asset:
   cross_feed_delays_ms: [25, 50]
   primary_delay_ms: 25
@@ -109,6 +189,49 @@ study_c_cross_asset:
     europe: [8, 16]
     us: [16, 24]
   vol_terciles: 3
+
+study_d_real_l2:
+  enabled: true
+  source_id: bybit
+  symbols:
+    - BTCUSDT
+    - ETHUSDT
+  session_dates:
+    - "2024-03-25"
+    - "2024-03-26"
+  horizons_ms: [100, 500, 1000, 5000]
+  latency_ms: 25
+  grid_ms: 1000
+  include_hgb: true
+  fast_max_events_per_archive: 50000
+  processed_dir: data/processed/l2
+
+study_e_portfolio_mm:
+  enabled: true
+  hedge_symbol: BTCUSDT
+  symbols:
+    - BTCUSDT
+    - ETHUSDT
+    - SOLUSDT
+  modes:
+    - isolated_mm
+    - portfolio_beta_skew_mm
+    - portfolio_btc_hedge_mm
+  beta_return_interval_ms: 60000
+  order_latency_ms: 25
+  cancel_latency_ms: 25
+  maker_fee_bps: 0.0
+  hedge_taker_fee_bps: 2.0
+  quote_notional_usd: 10000.0
+  max_inventory_notional_usd: 50000.0
+  local_inv_weight: 0.5
+  portfolio_delta_weight: 0.5
+  max_portfolio_beta_delta_usd: 35000.0
+  hedge_trigger_usd: 35000.0
+  hedge_target_usd: 15000.0
+  hedge_cooldown_ms: 15000
+  initial_capital_usd: 150000.0
+  equity_sample_interval_ms: 60000
 
 inference:
   bootstrap_samples: 2000
