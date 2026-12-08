@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -3512,4 +3512,215 @@ def aggregate_mm_latency_pareto_sweeps(
         pareto_grid=pareto_grid,
         pareto_frontier=pareto_frontier,
         elapsed_seconds=sum(sw.elapsed_seconds for sw in sweeps),
+    )
+
+
+@dataclass(frozen=True)
+class MMQueueRebatePoint:
+    """Single point on the passive MM queue-priority vs. maker-rebate profitability boundary."""
+
+    queue_position_scale: float
+    latency_ms: int
+    fills_total: int
+    turnover_notional: float
+    gross_spread_captured_bps: float
+    adverse_selection_bps: float
+    realized_spread_bps: float
+    markout_count: int
+    net_pnl_usd_by_fee: dict[str, float]
+    net_pnl_bps_by_fee: dict[str, float]
+    breakeven_maker_fee_bps: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "queue_position_scale": float(self.queue_position_scale),
+            "latency_ms": int(self.latency_ms),
+            "fills_total": int(self.fills_total),
+            "turnover_notional": float(self.turnover_notional),
+            "gross_spread_captured_bps": float(self.gross_spread_captured_bps),
+            "adverse_selection_bps": float(self.adverse_selection_bps),
+            "realized_spread_bps": float(self.realized_spread_bps),
+            "markout_count": int(self.markout_count),
+            "net_pnl_usd_by_fee": {k: float(v) for k, v in self.net_pnl_usd_by_fee.items()},
+            "net_pnl_bps_by_fee": {k: float(v) for k, v in self.net_pnl_bps_by_fee.items()},
+            "breakeven_maker_fee_bps": float(self.breakeven_maker_fee_bps),
+        }
+
+
+@dataclass(frozen=True)
+class MMQueueRebateFrontierResult:
+    """Passive MM profitability map across queue priority and maker fee/rebate tiers."""
+
+    queue_scales: tuple[float, ...]
+    maker_fee_tiers_bps: tuple[float, ...]
+    latency_ms: int
+    markout_horizon_ms: int
+    points: list[MMQueueRebatePoint]
+    elapsed_seconds: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "queue_scales": [float(q) for q in self.queue_scales],
+            "maker_fee_tiers_bps": [float(f) for f in self.maker_fee_tiers_bps],
+            "latency_ms": int(self.latency_ms),
+            "markout_horizon_ms": int(self.markout_horizon_ms),
+            "points": [pt.to_dict() for pt in self.points],
+            "elapsed_seconds": float(self.elapsed_seconds),
+        }
+
+
+def run_mm_queue_rebate_frontier(
+    stream: RawTickStream | PreparedTickStream,
+    *,
+    base_config: MarketMakerConfig,
+    signals: AlphaSignalStream | None = None,
+    queue_scales: Sequence[float] = (0.0, 0.25, 0.5, 1.0),
+    maker_fee_tiers_bps: Sequence[float] = (0.0, -0.1, -0.2, -0.3, -0.4, -0.5),
+    markout_horizon_ms: int = 1_000,
+) -> MMQueueRebateFrontierResult:
+    """Sweep queue-priority scales and maker rebate tiers to locate passive MM breakeven."""
+    t0 = time.perf_counter()
+    q_scales = tuple(float(q) for q in queue_scales)
+    fee_tiers = tuple(float(f) for f in maker_fee_tiers_bps)
+    if not q_scales:
+        raise ValueError("queue_scales must be non-empty")
+    if not fee_tiers:
+        raise ValueError("maker_fee_tiers_bps must be non-empty")
+    for qs in q_scales:
+        if not (0.0 <= qs <= 1.0):
+            raise ValueError(f"queue_position_scale must be in [0, 1], got {qs}")
+
+    prepared = (
+        stream
+        if isinstance(stream, PreparedTickStream)
+        else prepare_tick_stream(stream, signals, coalesce_same_price=base_config.coalesce_same_price)
+    )
+    buffers = _build_sim_buffers(prepared, base_config.cancel_ahead_fraction)
+    fee_keys = [f"{f:+.1f}" for f in fee_tiers]
+
+    points: list[MMQueueRebatePoint] = []
+    for qs in q_scales:
+        cfg_zero = replace(
+            base_config,
+            queue_position_scale=qs,
+            maker_fee_bps=0.0,
+        )
+        res0 = _simulate_with_buffers(buffers, cfg_zero, signals)
+        pnl_usd_map: dict[str, float] = {}
+        pnl_bps_map: dict[str, float] = {}
+        for fee, fkey in zip(fee_tiers, fee_keys, strict=True):
+            r_fee = reprice_with_maker_fee(res0, fee)
+            pnl_usd_map[fkey] = float(r_fee.net_flattened_pnl_usd)
+            pnl_bps_map[fkey] = float(r_fee.net_pnl_bps_on_turnover)
+        # Positive maker_fee_bps is a cost; negative is a rebate.
+        # Net PnL_bps(fee) = Net PnL_bps(0) - fee => breaks even when fee = Net PnL_bps(0).
+        be_fee = float(res0.net_pnl_bps_on_turnover)
+        points.append(
+            MMQueueRebatePoint(
+                queue_position_scale=qs,
+                latency_ms=int(base_config.order_latency_ms),
+                fills_total=int(res0.fills_total),
+                turnover_notional=float(res0.turnover_notional),
+                gross_spread_captured_bps=float(res0.gross_spread_captured_bps),
+                adverse_selection_bps=float(res0.adverse_selection_bps.get(markout_horizon_ms, 0.0)),
+                realized_spread_bps=float(res0.realized_spread_bps.get(markout_horizon_ms, 0.0)),
+                markout_count=int(res0.markout_counts.get(markout_horizon_ms, 0)),
+                net_pnl_usd_by_fee=pnl_usd_map,
+                net_pnl_bps_by_fee=pnl_bps_map,
+                breakeven_maker_fee_bps=be_fee,
+            )
+        )
+
+    return MMQueueRebateFrontierResult(
+        queue_scales=q_scales,
+        maker_fee_tiers_bps=fee_tiers,
+        latency_ms=int(base_config.order_latency_ms),
+        markout_horizon_ms=int(markout_horizon_ms),
+        points=points,
+        elapsed_seconds=float(time.perf_counter() - t0),
+    )
+
+
+def aggregate_mm_queue_rebate_frontiers(
+    frontiers: Sequence[MMQueueRebateFrontierResult],
+) -> MMQueueRebateFrontierResult:
+    """Aggregate per-day MMQueueRebateFrontierResult objects across multi-day holdout sessions."""
+    if not frontiers:
+        raise ValueError("frontiers must be non-empty")
+    ref = frontiers[0]
+    fee_tiers = ref.maker_fee_tiers_bps
+    fee_keys = [f"{f:+.1f}" for f in fee_tiers]
+
+    grouped: dict[float, list[MMQueueRebatePoint]] = {}
+    for fr in frontiers:
+        for pt in fr.points:
+            grouped.setdefault(pt.queue_position_scale, []).append(pt)
+
+    agg_points: list[MMQueueRebatePoint] = []
+    for qs in ref.queue_scales:
+        pts = grouped[qs]
+        fills_total = sum(p.fills_total for p in pts)
+        turnover = sum(p.turnover_notional for p in pts)
+        mk_cnt = sum(p.markout_count for p in pts)
+        gross_sp = (
+            sum(p.gross_spread_captured_bps * p.turnover_notional for p in pts) / turnover
+            if turnover > 0.0
+            else 0.0
+        )
+        mk_weights = [
+            (p.turnover_notional * (p.markout_count / p.fills_total)) if p.fills_total > 0 else 0.0
+            for p in pts
+        ]
+        mw_sum = sum(mk_weights)
+        adv_sel = (
+            sum(w * p.adverse_selection_bps for w, p in zip(mk_weights, pts, strict=True)) / mw_sum
+            if mw_sum > 0.0
+            else 0.0
+        )
+        real_sp = (
+            sum(w * p.realized_spread_bps for w, p in zip(mk_weights, pts, strict=True)) / mw_sum
+            if mw_sum > 0.0
+            else 0.0
+        )
+        pnl_usd_map: dict[str, float] = {}
+        pnl_bps_map: dict[str, float] = {}
+        for fkey in fee_keys:
+            tot_u = sum(p.net_pnl_usd_by_fee.get(fkey, 0.0) for p in pts)
+            pnl_usd_map[fkey] = tot_u
+            pnl_bps_map[fkey] = (tot_u / turnover * 10_000.0) if turnover > 0.0 else 0.0
+
+        # Exact turnover-weighted zero-fee PnL bps = breakeven maker fee
+        zero_key = f"{0.0:+.1f}"
+        if zero_key in pnl_bps_map:
+            be_fee = pnl_bps_map[zero_key]
+        else:
+            be_fee = (
+                sum(p.breakeven_maker_fee_bps * p.turnover_notional for p in pts) / turnover
+                if turnover > 0.0
+                else 0.0
+            )
+
+        agg_points.append(
+            MMQueueRebatePoint(
+                queue_position_scale=qs,
+                latency_ms=ref.latency_ms,
+                fills_total=fills_total,
+                turnover_notional=turnover,
+                gross_spread_captured_bps=gross_sp,
+                adverse_selection_bps=adv_sel,
+                realized_spread_bps=real_sp,
+                markout_count=mk_cnt,
+                net_pnl_usd_by_fee=pnl_usd_map,
+                net_pnl_bps_by_fee=pnl_bps_map,
+                breakeven_maker_fee_bps=be_fee,
+            )
+        )
+
+    return MMQueueRebateFrontierResult(
+        queue_scales=ref.queue_scales,
+        maker_fee_tiers_bps=fee_tiers,
+        latency_ms=ref.latency_ms,
+        markout_horizon_ms=ref.markout_horizon_ms,
+        points=agg_points,
+        elapsed_seconds=sum(fr.elapsed_seconds for fr in frontiers),
     )

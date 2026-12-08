@@ -13,6 +13,7 @@ from lob_forge.market_maker import (
     _estimate_breakeven_latency,
     aggregate_market_maker_sessions,
     aggregate_mm_latency_pareto_sweeps,
+    aggregate_mm_queue_rebate_frontiers,
     build_event_driven_alpha_stream,
     compare_mm_strategies,
     fit_event_driven_alpha_weights,
@@ -20,6 +21,7 @@ from lob_forge.market_maker import (
     prepare_tick_stream,
     reprice_with_maker_fee,
     run_mm_latency_pareto_sweep,
+    run_mm_queue_rebate_frontier,
     simulate_market_maker,
 )
 
@@ -1480,3 +1482,52 @@ def test_unbracketed_prepared_stream_exact_parity_with_event_signals(
         assert sw_reused.pareto_grid[0].net_pnl_usd_by_fee["0.00"] == pytest.approx(
             sw_raw.pareto_grid[0].net_pnl_usd_by_fee["0.00"], abs=1e-9
         )
+
+
+def test_mm_queue_rebate_frontier_and_aggregation() -> None:
+    stream = _make_stream(
+        quotes=[
+            (0, 100.0, 100.2, 5.0, 5.0),
+            (100, 100.0, 100.2, 5.0, 5.0),
+            (200, 100.0, 100.2, 5.0, 5.0),
+            (300, 100.0, 100.2, 5.0, 5.0),
+            (1_500, 100.0, 100.2, 5.0, 5.0),
+        ],
+        trades=[
+            (120, 100.0, 2.0, True),
+            (220, 100.2, 2.0, False),
+            (280, 100.0, 8.0, True),
+            (350, 100.2, 8.0, False),
+        ],
+    )
+    cfg = MarketMakerConfig(
+        strategy="queue_preserve_mm",
+        quote_notional=100.0,
+        max_inventory_notional=1_000.0,
+        tick_size=0.1,
+        lot_size=0.01,
+        order_latency_ms=5,
+        cancel_latency_ms=5,
+        quote_refresh_ms=50,
+    )
+    fr1 = run_mm_queue_rebate_frontier(
+        stream,
+        base_config=cfg,
+        queue_scales=(0.0, 0.5, 1.0),
+        maker_fee_tiers_bps=(0.0, -0.2, -0.4),
+    )
+    assert len(fr1.points) == 3
+    # Front-of-queue (qscale=0.0) captures >= fills than back-of-queue (qscale=1.0)
+    assert fr1.points[0].fills_total >= fr1.points[-1].fills_total
+    for pt in fr1.points:
+        if pt.turnover_notional > 0.0:
+            # Exact linear fee identity: net_bps(fee) == net_bps(0) - fee
+            assert pt.net_pnl_bps_by_fee["-0.2"] == pytest.approx(pt.net_pnl_bps_by_fee["+0.0"] + 0.2, abs=1e-9)
+            assert pt.net_pnl_bps_by_fee["-0.4"] == pytest.approx(pt.net_pnl_bps_by_fee["+0.0"] + 0.4, abs=1e-9)
+            assert pt.breakeven_maker_fee_bps == pytest.approx(pt.net_pnl_bps_by_fee["+0.0"], abs=1e-9)
+
+    agg = aggregate_mm_queue_rebate_frontiers([fr1, fr1])
+    assert len(agg.points) == 3
+    assert agg.points[0].fills_total == 2 * fr1.points[0].fills_total
+    assert agg.points[0].breakeven_maker_fee_bps == pytest.approx(fr1.points[0].breakeven_maker_fee_bps, abs=1e-9)
+    assert "breakeven_maker_fee_bps" in json.dumps(agg.to_dict(), allow_nan=False)
