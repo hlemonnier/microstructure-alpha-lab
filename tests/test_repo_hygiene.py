@@ -229,3 +229,14 @@ def test_cli_help_and_fail_closed_behavior() -> None:
                 else:
                     raise AssertionError(f"{name} missing required args did not fail closed")
             assert "required" in req_err.getvalue().lower()
+
+
+def test_redundant_statistics_module_removed_and_autocorrelation_in_econometrics() -> None:
+    from lob_forge import autocorrelation as top_autocorr
+    from lob_forge.econometrics import autocorrelation as econ_autocorr
+
+    assert not (REPO_ROOT / "src" / "lob_forge" / "statistics.py").exists()
+    assert not (REPO_ROOT / "tests" / "test_statistics.py").exists()
+    assert top_autocorr is econ_autocorr
+    assert econ_autocorr([1.0, 2.0, 3.0, 4.0]) > 0.0
+

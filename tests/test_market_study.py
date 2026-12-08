@@ -46,9 +46,9 @@ def _populate_synthetic_binance_vision_cache(raw_root: Path, dates: list[str], s
 
     for day in dates:
         day_start_ms = int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
-        # Generate shared latent market factor across 180 seconds so cross-asset correlations are realistic
         n_sec = 180
-        latent_drift = rng.normal(0.0, 0.35, size=n_sec)
+        vol_scale = 0.18 if day.startswith("2023-") else 0.35
+        latent_drift = rng.normal(0.0, vol_scale, size=n_sec)
 
         for sym in symbols:
             mid = base_prices[sym]
@@ -59,14 +59,12 @@ def _populate_synthetic_binance_vision_cache(raw_root: Path, dates: list[str], s
             uid = 1
             tid = 1
             for sec in range(n_sec):
-                # Inject a mild predictable drift into quotes & spot trades
-                step_bps = latent_drift[sec] + float(rng.normal(0.0, 0.4))
+                step_bps = latent_drift[sec] + float(rng.normal(0.0, vol_scale))
                 for sub in (50, 300, 600, 900):
                     ts = day_start_ms + sec * 1000 + sub
                     mid = max(tk * 100.0, round((mid * (1.0 + step_bps * 1e-4 / 4.0)) / tk) * tk)
                     bid = round(mid - tk, 4)
                     ask = round(mid + tk, 4)
-                    # Mild OFI / imbalance signal aligned with next-second latent drift
                     tilt = 1.0 if (sec + 1 < n_sec and latent_drift[sec + 1] > 0) else -1.0
                     bqty = round(max(0.2, float(rng.uniform(1.0, 4.0) + 0.6 * tilt)), 3)
                     aqty = round(max(0.2, float(rng.uniform(1.0, 4.0) - 0.6 * tilt)), 3)
@@ -78,7 +76,6 @@ def _populate_synthetic_binance_vision_cache(raw_root: Path, dates: list[str], s
                         qty = round(float(rng.uniform(0.5, 3.0)), 3)
                         t_rows.append([tid, f"{px:.4f}", f"{qty:.3f}", tid, tid, ts + 5, str(is_sell).lower()])
                         spot_px = round(px * (1.0 - 0.0005), 4)
-                        # Headerless 8-col Spot aggTrades matching real Binance Vision schema
                         s_rows.append([tid, f"{spot_px:.4f}", f"{qty:.3f}", tid, tid, ts + 1, str(is_sell), "True"])
                         tid += 1
 
@@ -97,24 +94,82 @@ def _populate_synthetic_binance_vision_cache(raw_root: Path, dates: list[str], s
                 ["agg_trade_id", "price", "quantity", "first_trade_id", "last_trade_id", "transact_time", "is_buyer_maker"],
                 t_rows,
             )
-            _write_zip_csv(
-                raw_root / s_key,
-                f"{sym}-aggTrades-{day}.csv",
-                None,
-                s_rows,
+            _write_zip_csv(raw_root / s_key, f"{sym}-aggTrades-{day}.csv", None, s_rows)
+
+
+def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols: list[str]) -> None:
+    rng = np.random.default_rng(77)
+    for sym in symbols:
+        base_mid = 65_000.0 if sym == "BTCUSDT" else 3_300.0
+        tick = 0.1 if sym == "BTCUSDT" else 0.01
+        for day in dates:
+            start_ts = int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+            zip_path = raw_root / "l2" / "bybit" / sym / f"{day}_{sym}_ob500.data.zip"
+            zip_path.parent.mkdir(parents=True, exist_ok=True)
+            mid = base_mid
+            uid = 100
+            seq = 1000
+            ts = start_ts
+            lines: list[str] = []
+
+            def _ladder(center: float, tk: float = tick) -> tuple[list[list[str]], list[list[str]]]:
+                bs = [[f"{center - (k + 1) * tk:.2f}", f"{rng.uniform(0.8, 3.0):.4f}"] for k in range(12)]
+                aks = [[f"{center + (k + 1) * tk:.2f}", f"{rng.uniform(0.8, 3.0):.4f}"] for k in range(12)]
+                return bs, aks
+
+            bids, asks = _ladder(mid)
+            lines.append(
+                json.dumps(
+                    {
+                        "topic": f"orderbook.500.{sym}",
+                        "type": "snapshot",
+                        "ts": ts + 2,
+                        "cts": ts,
+                        "data": {"s": sym, "b": bids, "a": asks, "seq": seq, "u": uid},
+                    }
+                )
             )
+            for step in range(1, 220):
+                ts += 500
+                seq += 5
+                uid += 1
+                if step % 10 == 0:
+                    mid = round(mid + float(rng.choice([-1, 1])) * tick, 2)
+                    b_u, a_u = _ladder(mid)
+                    ev_type = "snapshot"
+                else:
+                    k = int(rng.integers(0, 10))
+                    b_u = [[f"{mid - (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 4.0):.4f}"]]
+                    a_u = [[f"{mid + (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 4.0):.4f}"]]
+                    ev_type = "delta"
+                lines.append(
+                    json.dumps(
+                        {
+                            "topic": f"orderbook.500.{sym}",
+                            "type": ev_type,
+                            "ts": ts + 2,
+                            "cts": ts,
+                            "data": {"s": sym, "b": b_u, "a": a_u, "seq": seq, "u": uid},
+                        }
+                    )
+                )
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(f"{day}_{sym}_ob500.data", "\n".join(lines) + "\n")
 
 
 def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
     runner = _load_study_runner()
     symbols = ["BTCUSDT", "ETHUSDT"]
-    dev_dates = ["2024-03-25", "2024-03-26"]
-    holdout_dates = ["2024-03-27"]
+    vol_dev = ["2024-03-25", "2024-03-26"]
+    vol_ho = ["2024-03-27"]
+    calm_dev = ["2023-08-07", "2023-08-08"]
+    calm_ho = ["2023-08-09"]
     raw_root = tmp_path / "data" / "raw"
-    _populate_synthetic_binance_vision_cache(raw_root, dev_dates + holdout_dates, symbols)
+    _populate_synthetic_binance_vision_cache(raw_root, vol_dev + vol_ho + calm_dev + calm_ho, symbols)
+    _populate_synthetic_bybit_l2_cache(raw_root, ["2024-03-25", "2024-03-26"], symbols)
 
     cfg = {
-        "study_name": "synthetic_offline_test",
+        "study_name": "synthetic_phase2_offline_test",
         "paths": {
             "raw_data_dir": "data/raw",
             "processed_data_dir": "data/processed",
@@ -133,8 +188,22 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "datasets": {"perp_quotes": "bookTicker", "perp_trades": "aggTrades", "spot_trades": "aggTrades"},
         },
         "dates": {
-            "full": {"dev_dates": dev_dates, "holdout_dates": holdout_dates, "rationale": "Synthetic test"},
-            "fast": {"dev_dates": dev_dates, "holdout_dates": holdout_dates, "rationale": "Synthetic fast test"},
+            "full": {"dev_dates": vol_dev, "holdout_dates": vol_ho, "rationale": "Synthetic test"},
+            "fast": {"dev_dates": vol_dev, "holdout_dates": vol_ho, "rationale": "Synthetic fast test"},
+        },
+        "regimes": {
+            "volatile_2024q1": {
+                "label": "Volatile (Mar 2024)",
+                "full": {"dev_dates": vol_dev, "holdout_dates": vol_ho},
+                "fast": {"dev_dates": vol_dev, "holdout_dates": vol_ho},
+                "rationale": "Synthetic volatile regime",
+            },
+            "calm_2023q3": {
+                "label": "Calm (Aug 2023)",
+                "full": {"dev_dates": calm_dev, "holdout_dates": calm_ho},
+                "fast": {"dev_dates": calm_dev, "holdout_dates": calm_ho},
+                "rationale": "Synthetic calm regime",
+            },
         },
         "sampling": {"decision_grid_ms": 1000, "max_quote_age_ms": 5000, "verify_checksums": False, "download_workers": 2},
         "study_a_horizon_taker": {
@@ -146,6 +215,14 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "ridge_alphas": [100.0],
             "purge_gap_ms": 2000,
             "embargo_ms": 2000,
+            "online_rls": {
+                "horizon_ms": 1000,
+                "latency_ms": 25,
+                "half_lives_sec": [1800, 7200],
+                "ridge_alpha": 100.0,
+                "standardize": "online",
+                "clip_z": 10.0,
+            },
         },
         "study_b_market_making": {
             "alpha_horizon_ms": 1000,
@@ -160,12 +237,55 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "quote_notional_usd": 5000.0,
             "max_inventory_notional_usd": 20000.0,
         },
+        "study_b2_mm_frontier": {
+            "enabled": True,
+            "symbols": ["BTCUSDT"],
+            "alpha_horizon_ms": 1000,
+            "alpha_latency_ms": 25,
+            "event_min_interval_ms": 100,
+            "latencies_ms": [0, 25],
+            "pareto_latency_ms": 25,
+            "passive_offset_grid": [0, 1],
+            "vol_spread_grid": [0.0, 0.25],
+            "queue_preserve_grid": [0.0, 0.35],
+            "maker_fee_tiers_bps": [-0.2, 0.0],
+            "markout_horizon_ms": 1000,
+        },
         "study_c_cross_asset": {
             "cross_feed_delays_ms": [25, 50],
             "primary_delay_ms": 25,
             "btc_lead_targets": ["ETHUSDT"],
             "utc_sessions": {"asia": [0, 8], "europe": [8, 16], "us": [16, 24]},
             "vol_terciles": 3,
+        },
+        "study_d_real_l2": {
+            "enabled": True,
+            "source_id": "bybit",
+            "symbols": symbols,
+            "session_dates": ["2024-03-25", "2024-03-26"],
+            "horizons_ms": [500, 1000],
+            "latency_ms": 25,
+            "grid_ms": 1000,
+            "include_hgb": False,
+            "processed_dir": "data/processed/l2",
+        },
+        "study_e_portfolio_mm": {
+            "enabled": True,
+            "hedge_symbol": "BTCUSDT",
+            "symbols": symbols,
+            "modes": ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"],
+            "beta_return_interval_ms": 5000,
+            "order_latency_ms": 25,
+            "cancel_latency_ms": 25,
+            "maker_fee_bps": 0.0,
+            "hedge_taker_fee_bps": 2.0,
+            "quote_notional_usd": 5000.0,
+            "max_inventory_notional_usd": 20000.0,
+            "hedge_trigger_usd": 12000.0,
+            "hedge_target_usd": 4000.0,
+            "hedge_cooldown_ms": 5000,
+            "initial_capital_usd": 100000.0,
+            "equity_sample_interval_ms": 5000,
         },
         "inference": {"bootstrap_samples": 40, "expected_block_size": 5, "confidence_level": 0.95, "random_seed": 42},
         "cpp_benchmark": {"n_events": 1000, "seed": 42},
@@ -179,26 +299,44 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         skip_download=True,
         base_dir=tmp_path,
         include_depth_scaling=False,
+        workers=1,
     )
 
     summary_path = tmp_path / "docs" / "study_summary.json"
     assert summary_path.is_file()
-    loaded = json.loads(summary_path.read_text(encoding="utf-8"))
-    assert loaded["metadata"]["archive_count"] == 18
-    assert loaded["metadata"]["dev_dates"] == dev_dates
-    assert loaded["metadata"]["holdout_dates"] == holdout_dates
+    raw_text = summary_path.read_text(encoding="utf-8")
+    assert str(tmp_path) not in raw_text
+    loaded = json.loads(raw_text)
+    assert loaded["metadata"]["archive_count"] == 36
+    assert loaded["metadata"]["total_days"] == 6
+    assert loaded["metadata"]["dev_dates"] == vol_dev
+    assert loaded["metadata"]["holdout_dates"] == vol_ho
+    assert set(loaded["multi_regime"]["regimes"].keys()) == {"volatile_2024q1", "calm_2023q3"}
     assert set(loaded["study_a_horizon_taker"]["symbols"].keys()) == {"BTCUSDT", "ETHUSDT"}
+    assert set(loaded["study_a_online_rls"]["symbols"].keys()) == {"BTCUSDT", "ETHUSDT"}
     assert set(loaded["study_b_market_making"]["symbols"].keys()) == {"BTCUSDT", "ETHUSDT"}
+    assert set(loaded["study_b2_mm_frontier"]["symbols"].keys()) == {"BTCUSDT"}
     assert set(loaded["study_c_cross_asset"]["symbols"].keys()) == {"BTCUSDT", "ETHUSDT"}
+    assert loaded["study_d_real_l2"]["pooled_summary"]["telemetry"]["all_parity_passed"] is True
+    assert set(loaded["study_e_portfolio_mm"]["modes"].keys()) == {
+        "isolated_mm",
+        "portfolio_beta_skew_mm",
+        "portfolio_btc_hedge_mm",
+    }
     assert loaded["cpp_benchmark"]["mismatches"] == 0
     assert (tmp_path / "data" / "processed" / "holdout_manifest.json").is_file()
 
-    for fig_name in (
+    expected_figs = (
         "horizon_latency_decay.png",
         "maker_adverse_selection.png",
         "cross_asset_regime_attribution.png",
         "cpp_replay_benchmark.png",
-    ):
+        "mm_latency_pareto.png",
+        "real_l2_multilevel_ofi.png",
+        "multi_regime_rls.png",
+        "portfolio_mm_hedging.png",
+    )
+    for fig_name in expected_figs:
         fig_path = tmp_path / "docs" / "figures" / fig_name
         assert fig_path.is_file() and fig_path.stat().st_size > 10_000
-    assert len(summary["metadata"]["figures"]) == 4
+    assert len(summary["metadata"]["figures"]) == 8
