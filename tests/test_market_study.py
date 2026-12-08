@@ -250,6 +250,13 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "queue_preserve_grid": [0.0, 0.35],
             "maker_fee_tiers_bps": [-0.2, 0.0],
             "markout_horizon_ms": 1000,
+            "queue_rebate_frontier": {
+                "enabled": True,
+                "queue_scales": [0.0, 1.0],
+                "maker_fee_tiers_bps": [0.0, -0.2, -0.4],
+                "latency_ms": 25,
+                "regimes": ["volatile_2024q1", "calm_2023q3"],
+            },
         },
         "study_c_cross_asset": {
             "cross_feed_delays_ms": [25, 50],
@@ -287,6 +294,25 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "initial_capital_usd": 100000.0,
             "equity_sample_interval_ms": 5000,
         },
+        "study_f_dislocation_alpha": {
+            "enabled": True,
+            "symbols": symbols,
+            "modes": ["hysteresis_taker", "timed_taker", "timed_hybrid"],
+            "candidate_thresholds_bps": [1.5, 2.5],
+            "min_dev_trades": 1,
+            "calibration_taker_fee_bps": 1.0,
+            "taker_fee_tiers_bps": [0.5, 1.0, 2.0],
+            "maker_fee_tiers_bps": [0.0, -0.2],
+            "latency_ms": 25,
+            "cancel_latency_ms": 25,
+            "max_hold_s": 60,
+            "cooldown_s": 2,
+            "max_passive_wait_ms": 5000,
+            "order_notional_usd": 5000.0,
+            "queue_position_scale": 1.0,
+            "purge_ms": 2000,
+            "embargo_ms": 2000,
+        },
         "inference": {"bootstrap_samples": 40, "expected_block_size": 5, "confidence_level": 0.95, "random_seed": 42},
         "cpp_benchmark": {"n_events": 1000, "seed": 42},
     }
@@ -323,6 +349,16 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         "portfolio_beta_skew_mm",
         "portfolio_btc_hedge_mm",
     }
+    assert set(loaded["study_b2_mm_frontier"]["queue_rebate_frontier"]["regimes"].keys()) == {
+        "volatile_2024q1",
+        "calm_2023q3",
+    }
+    assert set(loaded["study_f_dislocation_alpha"]["regimes"].keys()) == {"volatile_2024q1", "calm_2023q3"}
+    assert set(loaded["study_f_dislocation_alpha"]["pooled_holdout"].keys()) == {
+        "hysteresis_taker",
+        "timed_taker",
+        "timed_hybrid",
+    }
     assert loaded["cpp_benchmark"]["mismatches"] == 0
     assert (tmp_path / "data" / "processed" / "holdout_manifest.json").is_file()
 
@@ -335,8 +371,9 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         "real_l2_multilevel_ofi.png",
         "multi_regime_rls.png",
         "portfolio_mm_hedging.png",
+        "dislocation_alpha_hybrid.png",
     )
     for fig_name in expected_figs:
         fig_path = tmp_path / "docs" / "figures" / fig_name
         assert fig_path.is_file() and fig_path.stat().st_size > 10_000
-    assert len(summary["metadata"]["figures"]) == 8
+    assert len(summary["metadata"]["figures"]) == 9

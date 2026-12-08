@@ -177,6 +177,14 @@ study_b2_mm_frontier:
   alpha_skew_weight: 0.5
   queue_preserve_fraction: 0.35
   hysteresis_override_mult: 1.5
+  queue_rebate_frontier:
+    enabled: true
+    queue_scales: [0.0, 0.25, 0.5, 1.0]
+    maker_fee_tiers_bps: [0.0, -0.1, -0.2, -0.3, -0.4, -0.5]
+    latency_ms: 25
+    regimes:
+      - volatile_2024q1
+      - calm_2023q3
 
 study_c_cross_asset:
   cross_feed_delays_ms: [25, 50]
@@ -232,6 +240,37 @@ study_e_portfolio_mm:
   hedge_cooldown_ms: 15000
   initial_capital_usd: 150000.0
   equity_sample_interval_ms: 60000
+
+study_f_dislocation_alpha:
+  enabled: true
+  symbols:
+    - BTCUSDT
+    - ETHUSDT
+    - SOLUSDT
+  modes:
+    - hysteresis_taker
+    - timed_taker
+    - timed_hybrid
+  candidate_thresholds_bps: [2.5, 3.0, 3.5, 4.0, 4.5]
+  min_dev_trades: 25
+  calibration_taker_fee_bps: 1.0
+  taker_fee_tiers_bps: [0.5, 1.0, 1.7, 2.0]
+  maker_fee_tiers_bps: [0.0, -0.2]
+  latency_ms: 25
+  cancel_latency_ms: 25
+  max_hold_s: 300
+  cooldown_s: 5
+  max_passive_wait_ms: 30000
+  order_notional_usd: 10000.0
+  queue_position_scale: 1.0
+  cancel_ahead_fraction: 0.5
+  fast_ridge_alpha: 500.0
+  slow_ridge_alpha: 10000.0
+  basis_fast_halflife_s: 300.0
+  basis_slow_halflife_s: 1800.0
+  cross_asset_delay_ms: 1000
+  purge_ms: 60000
+  embargo_ms: 60000
 
 inference:
   bootstrap_samples: 2000

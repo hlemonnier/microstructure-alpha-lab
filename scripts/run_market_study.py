@@ -62,6 +62,23 @@ from lob_forge.data_pipeline import (
     read_agg_trades,
     read_book_ticker,
 )
+from lob_forge.dislocation_strategy import (
+    DislocationBacktestResult,
+    DislocationConfig,
+    DislocationPortfolioResult,
+    ExecutableQuoteGrid,
+    ExecutionMode,
+    aggregate_dislocation_portfolio,
+    apply_study_f_bh_fdr,
+    build_dislocation_feature_matrices,
+    extract_executable_quotes_at_latency,
+    fit_dual_horizon_model,
+    generate_walkforward_dual_predictions,
+    make_dev_walkforward_folds,
+    reprice_dislocation_result,
+    select_threshold_on_dev_portfolio,
+    simulate_dislocation_strategy,
+)
 from lob_forge.econometrics import (
     benjamini_hochberg,
     decompose_log_loss,
@@ -79,15 +96,18 @@ from lob_forge.market_maker import (
     MarketMakerConfig,
     MarketMakerResult,
     MMLatencyParetoSweepResult,
+    MMQueueRebateFrontierResult,
     RawTickStream,
     aggregate_market_maker_sessions,
     aggregate_mm_latency_pareto_sweeps,
+    aggregate_mm_queue_rebate_frontiers,
     compare_mm_strategies,
     fit_event_driven_alpha_weights,
     predict_event_driven_alpha,
     prepare_tick_stream,
     reprice_with_maker_fee,
     run_mm_latency_pareto_sweep,
+    run_mm_queue_rebate_frontier,
     simulate_market_maker,
 )
 from lob_forge.models import (
@@ -2422,6 +2442,715 @@ def run_study_e_portfolio_mm(
     }
 
 
+def _run_queue_rebate_day_worker(task: dict[str, Any]) -> tuple[str, str, str, MMQueueRebateFrontierResult]:
+    reg_id: str = task["reg_id"]
+    sym: str = task["symbol"]
+    day: str = task["day"]
+    q_path = Path(task["q_path"])
+    t_path = Path(task["t_path"])
+    weights: EventDrivenAlphaWeights = task["weights"]
+    base_cfg: MarketMakerConfig = task["base_cfg"]
+    q_scales: tuple[float, ...] = task["queue_scales"]
+    fee_tiers: tuple[float, ...] = task["maker_fee_tiers_bps"]
+    markout_h: int = task["markout_horizon_ms"]
+
+    raw_day = RawTickStream.from_streams(read_book_ticker(q_path), read_agg_trades(t_path))
+    sig_ev = predict_event_driven_alpha(raw_day, weights)
+    frontier = run_mm_queue_rebate_frontier(
+        raw_day,
+        base_config=base_cfg,
+        signals=sig_ev,
+        queue_scales=q_scales,
+        maker_fee_tiers_bps=fee_tiers,
+        markout_horizon_ms=markout_h,
+    )
+    return reg_id, sym, day, frontier
+
+
+def run_queue_rebate_frontier(
+    cfg: Mapping[str, Any],
+    *,
+    raw_root: Path,
+    regimes: Mapping[str, Mapping[str, Any]],
+    workers: int = 1,
+) -> dict[str, Any] | None:
+    """Compute passive MM queue-priority vs maker-rebate profitability boundary across regimes."""
+    b2_cfg = cfg.get("study_b2_mm_frontier")
+    if not isinstance(b2_cfg, Mapping) or not bool(b2_cfg.get("enabled", True)):
+        return None
+    qr_cfg = b2_cfg.get("queue_rebate_frontier")
+    if not isinstance(qr_cfg, Mapping) or not bool(qr_cfg.get("enabled", True)):
+        return None
+
+    t0 = time.perf_counter()
+    symbols = [str(s) for s in b2_cfg.get("symbols", cfg["universe"]["symbols"]) if str(s) in cfg["universe"]["symbols"]]
+    perp_market = str(cfg["universe"]["perp_market"])
+    ds_cfg = cfg["universe"]["datasets"]
+    b_cfg = cfg["study_b_market_making"]
+
+    q_scales = tuple(float(v) for v in qr_cfg.get("queue_scales", [0.0, 0.25, 0.5, 1.0]))
+    fee_tiers = tuple(float(v) for v in qr_cfg.get("maker_fee_tiers_bps", [0.0, -0.1, -0.2, -0.3, -0.4, -0.5]))
+    lat_ms = int(qr_cfg.get("latency_ms", 25))
+    markout_h = int(b2_cfg.get("markout_horizon_ms", 1000))
+    alpha_h = int(b2_cfg.get("alpha_horizon_ms", 1000))
+    alpha_l = int(b2_cfg.get("alpha_latency_ms", 25))
+    ev_min_ms = int(b2_cfg.get("event_min_interval_ms", 50))
+    target_regimes = [str(r) for r in qr_cfg.get("regimes", list(regimes.keys())) if str(r) in regimes]
+    if not target_regimes:
+        target_regimes = list(regimes.keys())
+
+    tasks: list[dict[str, Any]] = []
+    for reg_id in target_regimes:
+        rinfo = regimes[reg_id]
+        dev_dates = [str(d) for d in rinfo["dev_dates"]]
+        ho_dates = [str(d) for d in rinfo["holdout_dates"]]
+        train_days = dev_dates[-2:] if len(dev_dates) >= 2 else dev_dates
+        for sym in symbols:
+            tick, lot = _symbol_tick_lot(cfg, sym)
+            train_streams = [
+                RawTickStream.from_streams(
+                    read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, d)),
+                    read_agg_trades(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, d)),
+                )
+                for d in train_days
+            ]
+            weights = fit_event_driven_alpha_weights(
+                train_streams,
+                horizon_ms=alpha_h,
+                latency_ms=alpha_l,
+                ridge_alpha=100.0,
+                min_interval_ms=ev_min_ms,
+                purge_tail_ms=60_000 if len(train_streams[0].quote_ts_ms) > 5_000 else 0,
+            )
+            cal_sig = predict_event_driven_alpha(train_streams[-1], weights)
+            cal_std = float(np.std(cal_sig.alpha_bps)) if len(cal_sig.alpha_bps) > 1 else 0.25
+            cxl_thr = max(0.20, min(1.5, 1.5 * cal_std))
+            base_cfg = MarketMakerConfig(
+                strategy="queue_preserve_mm",
+                quote_notional=float(b_cfg["quote_notional_usd"]),
+                max_inventory_notional=float(b_cfg["max_inventory_notional_usd"]),
+                tick_size=tick,
+                lot_size=lot,
+                maker_fee_bps=0.0,
+                order_latency_ms=lat_ms,
+                cancel_latency_ms=lat_ms,
+                queue_position_scale=1.0,
+                cancel_ahead_fraction=float(b_cfg["cancel_ahead_fraction"]),
+                inventory_skew_bps=float(b2_cfg.get("inventory_skew_bps", 0.15)),
+                alpha_skew_weight=float(b2_cfg.get("alpha_skew_weight", 0.5)),
+                alpha_cancel_threshold_bps=cxl_thr,
+                queue_preserve_fraction=0.0,
+                hysteresis_override_bps=cxl_thr * float(b2_cfg.get("hysteresis_override_mult", 1.5)),
+                markout_horizons_ms=(markout_h,),
+            )
+            for day in ho_dates:
+                tasks.append(
+                    {
+                        "reg_id": reg_id,
+                        "symbol": sym,
+                        "day": day,
+                        "q_path": str(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, day)),
+                        "t_path": str(_archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, day)),
+                        "weights": weights,
+                        "base_cfg": base_cfg,
+                        "queue_scales": q_scales,
+                        "maker_fee_tiers_bps": fee_tiers,
+                        "markout_horizon_ms": markout_h,
+                    }
+                )
+
+    collected: dict[tuple[str, str], list[tuple[str, MMQueueRebateFrontierResult]]] = {}
+    use_workers = min(max(1, workers), max(1, len(tasks)))
+    if use_workers > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=use_workers) as pool:
+            for reg_id, sym, day, fr in pool.map(_run_queue_rebate_day_worker, tasks):
+                collected.setdefault((reg_id, sym), []).append((day, fr))
+    else:
+        for task in tasks:
+            reg_id, sym, day, fr = _run_queue_rebate_day_worker(task)
+            collected.setdefault((reg_id, sym), []).append((day, fr))
+
+    out_regimes: dict[str, Any] = {}
+    for reg_id in target_regimes:
+        per_sym: dict[str, Any] = {}
+        for sym in symbols:
+            entries = sorted(collected.get((reg_id, sym), []), key=lambda item: item[0])
+            if not entries:
+                continue
+            agg = aggregate_mm_queue_rebate_frontiers([item[1] for item in entries])
+            per_sym[sym] = agg.to_dict()
+        out_regimes[reg_id] = {
+            "label": str(regimes[reg_id]["label"]),
+            "holdout_dates": list(regimes[reg_id]["holdout_dates"]),
+            "symbols": per_sym,
+        }
+
+    print(
+        f"[queue_rebate_frontier] Completed {len(target_regimes)} regimes x {len(symbols)} symbols in {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
+    return {
+        "queue_scales": list(q_scales),
+        "maker_fee_tiers_bps": list(fee_tiers),
+        "latency_ms": lat_ms,
+        "markout_horizon_ms": markout_h,
+        "regimes": out_regimes,
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+def _select_target_column(tgt_df: pl.DataFrame, preferred_h_ms: int, latency_ms: int) -> tuple[str, int]:
+    exact = f"mid_ret_L{latency_ms}_H{preferred_h_ms}"
+    if exact in tgt_df.columns:
+        return exact, preferred_h_ms
+    prefix = f"mid_ret_L{latency_ms}_H"
+    candidates: list[tuple[int, str]] = []
+    for col in tgt_df.columns:
+        if col.startswith(prefix):
+            try:
+                candidates.append((int(col[len(prefix) :]), col))
+            except ValueError:
+                continue
+    if not candidates:
+        raise ValueError(f"No mid_ret target columns found for latency L={latency_ms}ms")
+    candidates.sort()
+    chosen_h, chosen_col = min(candidates, key=lambda item: abs(item[0] - preferred_h_ms))
+    return chosen_col, chosen_h
+
+
+def run_study_f_dislocation_alpha(
+    cfg: Mapping[str, Any],
+    *,
+    raw_root: Path,
+    processed_root: Path,
+    regimes: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Study F: Two-Horizon Dislocation Alpha & Hybrid Taker-Entry / FIFO Passive-Unwind."""
+    f_cfg = cfg.get("study_f_dislocation_alpha")
+    if not isinstance(f_cfg, Mapping) or not bool(f_cfg.get("enabled", True)):
+        return None
+
+    t0 = time.perf_counter()
+    symbols = [str(s) for s in f_cfg.get("symbols", cfg["universe"]["symbols"]) if str(s) in cfg["universe"]["symbols"]]
+    modes_raw = [str(m) for m in f_cfg.get("modes", ["hysteresis_taker", "timed_taker", "timed_hybrid"])]
+    modes: list[ExecutionMode] = [cast(ExecutionMode, m) for m in modes_raw]
+    cand_thresholds = [float(v) for v in f_cfg.get("candidate_thresholds_bps", [2.5, 3.0, 3.5, 4.0, 4.5])]
+    min_dev_trades = int(f_cfg.get("min_dev_trades", 25))
+    cal_taker_fee = float(f_cfg.get("calibration_taker_fee_bps", 1.0))
+    taker_fees = [float(v) for v in f_cfg.get("taker_fee_tiers_bps", [0.5, 1.0, 1.7, 2.0])]
+    maker_fees = [float(v) for v in f_cfg.get("maker_fee_tiers_bps", [0.0, -0.2])]
+    lat_ms = int(f_cfg.get("latency_ms", 25))
+    cxl_lat_ms = int(f_cfg.get("cancel_latency_ms", 25))
+    max_hold_s = int(f_cfg.get("max_hold_s", 300))
+    cooldown_s = int(f_cfg.get("cooldown_s", 5))
+    max_passive_wait_ms = int(f_cfg.get("max_passive_wait_ms", 30_000))
+    order_notional = float(f_cfg.get("order_notional_usd", 10_000.0))
+    q_scale = float(f_cfg.get("queue_position_scale", 1.0))
+    cxl_frac = float(f_cfg.get("cancel_ahead_fraction", 0.5))
+    fast_alpha = float(f_cfg.get("fast_ridge_alpha", 500.0))
+    slow_alpha = float(f_cfg.get("slow_ridge_alpha", 10_000.0))
+    b_fast_hl = float(f_cfg.get("basis_fast_halflife_s", 300.0))
+    b_slow_hl = float(f_cfg.get("basis_slow_halflife_s", 1_800.0))
+    cross_delay_ms = int(f_cfg.get("cross_asset_delay_ms", 1_000))
+    purge_ms = int(f_cfg.get("purge_ms", 60_000))
+    embargo_ms = int(f_cfg.get("embargo_ms", 60_000))
+    boot_samples = int(cfg["inference"]["bootstrap_samples"])
+    seed = int(cfg["inference"]["random_seed"])
+    perp_market = str(cfg["universe"]["perp_market"])
+    ds_cfg = cfg["universe"]["datasets"]
+
+    n_trials_dsr = max(1, len(cand_thresholds) * len(modes) * len(taker_fees))
+
+    regimes_out: dict[str, Any] = {}
+    all_bh_cells: list[tuple[str, float]] = []
+    pooled_hourly_store: dict[tuple[str, float, float], list[tuple[int, float]]] = {}
+    pooled_daily_store: dict[tuple[str, float, float], dict[str, float]] = {}
+    pooled_trades_count: dict[tuple[str, float, float], int] = {}
+    pooled_passive_sum: dict[tuple[str, float, float], float] = {}
+    pooled_gross_sum: dict[tuple[str, float, float], float] = {}
+
+    for reg_id, rinfo in regimes.items():
+        dev_dates = [str(d) for d in rinfo["dev_dates"]]
+        ho_dates = [str(d) for d in rinfo["holdout_dates"]]
+        all_dates = dev_dates + ho_dates
+        dev_set = set(dev_dates)
+        ho_set = set(ho_dates)
+
+        feat_by_sym: dict[str, pl.DataFrame] = {}
+        tgt_by_sym: dict[str, pl.DataFrame] = {}
+        eq_by_sym: dict[str, ExecutableQuoteGrid] = {}
+        raw_by_sym_day: dict[str, dict[str, tuple[QuoteTickStream, TradeTickStream]]] = {}
+
+        for sym in symbols:
+            fdf, tdf = _load_symbol_frames(processed_root, sym, all_dates)
+            joined_f = fdf.sort("decision_time_ms")
+            joined_t = tdf.sort("decision_time_ms")
+            feat_by_sym[sym] = joined_f
+            tgt_by_sym[sym] = joined_t
+
+            raw_day_map: dict[str, tuple[QuoteTickStream, TradeTickStream]] = {}
+            q_parts: list[ExecutableQuoteGrid] = []
+            for d in all_dates:
+                q_path = _archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, d)
+                t_path = _archive_path(raw_root, perp_market, str(ds_cfg["perp_trades"]), sym, d)
+                q_stream = read_book_ticker(q_path)
+                t_stream = read_agg_trades(t_path)
+                raw_day_map[d] = (q_stream, t_stream)
+                day_ts = (
+                    joined_f.filter(pl.col("source_date") == d)["decision_time_ms"]
+                    .to_numpy()
+                    .astype(np.int64)
+                )
+                q_parts.append(extract_executable_quotes_at_latency(day_ts, q_stream, latency_ms=lat_ms))
+
+            raw_by_sym_day[sym] = raw_day_map
+            eq_by_sym[sym] = ExecutableQuoteGrid(
+                decision_time_ms=np.concatenate([p.decision_time_ms for p in q_parts]),
+                bid=np.concatenate([p.bid for p in q_parts]),
+                ask=np.concatenate([p.ask for p in q_parts]),
+                bid_qty=np.concatenate([p.bid_qty for p in q_parts]),
+                ask_qty=np.concatenate([p.ask_qty for p in q_parts]),
+                valid=np.concatenate([p.valid for p in q_parts]),
+            )
+
+        btc_ref = feat_by_sym.get("BTCUSDT")
+        fast_col, fast_h_ms = _select_target_column(tgt_by_sym[symbols[0]], 1000, lat_ms)
+        slow_col, slow_h_ms = _select_target_column(tgt_by_sym[symbols[0]], 60_000, lat_ms)
+
+        dev_data: dict[str, dict[str, Any]] = {}
+        ho_data: dict[str, dict[str, Any]] = {}
+        model_diagnostics: dict[str, dict[str, Any]] = {}
+
+        for sym in symbols:
+            fdf = feat_by_sym[sym]
+            tdf = tgt_by_sym[sym]
+            eq = eq_by_sym[sym]
+            ts_all = fdf["decision_time_ms"].to_numpy().astype(np.int64)
+            sd_all = [str(d) for d in fdf["source_date"].to_list()]
+            y_fast_all = tdf[fast_col].to_numpy().astype(np.float64)
+            y_slow_all = tdf[slow_col].to_numpy().astype(np.float64)
+
+            x_fast_all, x_slow_all = build_dislocation_feature_matrices(
+                fdf,
+                btc_reference_df=btc_ref if sym != "BTCUSDT" else None,
+                basis_fast_halflife_s=b_fast_hl,
+                basis_slow_halflife_s=b_slow_hl,
+                cross_asset_delay_ms=cross_delay_ms,
+            )
+
+            dev_idx = np.array([i for i, d in enumerate(sd_all) if d in dev_set], dtype=np.int64)
+            ho_idx = np.array([i for i, d in enumerate(sd_all) if d in ho_set], dtype=np.int64)
+            ho_start_ts = int(ts_all[ho_idx[0]])
+
+            min_tr_days = 2 if len(dev_dates) >= 3 else 1
+            eff_purge = purge_ms if int(ts_all[dev_idx[-1]] - ts_all[dev_idx[0]]) > 4 * purge_ms else min(purge_ms, 2_000)
+            dev_folds = make_dev_walkforward_folds(
+                [sd_all[int(i)] for i in dev_idx],
+                ts_all[dev_idx],
+                min_train_days=min_tr_days,
+                purge_ms=eff_purge,
+                embargo_ms=min(embargo_ms, eff_purge),
+            )
+            p1_dev_oof, p60_dev_oof = generate_walkforward_dual_predictions(
+                x_fast_all[dev_idx],
+                y_fast_all[dev_idx],
+                x_slow_all[dev_idx],
+                y_slow_all[dev_idx],
+                dev_folds,
+                fast_ridge_alpha=fast_alpha,
+                slow_ridge_alpha=slow_alpha,
+            )
+            oof_mask = np.isfinite(p1_dev_oof) & np.isfinite(p60_dev_oof)
+            oof_sub = dev_idx[oof_mask]
+            dev_data[sym] = {
+                "dates": [sd_all[int(i)] for i in oof_sub],
+                "ts": ts_all[oof_sub],
+                "p1": p1_dev_oof[oof_mask],
+                "p60": p60_dev_oof[oof_mask],
+                "eq": ExecutableQuoteGrid(
+                    decision_time_ms=eq.decision_time_ms[oof_sub],
+                    bid=eq.bid[oof_sub],
+                    ask=eq.ask[oof_sub],
+                    bid_qty=eq.bid_qty[oof_sub],
+                    ask_qty=eq.ask_qty[oof_sub],
+                    valid=eq.valid[oof_sub],
+                ),
+            }
+
+            purged_dev_mask = ts_all[dev_idx] < (ho_start_ts - eff_purge)
+            tr_idx = dev_idx[purged_dev_mask]
+            if len(tr_idx) < 40:
+                tr_idx = dev_idx
+            frozen_model = fit_dual_horizon_model(
+                x_fast_all[tr_idx],
+                y_fast_all[tr_idx],
+                x_slow_all[tr_idx],
+                y_slow_all[tr_idx],
+                fast_ridge_alpha=fast_alpha,
+                slow_ridge_alpha=slow_alpha,
+            )
+            p1_ho, p60_ho = frozen_model.predict(x_fast_all[ho_idx], x_slow_all[ho_idx])
+            ho_data[sym] = {
+                "dates": [sd_all[int(i)] for i in ho_idx],
+                "ts": ts_all[ho_idx],
+                "p1": p1_ho,
+                "p60": p60_ho,
+                "eq": ExecutableQuoteGrid(
+                    decision_time_ms=eq.decision_time_ms[ho_idx],
+                    bid=eq.bid[ho_idx],
+                    ask=eq.ask[ho_idx],
+                    bid_qty=eq.bid_qty[ho_idx],
+                    ask_qty=eq.ask_qty[ho_idx],
+                    valid=eq.valid[ho_idx],
+                ),
+            }
+
+            y60_ho = y_slow_all[ho_idx]
+            y1_ho = y_fast_all[ho_idx]
+            ok60 = np.isfinite(y60_ho) & np.isfinite(p60_ho)
+            ok1 = np.isfinite(y1_ho) & np.isfinite(p1_ho)
+            ss_tot60 = float(np.sum((y60_ho[ok60] - np.mean(y60_ho[ok60])) ** 2)) if int(np.sum(ok60)) > 2 else 0.0
+            r2_60 = (
+                1.0 - float(np.sum((y60_ho[ok60] - p60_ho[ok60]) ** 2)) / ss_tot60
+                if ss_tot60 > 1e-12
+                else 0.0
+            )
+            top_idx = np.argsort(np.abs(frozen_model.slow_coef))[::-1][:5]
+            model_diagnostics[sym] = {
+                "n_train_purged_dev": int(frozen_model.n_train_slow),
+                "holdout_fast_ic": _safe_pearson(p1_ho[ok1], y1_ho[ok1]) if int(np.sum(ok1)) > 2 else 0.0,
+                "holdout_slow_ic": _safe_pearson(p60_ho[ok60], y60_ho[ok60]) if int(np.sum(ok60)) > 2 else 0.0,
+                "holdout_slow_r2": float(r2_60),
+                "holdout_p60_std_bps": float(np.std(p60_ho[ok60])) if int(np.sum(ok60)) > 2 else 0.0,
+                "top_slow_drivers": [
+                    {"feature": frozen_model.slow_feature_names[int(j)], "coef": float(frozen_model.slow_coef[int(j)])}
+                    for j in top_idx
+                ],
+            }
+
+        dev_cal_candidates: dict[float, DislocationPortfolioResult] = {}
+        cal_mode: ExecutionMode = "timed_hybrid" if "timed_hybrid" in modes else modes[-1]
+        for thr in cand_thresholds:
+            sym_res: dict[str, DislocationBacktestResult] = {}
+            for sym in symbols:
+                tick, lot = _symbol_tick_lot(cfg, sym)
+                d_cfg = DislocationConfig(
+                    mode=cal_mode,
+                    enter_threshold_bps=thr,
+                    taker_fee_bps=cal_taker_fee,
+                    maker_fee_bps=0.0,
+                    latency_ms=lat_ms,
+                    cancel_latency_ms=cxl_lat_ms,
+                    max_hold_s=max_hold_s,
+                    cooldown_s=cooldown_s,
+                    max_passive_wait_ms=max_passive_wait_ms,
+                    order_notional=order_notional,
+                    tick_size=tick,
+                    lot_size=lot,
+                    queue_position_scale=q_scale,
+                    cancel_ahead_fraction=cxl_frac,
+                )
+                sym_res[sym] = simulate_dislocation_strategy(
+                    symbol=sym,
+                    session_dates=dev_data[sym]["dates"],
+                    decision_time_ms=dev_data[sym]["ts"],
+                    p1_bps=dev_data[sym]["p1"],
+                    p60_bps=dev_data[sym]["p60"],
+                    exec_quotes=dev_data[sym]["eq"],
+                    config=d_cfg,
+                    raw_ticks_by_day=raw_by_sym_day[sym] if cal_mode == "timed_hybrid" else None,
+                    n_trials_dsr=n_trials_dsr,
+                    bootstrap_n_boot=min(boot_samples, 500),
+                    bootstrap_seed=seed,
+                )
+            dev_cal_candidates[thr] = aggregate_dislocation_portfolio(
+                sym_res,
+                n_trials_dsr=n_trials_dsr,
+                bootstrap_n_boot=min(boot_samples, 500),
+                bootstrap_seed=seed,
+            )
+
+        eff_min_trades = min_dev_trades if len(dev_dates) >= 4 else 1
+        selected_thr, selected_dev_port = select_threshold_on_dev_portfolio(
+            dev_cal_candidates, min_trades=eff_min_trades
+        )
+
+        dev_ablation_out: dict[str, Any] = {}
+        for m_mode in modes:
+            base_sym_dev: dict[str, DislocationBacktestResult] = {}
+            for sym in symbols:
+                tick, lot = _symbol_tick_lot(cfg, sym)
+                d_cfg = DislocationConfig(
+                    mode=m_mode,
+                    enter_threshold_bps=selected_thr,
+                    taker_fee_bps=cal_taker_fee,
+                    maker_fee_bps=0.0,
+                    latency_ms=lat_ms,
+                    cancel_latency_ms=cxl_lat_ms,
+                    max_hold_s=max_hold_s,
+                    cooldown_s=cooldown_s,
+                    max_passive_wait_ms=max_passive_wait_ms,
+                    order_notional=order_notional,
+                    tick_size=tick,
+                    lot_size=lot,
+                    queue_position_scale=q_scale,
+                    cancel_ahead_fraction=cxl_frac,
+                )
+                base_sym_dev[sym] = simulate_dislocation_strategy(
+                    symbol=sym,
+                    session_dates=dev_data[sym]["dates"],
+                    decision_time_ms=dev_data[sym]["ts"],
+                    p1_bps=dev_data[sym]["p1"],
+                    p60_bps=dev_data[sym]["p60"],
+                    exec_quotes=dev_data[sym]["eq"],
+                    config=d_cfg,
+                    raw_ticks_by_day=raw_by_sym_day[sym] if m_mode == "timed_hybrid" else None,
+                    n_trials_dsr=n_trials_dsr,
+                    bootstrap_n_boot=min(boot_samples, 500),
+                    bootstrap_seed=seed,
+                )
+            dev_ablation_out[m_mode] = {}
+            for t_fee in taker_fees:
+                m_list = maker_fees if m_mode == "timed_hybrid" else [0.0]
+                for mk_fee in m_list:
+                    fkey = f"taker_{t_fee:.1f}_maker_{mk_fee:+.1f}"
+                    repriced = {
+                        sym: reprice_dislocation_result(
+                            res,
+                            taker_fee_bps=t_fee,
+                            maker_fee_bps=mk_fee,
+                            n_trials_dsr=n_trials_dsr,
+                            bootstrap_n_boot=min(boot_samples, 500),
+                            bootstrap_seed=seed,
+                        )
+                        for sym, res in base_sym_dev.items()
+                    }
+                    dev_dict = aggregate_dislocation_portfolio(
+                        repriced,
+                        n_trials_dsr=n_trials_dsr,
+                        bootstrap_n_boot=min(boot_samples, 500),
+                        bootstrap_seed=seed,
+                    ).to_dict()
+                    dev_dict.pop("hourly_epochs", None)
+                    dev_dict.pop("hourly_pnl_bps", None)
+                    dev_ablation_out[m_mode][fkey] = dev_dict
+
+        holdout_modes_out: dict[str, Any] = {}
+        for m_mode in modes:
+            base_sym_ho: dict[str, DislocationBacktestResult] = {}
+            for sym in symbols:
+                tick, lot = _symbol_tick_lot(cfg, sym)
+                d_cfg = DislocationConfig(
+                    mode=m_mode,
+                    enter_threshold_bps=selected_thr,
+                    taker_fee_bps=cal_taker_fee,
+                    maker_fee_bps=0.0,
+                    latency_ms=lat_ms,
+                    cancel_latency_ms=cxl_lat_ms,
+                    max_hold_s=max_hold_s,
+                    cooldown_s=cooldown_s,
+                    max_passive_wait_ms=max_passive_wait_ms,
+                    order_notional=order_notional,
+                    tick_size=tick,
+                    lot_size=lot,
+                    queue_position_scale=q_scale,
+                    cancel_ahead_fraction=cxl_frac,
+                )
+                base_sym_ho[sym] = simulate_dislocation_strategy(
+                    symbol=sym,
+                    session_dates=ho_data[sym]["dates"],
+                    decision_time_ms=ho_data[sym]["ts"],
+                    p1_bps=ho_data[sym]["p1"],
+                    p60_bps=ho_data[sym]["p60"],
+                    exec_quotes=ho_data[sym]["eq"],
+                    config=d_cfg,
+                    raw_ticks_by_day=raw_by_sym_day[sym] if m_mode == "timed_hybrid" else None,
+                    n_trials_dsr=n_trials_dsr,
+                    bootstrap_n_boot=boot_samples,
+                    bootstrap_seed=seed,
+                )
+
+            holdout_modes_out[m_mode] = {}
+            m_list = maker_fees if m_mode == "timed_hybrid" else [0.0]
+            for t_fee in taker_fees:
+                for mk_fee in m_list:
+                    fkey = f"taker_{t_fee:.1f}_maker_{mk_fee:+.1f}"
+                    repriced = {
+                        sym: reprice_dislocation_result(
+                            res,
+                            taker_fee_bps=t_fee,
+                            maker_fee_bps=mk_fee,
+                            n_trials_dsr=n_trials_dsr,
+                            bootstrap_n_boot=boot_samples,
+                            bootstrap_seed=seed,
+                        )
+                        for sym, res in base_sym_ho.items()
+                    }
+                    port = aggregate_dislocation_portfolio(
+                        repriced,
+                        n_trials_dsr=n_trials_dsr,
+                        bootstrap_n_boot=boot_samples,
+                        bootstrap_seed=seed,
+                    )
+                    holdout_modes_out[m_mode][fkey] = port.to_dict()
+                    all_bh_cells.append((f"{reg_id}:{m_mode}:{fkey}", float(port.hourly_hac.p_one_sided)))
+
+                    pkey = (m_mode, t_fee, mk_fee)
+                    pooled_hourly_store.setdefault(pkey, []).extend(
+                        zip(port.hourly_epochs, port.hourly_pnl_bps, strict=True)
+                    )
+                    pooled_daily_store.setdefault(pkey, {}).update(port.daily_pnl_bps)
+                    pooled_trades_count[pkey] = pooled_trades_count.get(pkey, 0) + port.total_trades
+                    pooled_passive_sum[pkey] = (
+                        pooled_passive_sum.get(pkey, 0.0) + port.mean_passive_exit_fraction * port.total_trades
+                    )
+                    pooled_gross_sum[pkey] = pooled_gross_sum.get(pkey, 0.0) + port.portfolio_gross_bps
+
+        regimes_out[reg_id] = {
+            "label": str(rinfo["label"]),
+            "dev_dates": dev_dates,
+            "holdout_dates": ho_dates,
+            "selected_threshold_bps": float(selected_thr),
+            "dev_calibration_grid": {
+                f"{thr:.1f}": {
+                    "portfolio_net_bps": float(res.portfolio_net_bps),
+                    "total_trades": int(res.total_trades),
+                    "hac_t": float(res.hourly_hac.t_stat),
+                    "hac_p": float(res.hourly_hac.p_one_sided),
+                    "annualized_sharpe": float(res.annualized_sharpe),
+                }
+                for thr, res in sorted(dev_cal_candidates.items())
+            },
+            "dev_selected_summary": {
+                "threshold_bps": float(selected_thr),
+                "portfolio_net_bps": float(selected_dev_port.portfolio_net_bps),
+                "total_trades": int(selected_dev_port.total_trades),
+                "hac_t": float(selected_dev_port.hourly_hac.t_stat),
+            },
+            "model_diagnostics": model_diagnostics,
+            "dev_ablation": dev_ablation_out,
+            "holdout_modes": holdout_modes_out,
+        }
+        hyb_1bp = holdout_modes_out.get("timed_hybrid", {}).get("taker_1.0_maker_+0.0", {})
+        hyb_2bp = holdout_modes_out.get("timed_hybrid", {}).get("taker_2.0_maker_+0.0", {})
+        print(
+            f"[study_f:{reg_id}] dev_thr={selected_thr:.1f}bp | "
+            f"holdout timed_hybrid 1.0bp/0.0bp: {float(hyb_1bp.get('portfolio_net_bps', 0.0)):+.1f}bp "
+            f"(trades={hyb_1bp.get('total_trades', 0)}, t={float(hyb_1bp.get('hourly_hac', {}).get('t_stat', 0.0)):+.2f}) | "
+            f"2.0bp/0.0bp: {float(hyb_2bp.get('portfolio_net_bps', 0.0)):+.1f}bp",
+            flush=True,
+        )
+
+    pooled_out: dict[str, Any] = {}
+    pooled_bh_cells: list[tuple[str, float]] = []
+    for (p_mode, t_fee, mk_fee), ep_vals in sorted(pooled_hourly_store.items()):
+        ep_vals_sorted = sorted(ep_vals, key=lambda item: item[0])
+        hr_arr = np.asarray([v for _, v in ep_vals_sorted], dtype=np.float64)
+        hac = newey_west_hac(hr_arr) if len(hr_arr) >= 4 else None
+        boot = (
+            stationary_bootstrap_ci(
+                hr_arr,
+                expected_block_size=6.0,
+                samples=boot_samples,
+                seed=seed,
+                annualization_factor=math.sqrt(8_760.0),
+            )
+            if len(hr_arr) >= 4
+            else None
+        )
+        std_hr = float(np.std(hr_arr, ddof=1)) if len(hr_arr) >= 2 else 0.0
+        ann_sr = float(np.mean(hr_arr) / std_hr * math.sqrt(8_760.0)) if std_hr > 1e-12 else 0.0
+        sr_obs = float(np.mean(hr_arr) / std_hr) if std_hr > 1e-12 else 0.0
+        if len(hr_arr) >= 4 and std_hr > 1e-12:
+            centered = hr_arr - float(np.mean(hr_arr))
+            var_c = float(np.mean(centered * centered))
+            s_c = math.sqrt(var_c) if var_c > 1e-24 else 1.0
+            skew = float(np.mean((centered / s_c) ** 3))
+            ex_kurt = float(np.mean((centered / s_c) ** 4) - 3.0)
+            dsr_v = float(
+                deflated_sharpe_ratio(
+                    observed_sharpe=sr_obs,
+                    n_obs=len(hr_arr),
+                    n_trials=n_trials_dsr,
+                    skewness=skew,
+                    excess_kurtosis=ex_kurt,
+                ).dsr
+            )
+        else:
+            dsr_v = 0.0
+        eq_curve = np.cumsum(hr_arr)
+        peak = np.maximum.accumulate(np.insert(eq_curve, 0, 0.0))[1:] if len(eq_curve) > 0 else np.zeros(0)
+        max_dd = float(np.max(peak - eq_curve)) if len(eq_curve) > 0 else 0.0
+        n_tr = pooled_trades_count[(p_mode, t_fee, mk_fee)]
+        mean_pas = pooled_passive_sum[(p_mode, t_fee, mk_fee)] / n_tr if n_tr > 0 else 0.0
+        daily_map = pooled_daily_store[(p_mode, t_fee, mk_fee)]
+        fkey = f"taker_{t_fee:.1f}_maker_{mk_fee:+.1f}"
+        p_one = float(hac.p_one_sided) if hac is not None else 1.0
+        pooled_bh_cells.append((f"pooled:{p_mode}:{fkey}", p_one))
+        pooled_out.setdefault(p_mode, {})[fkey] = {
+            "total_trades": int(n_tr),
+            "mean_passive_exit_fraction": float(mean_pas),
+            "portfolio_gross_bps": float(pooled_gross_sum[(p_mode, t_fee, mk_fee)]),
+            "portfolio_net_bps": float(np.sum(hr_arr)),
+            "max_drawdown_bps": float(max_dd),
+            "annualized_sharpe": float(ann_sr),
+            "deflated_sharpe": float(dsr_v),
+            "hourly_hac": {
+                "mean_bps": float(hac.mean) if hac is not None else 0.0,
+                "se_bps": float(hac.se) if hac is not None else 0.0,
+                "t_stat": float(hac.t_stat) if hac is not None else 0.0,
+                "p_one_sided": p_one,
+                "lags": int(hac.lags) if hac is not None else 0,
+                "n_obs": int(len(hr_arr)),
+            },
+            "hourly_bootstrap": {
+                "mean_bps": float(boot.mean) if boot is not None else 0.0,
+                "ci_low_bps": float(boot.mean_ci_low) if boot is not None else 0.0,
+                "ci_high_bps": float(boot.mean_ci_high) if boot is not None else 0.0,
+                "p_one_sided": float(boot.p_one_sided) if boot is not None else 1.0,
+            },
+            "daily_pnl_bps": {k: float(v) for k, v in sorted(daily_map.items())},
+            "positive_days": int(sum(1 for v in daily_map.values() if v > 0.0)),
+            "total_days": int(len(daily_map)),
+            "hourly_epochs": [int(ep) for ep, _ in ep_vals_sorted],
+            "hourly_pnl_bps": [float(v) for _, v in ep_vals_sorted],
+        }
+
+    bh_per_regime = apply_study_f_bh_fdr(all_bh_cells, alpha=0.05)
+    bh_pooled = apply_study_f_bh_fdr(pooled_bh_cells, alpha=0.05)
+
+    return {
+        "symbols": symbols,
+        "modes": list(modes),
+        "fast_horizon_ms": int(fast_h_ms),
+        "slow_horizon_ms": int(slow_h_ms),
+        "latency_ms": lat_ms,
+        "cancel_latency_ms": cxl_lat_ms,
+        "order_notional_usd": order_notional,
+        "queue_position_scale": q_scale,
+        "candidate_thresholds_bps": cand_thresholds,
+        "calibration_taker_fee_bps": cal_taker_fee,
+        "taker_fee_tiers_bps": taker_fees,
+        "maker_fee_tiers_bps": maker_fees,
+        "n_trials_dsr": n_trials_dsr,
+        "regimes": regimes_out,
+        "pooled_holdout": pooled_out,
+        "bh_fdr_per_regime": {
+            "alpha": 0.05,
+            "n_tested": len(all_bh_cells),
+            "n_rejected": sum(1 for item in bh_per_regime.values() if bool(item["rejected"])),
+            "cells": bh_per_regime,
+        },
+        "bh_fdr_pooled": {
+            "alpha": 0.05,
+            "n_tested": len(pooled_bh_cells),
+            "n_rejected": sum(1 for item in bh_pooled.values() if bool(item["rejected"])),
+            "cells": bh_pooled,
+        },
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
 def _configure_matplotlib() -> None:
     plt.rcParams.update(
         {
@@ -3265,6 +3994,143 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         plt.close(fig)
         generated.append(p8.name)
 
+    # -------------------------------------------------------------------------
+    # Figure 9: Study F — Two-Horizon Dislocation Alpha, Hybrid FIFO Unwind & MM Profitability Boundary
+    # -------------------------------------------------------------------------
+    sf = summary.get("study_f_dislocation_alpha")
+    qr_front = (summary.get("study_b2_mm_frontier") or {}).get("queue_rebate_frontier")
+    if isinstance(sf, Mapping) and sf.get("pooled_holdout"):
+        pooled_f = sf["pooled_holdout"]
+        bh_p = (sf.get("bh_fdr_pooled") or {}).get("cells", {})
+        taker_fees_f = [float(f) for f in sf.get("taker_fee_tiers_bps", [0.5, 1.0, 1.7, 2.0])]
+
+        has_qr = isinstance(qr_front, Mapping) and bool(qr_front.get("regimes"))
+        n_cols = 3 if has_qr else 2
+        fig, axes = plt.subplots(1, n_cols, figsize=(17.2 if has_qr else 13.2, 5.5), constrained_layout=True)
+        ax1, ax2 = axes[0], axes[1]
+
+        x_idx = np.arange(len(taker_fees_f))
+        series_defs = [
+            ("hysteresis_taker", 0.0, "Hysteresis 60s Pure Taker (2c)", PALETTE["amber"], "s", "--"),
+            ("timed_taker", 0.0, "+1s Timing Gate Pure Taker (2c)", PALETTE["indigo"], "o", "-"),
+            ("timed_hybrid", 0.0, "+FIFO Passive Unwind (0.0bp maker)", PALETTE["teal"], "D", "-"),
+            ("timed_hybrid", -0.2, "+FIFO Passive Unwind (-0.2bp rebate)", PALETTE["navy"], "^", "-"),
+        ]
+        all_y_a: list[float] = [0.0]
+        for m_key, mk_f, lbl, col, mk, ls in series_defs:
+            m_map = pooled_f.get(m_key, {})
+            ys_f: list[float] = []
+            rej_list: list[bool] = []
+            valid_line = True
+            for tf in taker_fees_f:
+                fkey = f"taker_{tf:.1f}_maker_{mk_f:+.1f}"
+                if fkey not in m_map:
+                    valid_line = False
+                    break
+                ys_f.append(float(m_map[fkey]["portfolio_net_bps"]))
+                rej_list.append(bool(bh_p.get(f"pooled:{m_key}:{fkey}", {}).get("rejected", False)))
+            if not valid_line:
+                continue
+            all_y_a.extend(ys_f)
+            ax1.plot(x_idx, ys_f, marker=mk, linestyle=ls, linewidth=2.2, markersize=6.5, color=col, label=lbl)
+            for xi, yv, rej in zip(x_idx, ys_f, rej_list, strict=True):
+                if rej and yv > 0.0:
+                    ax1.scatter([xi], [yv], s=115, facecolors="none", edgecolors=col, linewidths=1.5, zorder=5)
+
+        ax1.axhline(0.0, color=PALETTE["crimson"], linestyle=":", linewidth=1.4, label="Breakeven (0 bps; Study A 5s = 0/48)")
+        ax1.set_xticks(x_idx)
+        ax1.set_xticklabels([f"{tf:.1f} bp" for tf in taker_fees_f])
+        y_lo_a, y_hi_a = min(all_y_a), max(all_y_a)
+        pad_a = max(15.0, 0.18 * (y_hi_a - y_lo_a))
+        ax1.set_ylim(y_lo_a - pad_a, y_hi_a + pad_a * 1.45)
+        ax1.set_xlabel("One-Way Taker Fee Tier (bps)")
+        ax1.set_ylabel("Pooled 6-Day Holdout Net Return (bps)")
+        ax1.set_title("A. Monotonic Ablation (Rings = BH-FDR Pass)", fontsize=10.5)
+        ax1.legend(loc="upper right", fontsize=7.6)
+
+        eq_curves = [
+            ("hysteresis_taker", 1.0, 0.0, "Hysteresis Taker (1.0bp)", PALETTE["amber"], "--"),
+            ("timed_taker", 1.0, 0.0, "+1s Timed Taker (1.0bp)", PALETTE["indigo"], "-."),
+            ("timed_hybrid", 1.0, 0.0, "Timed Hybrid (1.0bp / 0.0bp)", PALETTE["teal"], "-"),
+            ("timed_hybrid", 2.0, 0.0, "Timed Hybrid (2.0bp / 0.0bp)", PALETTE["navy"], "-"),
+        ]
+        vol_reg = (sf.get("regimes") or {}).get("volatile_2024q1", {})
+        vol_h_count = 0
+        if vol_reg:
+            vh_sample = (vol_reg.get("holdout_modes") or {}).get("timed_hybrid", {}).get("taker_1.0_maker_+0.0", {})
+            vol_h_count = len(vh_sample.get("hourly_pnl_bps", []))
+        for m_key, tf, mk_f, lbl, col, ls in eq_curves:
+            fkey = f"taker_{tf:.1f}_maker_{mk_f:+.1f}"
+            cell = pooled_f.get(m_key, {}).get(fkey)
+            if not cell or not cell.get("hourly_pnl_bps"):
+                continue
+            hr_vals = np.asarray(cell["hourly_pnl_bps"], dtype=np.float64)
+            cum = np.cumsum(hr_vals)
+            hrs = np.arange(1, len(cum) + 1)
+            t_val = float(cell["hourly_hac"]["t_stat"])
+            ax2.plot(hrs, cum, linestyle=ls, linewidth=2.0, color=col, label=f"{lbl} ({cum[-1]:+.0f}bp, t={t_val:+.2f})")
+
+        if 0 < vol_h_count < 200:
+            ax2.axvline(vol_h_count, color="#64748B", linestyle=":", linewidth=1.2)
+            ax2.text(
+                vol_h_count + 2.0,
+                0.08,
+                "Volatile → Calm\nHoldout",
+                transform=ax2.get_xaxis_transform(),
+                va="bottom",
+                fontsize=7.8,
+                color="#475569",
+                bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.9},
+            )
+        ax2.axhline(0.0, color="#64748B", linewidth=0.9, alpha=0.7)
+        ax2.set_xlabel("Untouched Holdout Elapsed Hours (6 Full 24h UTC Days)")
+        ax2.set_ylabel("Cumulative Equal-Weight Portfolio Return (bps)")
+        ax2.set_title("B. Untouched Holdout Equity (L=25ms)", fontsize=10.5)
+        ax2.legend(loc="upper left", fontsize=7.6)
+
+        if has_qr:
+            assert isinstance(qr_front, Mapping)
+            ax3 = axes[2]
+            qr_regs = qr_front["regimes"]
+            pick_reg = "calm_2023q3" if "calm_2023q3" in qr_regs else next(iter(qr_regs.keys()))
+            pick_sym = "BTCUSDT" if "BTCUSDT" in qr_regs[pick_reg]["symbols"] else next(iter(qr_regs[pick_reg]["symbols"].keys()))
+            sym_fr = qr_regs[pick_reg]["symbols"][pick_sym]
+            q_scales_f = [float(q) for q in qr_front["queue_scales"]]
+            m_fees_f = [float(f) for f in qr_front["maker_fee_tiers_bps"]]
+            mat = np.zeros((len(q_scales_f), len(m_fees_f)), dtype=np.float64)
+            be_list: list[float] = []
+            for ri, pt in enumerate(sym_fr["points"]):
+                be_list.append(float(pt["breakeven_maker_fee_bps"]))
+                for ci, mf in enumerate(m_fees_f):
+                    mat[ri, ci] = float(pt["net_pnl_bps_by_fee"].get(f"{mf:+.1f}", 0.0))
+            vmax = max(0.35, float(np.max(np.abs(mat))))
+            im = ax3.imshow(mat, cmap="RdYlGn", vmin=-vmax, vmax=vmax, aspect="auto")
+            ax3.set_xticks(np.arange(len(m_fees_f)))
+            ax3.set_xticklabels([f"{f:+.1f}" for f in m_fees_f], fontsize=8.0)
+            ax3.set_yticks(np.arange(len(q_scales_f)))
+            ax3.set_yticklabels([f"q={q:.2f}\n(BE {be:+.2f})" for q, be in zip(q_scales_f, be_list, strict=True)], fontsize=7.8)
+            for ri in range(len(q_scales_f)):
+                for ci in range(len(m_fees_f)):
+                    val = mat[ri, ci]
+                    txt_col = "#0F172A" if abs(val) < 0.65 * vmax else "white"
+                    ax3.text(ci, ri, f"{val:+.2f}", ha="center", va="center", fontsize=7.8, fontweight="bold", color=txt_col)
+            cbar = fig.colorbar(im, ax=ax3, fraction=0.046, pad=0.04)
+            cbar.set_label("Net PnL (bps / turnover)", fontsize=8.0)
+            ax3.set_xlabel("Maker Fee / Rebate Tier (bps)")
+            reg_short = qr_regs[pick_reg]["label"].split(" (")[0].replace(" Range-Bound Regime", "")
+            ax3.set_title(f"C. Passive MM Breakeven ({pick_sym}, {reg_short})", fontsize=10.5)
+
+        fig.suptitle(
+            "Study F: Overcoming the Taker Fee Wall — Two-Horizon Dislocation Alpha, FIFO Passive Unwind & MM Queue Boundary\n"
+            "Dev-Calibrated Thresholds | Exact L=25ms Raw Ticks | Untouched Holdout Across Volatile (Mar 2024) + Calm (Aug 2023)",
+            fontsize=11.4,
+            fontweight="bold",
+        )
+        p9 = figures_dir / "dislocation_alpha_hybrid.png"
+        fig.savefig(p9)
+        plt.close(fig)
+        generated.append(p9.name)
+
     return generated
 
 
@@ -3398,6 +4264,9 @@ def run_study_from_config(
         holdout_dates=primary_holdout,
         workers=workers,
     )
+    qr_frontier = run_queue_rebate_frontier(cfg, raw_root=raw_root, regimes=regimes, workers=workers)
+    if study_b2 is not None and qr_frontier is not None:
+        study_b2["queue_rebate_frontier"] = qr_frontier
 
     # 4. Study D: Real multi-level exchange L2 study wired through C++17 engine.
     study_d = run_study_d_real_l2(
@@ -3434,6 +4303,14 @@ def run_study_from_config(
         )
         if study_e_calm is not None:
             multi_regime_out["calm_2023q3"]["study_e_portfolio_mm"] = study_e_calm
+
+    # 5b. Study F: Two-Horizon Dislocation Alpha & Hybrid Taker-Entry / FIFO Passive-Unwind.
+    study_f = run_study_f_dislocation_alpha(
+        cfg,
+        raw_root=raw_root,
+        processed_root=processed_root,
+        regimes=regimes,
+    )
 
     # 6. C++17 L2 Engine Benchmark.
     cpp_cfg = cfg["cpp_benchmark"]
@@ -3480,6 +4357,7 @@ def run_study_from_config(
             "study_c_cross_asset": primary_study_c,
             "study_d_real_l2": study_d,
             "study_e_portfolio_mm": study_e,
+            "study_f_dislocation_alpha": study_f,
             "multi_regime": {
                 "primary_regime": primary_regime_id,
                 "regimes": multi_regime_out,
@@ -3509,6 +4387,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-download", action="store_true", help="Fail if any archive is missing from local cache.")
     parser.add_argument("--recompute-features", action="store_true", help="Ignore cached feature/target parquets.")
     parser.add_argument("--figures-only", action="store_true", help="Regenerate figures from existing summary JSON.")
+    parser.add_argument(
+        "--update-study-f",
+        action="store_true",
+        help="Run Study F & passive MM queue-rebate frontier, merge into existing summary JSON, and regenerate figures.",
+    )
     parser.add_argument("--workers", type=int, default=3, help="Parallel worker processes for heavy holdout day sweeps.")
     parser.add_argument("--output-summary", type=Path, default=None, help="Override summary JSON destination.")
     parser.add_argument("--figures-dir", type=Path, default=None, help="Override figures output directory.")
@@ -3521,6 +4404,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         figs = generate_all_figures(summary, figs_path)
         print(f"[figures-only] Regenerated {figs} in {figs_path}")
+        return 0
+
+    if args.update_study_f:
+        cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        summary_path = args.output_summary or _resolve_path(cfg["paths"]["summary_json"], REPO_ROOT)
+        figs_path = args.figures_dir or _resolve_path(cfg["paths"]["figures_dir"], REPO_ROOT)
+        raw_root = _resolve_path(cfg["paths"]["raw_data_dir"], REPO_ROOT)
+        processed_root = _resolve_path(cfg["paths"]["processed_data_dir"], REPO_ROOT)
+        mode = "fast" if args.fast else "full"
+        regimes = _extract_regimes(cfg, mode)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        qr_frontier = run_queue_rebate_frontier(cfg, raw_root=raw_root, regimes=regimes, workers=max(1, int(args.workers)))
+        if qr_frontier is not None and isinstance(summary.get("study_b2_mm_frontier"), dict):
+            summary["study_b2_mm_frontier"]["queue_rebate_frontier"] = _sanitize_json(qr_frontier)
+        study_f = run_study_f_dislocation_alpha(
+            cfg,
+            raw_root=raw_root,
+            processed_root=processed_root,
+            regimes=regimes,
+        )
+        summary["study_f_dislocation_alpha"] = _sanitize_json(study_f)
+        summary["metadata"]["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        figs = generate_all_figures(summary, figs_path)
+        summary["metadata"]["figures"] = figs
+        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        print(f"[update-study-f] Updated {summary_path} ({summary_path.stat().st_size / 1024:.1f} KB); figures={figs}")
         return 0
 
     run_study_from_config(
