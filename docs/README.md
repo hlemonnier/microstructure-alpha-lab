@@ -1,20 +1,28 @@
 # Documentation Index
 
-This directory contains the research documentation and generated empirical summaries for **Microstructure Alpha Lab**.
+This directory contains the empirical research report, machine-readable study summaries, and publication figures for **Microstructure Alpha Lab**.
 
 ## Core Guides
 
-- [Project Overview & Quickstart](../README.md): research thesis, key empirical findings, architecture, and CLI commands.
-- [Market Data Guide](../data/README.md): Binance Vision archive schemas, SHA-256 checksum verification, and local cache layout (`data/` is gitignored).
+- [Project Overview & Quickstart](../README.md): research thesis, Mermaid system architecture, headline empirical results, and 10-subcommand `lob-forge` CLI.
+- [Market Data Guide](../data/README.md): Binance Vision L1 and Bybit/Tardis L2 archive schemas, SHA-256 verification, and local cache layout (`data/` is gitignored).
 - [Contributing & Verification Guide](../CONTRIBUTING.md): local environment setup, C++17 build, static analysis, and repository hygiene checks.
 
 ## Research Artifacts
 
 The reproducible study runner (`scripts/run_market_study.py`, configured by `configs/study.yaml`) writes verified empirical outputs to this directory:
 
-- [Empirical Research Report](research_report.md): 10-day real-market Binance Vision study covering signal horizon and latency decay, taker execution economics, FIFO passive market-making adverse selection, cross-asset lead-lag attribution, and C++17 L2 replay benchmarks.
-- [Study Summary JSON](study_summary.json): compact machine-readable summary of verified study metrics and 90 SHA-256 input archive checksums.
-- Publication figures: [Horizon & Latency Decay](figures/horizon_latency_decay.png), [Passive Market-Making & Adverse Selection](figures/maker_adverse_selection.png), [Cross-Asset & Regime Attribution](figures/cross_asset_regime_attribution.png), and [C++17 L2 Replay Benchmark](figures/cpp_replay_benchmark.png).
+- [Empirical Research Report](research_report.md): 20-day multi-regime Binance Vision study (`2024-03-21..30` volatile + `2023-08-03..12` calm) + real 500-level Bybit L2 C++17 study covering signal decay, delayed-release Online RLS vs Batch Ridge, FIFO passive MM & queue-preserving Pareto frontiers, cross-asset lead-lag, synchronized multi-asset beta-neutral portfolio MM, and C++17 replay benchmarks.
+- [Study Summary JSON](study_summary.json): compact machine-readable summary of verified Phase-2 metrics and `180` Binance Vision + `4` Bybit L2 SHA-256 archive checksums.
+- Publication figures (`300 DPI`):
+  - [Horizon & Latency Decay](figures/horizon_latency_decay.png)
+  - [Multi-Regime Robustness & Causal Online RLS](figures/multi_regime_rls.png)
+  - [Passive FIFO Market-Making & Adverse Selection](figures/maker_adverse_selection.png)
+  - [Event-Driven Alpha, Queue Hysteresis & MM Pareto Frontier](figures/mm_latency_pareto.png)
+  - [Cross-Asset Lead-Lag & Regime Attribution](figures/cross_asset_regime_attribution.png)
+  - [Real 500-Level Exchange L2 Multi-Level OFI Study (C++17)](figures/real_l2_multilevel_ofi.png)
+  - [Multi-Asset Beta-Neutral Portfolio MM & BTC Hedging](figures/portfolio_mm_hedging.png)
+  - [C++17 Integer-Tick Atomic L2 Engine Benchmark](figures/cpp_replay_benchmark.png)
 
 ## Archived Exploratory History
 
