@@ -2,12 +2,38 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
+
+EVENT_ALPHA_FEATURE_NAMES: tuple[str, ...] = (
+    "top_imbalance",
+    "microprice_dev_bps",
+    "ofi_200ms",
+    "ofi_1s",
+    "tfi_200ms",
+    "tfi_1s",
+    "signed_trade_ratio_200ms",
+    "ret_200ms_bps",
+)
+
+# Zero-fit causal directional heuristic prior (used only when no fitted weights are supplied).
+_DEFAULT_EVENT_ALPHA_WEIGHTS: tuple[float, ...] = (
+    0.20,  # top_imbalance
+    0.50,  # microprice_dev_bps
+    0.15,  # ofi_200ms
+    0.05,  # ofi_1s
+    0.15,  # tfi_200ms
+    0.05,  # tfi_1s
+    0.20,  # signed_trade_ratio_200ms
+    0.05,  # ret_200ms_bps
+)
+
+EventOfiTransform = Literal["signed_log", "rolling_mean_depth"]
 
 
 @dataclass(frozen=True)
@@ -115,7 +141,7 @@ class PreparedTickStream:
 
 @dataclass(frozen=True)
 class MarketMakerConfig:
-    strategy: str = "alpha_skew_mm"  # "naive_mm" | "inventory_mm" | "alpha_skew_mm"
+    strategy: str = "alpha_skew_mm"  # "naive_mm" | "inventory_mm" | "alpha_skew_mm" | "queue_preserve_mm"
     quote_notional: float = 1_000.0
     max_inventory_notional: float = 10_000.0
     tick_size: float = 0.1
@@ -140,6 +166,11 @@ class MarketMakerConfig:
     flatten_at_end: bool = True
     periods_per_year: float = 365.0
     coalesce_same_price: bool = True
+    queue_preserve_fraction: float = 0.35
+    hysteresis_override_bps: float = 0.75
+    passive_offset_ticks: int = 0
+    vol_spread_mult: float = 0.0
+    min_spread_bps: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -197,6 +228,7 @@ class MarketMakerResult:
     initial_capital: float = 50_000.0
     session_duration_ms: int = 0
     fill_records: MarketMakerFillArrays | None = None
+    hysteresis_holds: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +242,7 @@ class MarketMakerResult:
             "cancels_sent": self.cancels_sent,
             "adverse_cancels_sent": self.adverse_cancels_sent,
             "fills_during_cancel_flight": self.fills_during_cancel_flight,
+            "hysteresis_holds": self.hysteresis_holds,
             "fill_rate": self.fill_rate,
             "turnover_notional": self.turnover_notional,
             "gross_spread_captured_bps": self.gross_spread_captured_bps,
@@ -263,8 +296,8 @@ def validate_tick_stream(stream: RawTickStream) -> None:
 
 
 def validate_config(config: MarketMakerConfig) -> None:
-    if config.strategy not in {"naive_mm", "inventory_mm", "alpha_skew_mm"}:
-        raise ValueError("strategy must be 'naive_mm', 'inventory_mm', or 'alpha_skew_mm'")
+    if config.strategy not in {"naive_mm", "inventory_mm", "alpha_skew_mm", "queue_preserve_mm"}:
+        raise ValueError("strategy must be 'naive_mm', 'inventory_mm', 'alpha_skew_mm', or 'queue_preserve_mm'")
     finite_positive = (
         config.quote_notional,
         config.max_inventory_notional,
@@ -282,17 +315,33 @@ def validate_config(config: MarketMakerConfig) -> None:
         config.base_half_spread_bps,
         config.alpha_skew_weight,
         config.alpha_cancel_threshold_bps,
+        config.hysteresis_override_bps,
+        config.vol_spread_mult,
+        config.min_spread_bps,
     )
     if not all(math.isfinite(v) and v >= 0.0 for v in finite_nonneg):
-        raise ValueError("skew, spread, threshold, and taker_fee_bps parameters must be finite and non-negative")
+        raise ValueError("skew, spread, threshold, hysteresis, and taker_fee_bps parameters must be finite non-negative")
     if not math.isfinite(config.maker_fee_bps):
         raise ValueError("maker_fee_bps must be finite")
-    if min(config.order_latency_ms, config.cancel_latency_ms, config.quote_refresh_ms, config.alpha_backoff_ticks) < 0:
-        raise ValueError("latency, quote_refresh_ms, and alpha_backoff_ticks must be non-negative")
+    if (
+        min(
+            config.order_latency_ms,
+            config.cancel_latency_ms,
+            config.quote_refresh_ms,
+            config.alpha_backoff_ticks,
+            config.passive_offset_ticks,
+        )
+        < 0
+    ):
+        raise ValueError(
+            "latency, quote_refresh_ms, alpha_backoff_ticks, and passive_offset_ticks must be non-negative"
+        )
     if not math.isfinite(config.queue_position_scale) or not 0.0 <= config.queue_position_scale <= 1.0:
         raise ValueError("queue_position_scale must be finite and in [0, 1]")
     if not math.isfinite(config.cancel_ahead_fraction) or not 0.0 <= config.cancel_ahead_fraction <= 1.0:
         raise ValueError("cancel_ahead_fraction must be finite and in [0, 1]")
+    if not math.isfinite(config.queue_preserve_fraction) or not 0.0 <= config.queue_preserve_fraction <= 1.0:
+        raise ValueError("queue_preserve_fraction must be finite and in [0, 1]")
     if any(h <= 0 for h in config.markout_horizons_ms):
         raise ValueError("markout_horizons_ms must contain positive integers")
 
@@ -302,6 +351,7 @@ def prepare_tick_stream(
     signals: AlphaSignalStream | None = None,
     *,
     coalesce_same_price: bool = True,
+    extra_signal_ts_ms: Sequence[NDArray[np.int64]] | None = None,
 ) -> PreparedTickStream:
     """Pre-coalesce unchanged-price quote runs for fast, exact multi-strategy replay.
 
@@ -317,11 +367,21 @@ def prepare_tick_stream(
     bid_qty = np.ascontiguousarray(stream.bid_qty, dtype=np.float64)
     ask_qty = np.ascontiguousarray(stream.ask_qty, dtype=np.float64)
     t_ts = np.ascontiguousarray(stream.trade_ts_ms, dtype=np.int64)
-    s_ts = (
-        np.ascontiguousarray(signals.signal_ts_ms, dtype=np.int64)
-        if signals is not None and len(signals.signal_ts_ms) > 0
-        else np.empty(0, dtype=np.int64)
-    )
+
+    sig_parts: list[NDArray[np.int64]] = []
+    if signals is not None and len(signals.signal_ts_ms) > 0:
+        sig_parts.append(np.ascontiguousarray(signals.signal_ts_ms, dtype=np.int64))
+    if extra_signal_ts_ms is not None:
+        for extra in extra_signal_ts_ms:
+            arr = np.ascontiguousarray(extra, dtype=np.int64)
+            if len(arr) > 0:
+                sig_parts.append(arr)
+    if len(sig_parts) == 0:
+        s_ts = np.empty(0, dtype=np.int64)
+    elif len(sig_parts) == 1:
+        s_ts = sig_parts[0]
+    else:
+        s_ts = np.unique(np.concatenate(sig_parts)).astype(np.int64)
     n_q = len(q_ts)
 
     # Precompute raw per-step fractional size drops at unchanged price.
@@ -410,6 +470,78 @@ def prepare_tick_stream(
     )
 
 
+@dataclass(frozen=True)
+class _SimBuffers:
+    """Reusable pre-materialized buffers for repeated simulations on one PreparedTickStream."""
+
+    prepared: PreparedTickStream
+    cancel_ahead_fraction: float
+    has_gaps: bool
+    raw_q_ts: NDArray[np.int64]
+    raw_bq_arr: NDArray[np.float64]
+    raw_aq_arr: NDArray[np.float64]
+    bid_zero_prefix: NDArray[np.int32]
+    ask_zero_prefix: NDArray[np.int32]
+    bid_log_prefix: NDArray[np.float64]
+    ask_log_prefix: NDArray[np.float64]
+    q_ts_list: list[int]
+    q_bid_list: list[float]
+    q_ask_list: list[float]
+    q_bq_list: list[float]
+    q_aq_list: list[float]
+    q_is_gap_list: list[bool]
+    q_kept_list: list[int]
+    t_ts_list: list[int]
+    t_px_list: list[float]
+    t_qty_list: list[float]
+    t_sell_list: list[bool]
+
+
+def _build_sim_buffers(prepared: PreparedTickStream, cancel_ahead_fraction: float) -> _SimBuffers:
+    raw_stream = prepared.raw
+    raw_q_ts = np.ascontiguousarray(raw_stream.quote_ts_ms, dtype=np.int64)
+    raw_bq_arr = np.ascontiguousarray(raw_stream.bid_qty, dtype=np.float64)
+    raw_aq_arr = np.ascontiguousarray(raw_stream.ask_qty, dtype=np.float64)
+    n_raw_q = len(raw_q_ts)
+    has_gaps = bool(np.any(prepared.is_coalesced_gap))
+    if has_gaps and cancel_ahead_fraction > 0.0:
+        bid_factor = 1.0 - cancel_ahead_fraction * prepared.raw_bid_drop_ratio
+        ask_factor = 1.0 - cancel_ahead_fraction * prepared.raw_ask_drop_ratio
+        bid_zero_prefix = np.cumsum((bid_factor <= 1e-15).astype(np.int32))
+        ask_zero_prefix = np.cumsum((ask_factor <= 1e-15).astype(np.int32))
+        bid_log_prefix = np.cumsum(np.log(np.where(bid_factor > 1e-15, bid_factor, 1.0)))
+        ask_log_prefix = np.cumsum(np.log(np.where(ask_factor > 1e-15, ask_factor, 1.0)))
+    else:
+        bid_zero_prefix = np.zeros(n_raw_q, dtype=np.int32)
+        ask_zero_prefix = np.zeros(n_raw_q, dtype=np.int32)
+        bid_log_prefix = np.zeros(n_raw_q, dtype=np.float64)
+        ask_log_prefix = np.zeros(n_raw_q, dtype=np.float64)
+
+    return _SimBuffers(
+        prepared=prepared,
+        cancel_ahead_fraction=cancel_ahead_fraction,
+        has_gaps=has_gaps,
+        raw_q_ts=raw_q_ts,
+        raw_bq_arr=raw_bq_arr,
+        raw_aq_arr=raw_aq_arr,
+        bid_zero_prefix=bid_zero_prefix,
+        ask_zero_prefix=ask_zero_prefix,
+        bid_log_prefix=bid_log_prefix,
+        ask_log_prefix=ask_log_prefix,
+        q_ts_list=prepared.quote_ts_ms.tolist(),
+        q_bid_list=prepared.bid.tolist(),
+        q_ask_list=prepared.ask.tolist(),
+        q_bq_list=prepared.bid_qty.tolist(),
+        q_aq_list=prepared.ask_qty.tolist(),
+        q_is_gap_list=prepared.is_coalesced_gap.tolist(),
+        q_kept_list=prepared.kept_indices.tolist(),
+        t_ts_list=raw_stream.trade_ts_ms.tolist(),
+        t_px_list=raw_stream.trade_price.tolist(),
+        t_qty_list=raw_stream.trade_qty.tolist(),
+        t_sell_list=raw_stream.trade_is_sell.tolist(),
+    )
+
+
 def simulate_market_maker(
     stream: RawTickStream | PreparedTickStream,
     config: MarketMakerConfig,
@@ -423,10 +555,28 @@ def simulate_market_maker(
 
     if isinstance(stream, PreparedTickStream):
         prepared = stream
-        raw_stream = stream.raw
     else:
-        raw_stream = stream
         prepared = prepare_tick_stream(stream, signals, coalesce_same_price=config.coalesce_same_price)
+
+    buffers = _build_sim_buffers(prepared, config.cancel_ahead_fraction)
+    return _simulate_with_buffers(buffers, config, signals, return_fills=return_fills, t0=t0)
+
+
+def _simulate_with_buffers(
+    buffers: _SimBuffers,
+    config: MarketMakerConfig,
+    signals: AlphaSignalStream | None = None,
+    *,
+    return_fills: bool = False,
+    t0: float | None = None,
+) -> MarketMakerResult:
+    """Core FIFO passive market-making replay reusing pre-materialized tick buffers."""
+    if t0 is None:
+        t0 = time.perf_counter()
+    validate_config(config)
+
+    prepared = buffers.prepared
+    raw_stream = prepared.raw
 
     if signals is not None:
         n_s = len(signals.signal_ts_ms)
@@ -437,40 +587,32 @@ def simulate_market_maker(
         if n_s > 1 and bool(np.any(signals.signal_ts_ms[1:] < signals.signal_ts_ms[:-1])):
             raise ValueError("signal_ts_ms must be non-decreasing")
 
-    # Precompute exact raw log-cancel & zero-drop prefix arrays for O(1) intra-gap queue evolution.
     cancel_frac = config.cancel_ahead_fraction
-    raw_q_ts = np.ascontiguousarray(raw_stream.quote_ts_ms, dtype=np.int64)
-    raw_bq_arr = np.ascontiguousarray(raw_stream.bid_qty, dtype=np.float64)
-    raw_aq_arr = np.ascontiguousarray(raw_stream.ask_qty, dtype=np.float64)
-    n_raw_q = len(raw_q_ts)
-    has_gaps = bool(np.any(prepared.is_coalesced_gap))
-    if has_gaps and cancel_frac > 0.0:
-        bid_factor = 1.0 - cancel_frac * prepared.raw_bid_drop_ratio
-        ask_factor = 1.0 - cancel_frac * prepared.raw_ask_drop_ratio
-        bid_zero_prefix = np.cumsum((bid_factor <= 1e-15).astype(np.int32))
-        ask_zero_prefix = np.cumsum((ask_factor <= 1e-15).astype(np.int32))
-        bid_log_prefix = np.cumsum(np.log(np.where(bid_factor > 1e-15, bid_factor, 1.0)))
-        ask_log_prefix = np.cumsum(np.log(np.where(ask_factor > 1e-15, ask_factor, 1.0)))
-    else:
-        bid_zero_prefix = np.zeros(n_raw_q, dtype=np.int32)
-        ask_zero_prefix = np.zeros(n_raw_q, dtype=np.int32)
-        bid_log_prefix = np.zeros(n_raw_q, dtype=np.float64)
-        ask_log_prefix = np.zeros(n_raw_q, dtype=np.float64)
+    if abs(cancel_frac - buffers.cancel_ahead_fraction) > 1e-12:
+        buffers = _build_sim_buffers(prepared, cancel_frac)
 
-    n_q = len(prepared.quote_ts_ms)
-    # Convert arrays to native Python lists once to eliminate per-element NumPy scalar boxing.
-    q_ts_list: list[int] = prepared.quote_ts_ms.tolist()
-    q_bid_list: list[float] = prepared.bid.tolist()
-    q_ask_list: list[float] = prepared.ask.tolist()
-    q_bq_list: list[float] = prepared.bid_qty.tolist()
-    q_aq_list: list[float] = prepared.ask_qty.tolist()
-    q_is_gap_list: list[bool] = prepared.is_coalesced_gap.tolist()
-    q_kept_list: list[int] = prepared.kept_indices.tolist()
+    raw_q_ts = buffers.raw_q_ts
+    raw_bq_item = buffers.raw_bq_arr.item
+    raw_aq_item = buffers.raw_aq_arr.item
+    has_gaps = buffers.has_gaps
+    bid_zero_item = buffers.bid_zero_prefix.item
+    ask_zero_item = buffers.ask_zero_prefix.item
+    bid_log_item = buffers.bid_log_prefix.item
+    ask_log_item = buffers.ask_log_prefix.item
 
-    t_ts_list: list[int] = raw_stream.trade_ts_ms.tolist()
-    t_px_list: list[float] = raw_stream.trade_price.tolist()
-    t_qty_list: list[float] = raw_stream.trade_qty.tolist()
-    t_sell_list: list[bool] = raw_stream.trade_is_sell.tolist()
+    q_ts_list = buffers.q_ts_list
+    q_bid_list = buffers.q_bid_list
+    q_ask_list = buffers.q_ask_list
+    q_bq_list = buffers.q_bq_list
+    q_aq_list = buffers.q_aq_list
+    q_is_gap_list = buffers.q_is_gap_list
+    q_kept_list = buffers.q_kept_list
+    n_q = len(q_ts_list)
+
+    t_ts_list = buffers.t_ts_list
+    t_px_list = buffers.t_px_list
+    t_qty_list = buffers.t_qty_list
+    t_sell_list = buffers.t_sell_list
     n_t = len(t_ts_list)
 
     if signals is not None and len(signals.signal_ts_ms) > 0:
@@ -485,7 +627,14 @@ def simulate_market_maker(
         n_s = 0
 
     # Hoist all config parameters to local variables for hot-loop speed.
-    strategy_code = 0 if config.strategy == "naive_mm" else (1 if config.strategy == "inventory_mm" else 2)
+    if config.strategy == "naive_mm":
+        strategy_code = 0
+    elif config.strategy == "inventory_mm":
+        strategy_code = 1
+    elif config.strategy == "alpha_skew_mm":
+        strategy_code = 2
+    else:
+        strategy_code = 3
     quote_notional = config.quote_notional
     max_inv_notional = config.max_inventory_notional
     tick_size = config.tick_size
@@ -508,6 +657,12 @@ def simulate_market_maker(
     pull_adverse = config.pull_adverse_quote
     improve_touch = config.improve_touch_on_alpha
     init_cap = config.initial_capital
+    q_preserve_frac = config.queue_preserve_fraction
+    hyst_override_bps = config.hysteresis_override_bps
+    passive_offset_px = config.passive_offset_ticks * tick_size
+    vol_spread_mult = config.vol_spread_mult
+    min_spread_bps = config.min_spread_bps
+    chase_hyst_px = 2.0 * tick_size + half_tick
 
     inf_ts = 1 << 62
 
@@ -527,6 +682,8 @@ def simulate_market_maker(
     bid_price = 0.0
     bid_rem_qty = 0.0
     bid_queue = 0.0
+    bid_init_queue = 0.0
+    bid_hyst_held = False
     bid_last_lqty = -1.0
     bid_last_raw_idx = 0
     bid_decision_ts = -inf_ts
@@ -548,6 +705,8 @@ def simulate_market_maker(
     ask_price = 0.0
     ask_rem_qty = 0.0
     ask_queue = 0.0
+    ask_init_queue = 0.0
+    ask_hyst_held = False
     ask_last_lqty = -1.0
     ask_last_raw_idx = 0
     ask_decision_ts = -inf_ts
@@ -580,6 +739,7 @@ def simulate_market_maker(
     cancels_sent = 0
     adverse_cancels_sent = 0
     fills_during_cxl = 0
+    hysteresis_holds = 0
 
     peak_abs_inv_notional = 0.0
     abs_inv_time_integral = 0.0
@@ -670,49 +830,54 @@ def simulate_market_maker(
                 hour_start_equity = eq_now
                 cur_hour_id = hour_id
 
-        # If waking on an internal timer inside a coalesced same-price quote gap,
-        # advance raw book depth and exact multiplicative cancel decay to ev_ts,
-        # matching uncoalesced quote ordering even when multiple raw quotes share ev_ts.
+        # If waking on an internal timer or unbracketed signal inside a coalesced
+        # same-price quote gap, advance raw book depth and exact multiplicative
+        # cancel decay to match uncoalesced quote ordering.
         timer_post_raw_idx = -1
-        if ev_kind == 3 and has_gaps and iq < n_q and q_is_gap_list[iq]:
+        if has_quote and (ev_kind == 3 or ev_kind == 0) and has_gaps and iq < n_q and q_is_gap_list[iq]:
             lo = cur_raw_idx
             hi = q_kept_list[iq]
             if hi > lo + 1:
                 window = raw_q_ts[lo:hi]
-                r_right = lo + int(np.searchsorted(window, ev_ts, side="right")) - 1
-                if r_right >= hi:
-                    r_right = hi - 1
-                r_left = lo + int(np.searchsorted(window, ev_ts, side="left"))
-                if r_left <= r_right:
-                    # One or more dropped raw quotes share exact timestamp ev_ts:
-                    # activate against the first quote at ev_ts (r_left), then
-                    # apply any remaining same-timestamp quote updates through r_right.
-                    target_raw_idx = r_left
-                    if r_right > r_left:
-                        timer_post_raw_idx = r_right
+                if ev_kind == 0:
+                    # Causal tie-break: Signal (0) precedes Trade (1) and Quote (2) at
+                    # identical timestamps, so advance strictly through quotes < ev_ts.
+                    target_raw_idx = lo + int(np.searchsorted(window, ev_ts, side="left")) - 1
                 else:
-                    target_raw_idx = r_right
+                    r_right = lo + int(np.searchsorted(window, ev_ts, side="right")) - 1
+                    if r_right >= hi:
+                        r_right = hi - 1
+                    r_left = lo + int(np.searchsorted(window, ev_ts, side="left"))
+                    if r_left <= r_right:
+                        # One or more dropped raw quotes share exact timestamp ev_ts:
+                        # activate against the first quote at ev_ts (r_left), then
+                        # apply any remaining same-timestamp quote updates through r_right.
+                        target_raw_idx = r_left
+                        if r_right > r_left:
+                            timer_post_raw_idx = r_right
+                    else:
+                        target_raw_idx = r_right
                 if target_raw_idx > cur_raw_idx:
-                    cur_bq = float(raw_bq_arr[target_raw_idx])
-                    cur_aq = float(raw_aq_arr[target_raw_idx])
+                    cur_bq = raw_bq_item(target_raw_idx)
+                    cur_aq = raw_aq_item(target_raw_idx)
                     cur_raw_idx = target_raw_idx
                     if bid_active and target_raw_idx > bid_last_raw_idx and abs(cur_bid - bid_price) <= half_tick:
                         if cancel_frac > 0.0:
-                            if int(bid_zero_prefix[target_raw_idx]) > int(bid_zero_prefix[bid_last_raw_idx]):
+                            if bid_zero_item(target_raw_idx) > bid_zero_item(bid_last_raw_idx):
                                 bid_queue = 0.0
                             else:
                                 bid_queue *= math.exp(
-                                    float(bid_log_prefix[target_raw_idx]) - float(bid_log_prefix[bid_last_raw_idx])
+                                    bid_log_item(target_raw_idx) - bid_log_item(bid_last_raw_idx)
                                 )
                         bid_last_raw_idx = target_raw_idx
                         bid_last_lqty = cur_bq
                     if ask_active and target_raw_idx > ask_last_raw_idx and abs(cur_ask - ask_price) <= half_tick:
                         if cancel_frac > 0.0:
-                            if int(ask_zero_prefix[target_raw_idx]) > int(ask_zero_prefix[ask_last_raw_idx]):
+                            if ask_zero_item(target_raw_idx) > ask_zero_item(ask_last_raw_idx):
                                 ask_queue = 0.0
                             else:
                                 ask_queue *= math.exp(
-                                    float(ask_log_prefix[target_raw_idx]) - float(ask_log_prefix[ask_last_raw_idx])
+                                    ask_log_item(target_raw_idx) - ask_log_item(ask_last_raw_idx)
                                 )
                         ask_last_raw_idx = target_raw_idx
                         ask_last_lqty = cur_aq
@@ -723,11 +888,13 @@ def simulate_market_maker(
             bid_active = False
             bid_cxl_flight = False
             bid_cxl_ts = inf_ts
+            bid_hyst_held = False
             run_decision = has_quote
         if ask_active and ask_cxl_flight and ev_ts >= ask_cxl_ts:
             ask_active = False
             ask_cxl_flight = False
             ask_cxl_ts = inf_ts
+            ask_hyst_held = False
             run_decision = has_quote
 
         # When an order's activation timestamp equals a quote update's timestamp,
@@ -736,6 +903,7 @@ def simulate_market_maker(
         if bid_pend_new and has_quote and (bid_pend_act_ts < ev_ts or (ev_kind != 2 and bid_pend_act_ts == ev_ts)):
             bid_pend_new = False
             bid_pend_act_ts = inf_ts
+            run_decision = True
             if bid_pend_cxl_ts <= ev_ts:
                 bid_pend_cxl_ts = inf_ts
             elif bid_pend_price >= cur_ask - 1e-12:
@@ -747,6 +915,7 @@ def simulate_market_maker(
                 bid_rem_qty = bid_pend_qty
                 bid_decision_ts = bid_pend_dec_ts
                 bid_had_fill = False
+                bid_hyst_held = False
                 bid_cxl_flight = bid_pend_cxl_ts < inf_ts
                 bid_cxl_ts = bid_pend_cxl_ts
                 bid_pend_cxl_ts = inf_ts
@@ -762,10 +931,12 @@ def simulate_market_maker(
                 else:
                     bid_queue = cur_bq * q_scale
                     bid_last_lqty = -1.0
+                bid_init_queue = bid_queue
 
         if ask_pend_new and has_quote and (ask_pend_act_ts < ev_ts or (ev_kind != 2 and ask_pend_act_ts == ev_ts)):
             ask_pend_new = False
             ask_pend_act_ts = inf_ts
+            run_decision = True
             if ask_pend_cxl_ts <= ev_ts:
                 ask_pend_cxl_ts = inf_ts
             elif ask_pend_price <= cur_bid + 1e-12:
@@ -777,6 +948,7 @@ def simulate_market_maker(
                 ask_rem_qty = ask_pend_qty
                 ask_decision_ts = ask_pend_dec_ts
                 ask_had_fill = False
+                ask_hyst_held = False
                 ask_cxl_flight = ask_pend_cxl_ts < inf_ts
                 ask_cxl_ts = ask_pend_cxl_ts
                 ask_pend_cxl_ts = inf_ts
@@ -792,6 +964,7 @@ def simulate_market_maker(
                 else:
                     ask_queue = cur_aq * q_scale
                     ask_last_lqty = -1.0
+                ask_init_queue = ask_queue
 
         # --- Step 2: Process event by kind ---
         if ev_kind == 0:
@@ -849,6 +1022,7 @@ def simulate_market_maker(
                             bid_active = False
                             bid_cxl_flight = False
                             bid_cxl_ts = inf_ts
+                            bid_hyst_held = False
                         abs_inv_now = abs(inv_qty * cur_mid)
                         if abs_inv_now > peak_abs_inv_notional:
                             peak_abs_inv_notional = abs_inv_now
@@ -899,6 +1073,7 @@ def simulate_market_maker(
                             ask_active = False
                             ask_cxl_flight = False
                             ask_cxl_ts = inf_ts
+                            ask_hyst_held = False
                         abs_inv_now = abs(inv_qty * cur_mid)
                         if abs_inv_now > peak_abs_inv_notional:
                             peak_abs_inv_notional = abs_inv_now
@@ -966,6 +1141,7 @@ def simulate_market_maker(
                     bid_active = False
                     bid_cxl_flight = False
                     bid_cxl_ts = inf_ts
+                    bid_hyst_held = False
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
                     if eq_now > peak_equity:
                         peak_equity = eq_now
@@ -979,11 +1155,11 @@ def simulate_market_maker(
                     elif abs(cur_bid - bid_price) <= half_tick:
                         if is_gap:
                             if cancel_frac > 0.0:
-                                if int(bid_zero_prefix[raw_idx]) > int(bid_zero_prefix[bid_last_raw_idx]):
+                                if bid_zero_item(raw_idx) > bid_zero_item(bid_last_raw_idx):
                                     bid_queue = 0.0
                                 else:
                                     bid_queue *= math.exp(
-                                        float(bid_log_prefix[raw_idx]) - float(bid_log_prefix[bid_last_raw_idx])
+                                        bid_log_item(raw_idx) - bid_log_item(bid_last_raw_idx)
                                     )
                         elif bid_last_lqty > 1e-12:
                             non_trd_drop = (bid_last_lqty - cur_bq) - bid_trd_vol
@@ -1029,6 +1205,7 @@ def simulate_market_maker(
                     ask_active = False
                     ask_cxl_flight = False
                     ask_cxl_ts = inf_ts
+                    ask_hyst_held = False
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
                     if eq_now > peak_equity:
                         peak_equity = eq_now
@@ -1042,11 +1219,11 @@ def simulate_market_maker(
                     elif abs(cur_ask - ask_price) <= half_tick:
                         if is_gap:
                             if cancel_frac > 0.0:
-                                if int(ask_zero_prefix[raw_idx]) > int(ask_zero_prefix[ask_last_raw_idx]):
+                                if ask_zero_item(raw_idx) > ask_zero_item(ask_last_raw_idx):
                                     ask_queue = 0.0
                                 else:
                                     ask_queue *= math.exp(
-                                        float(ask_log_prefix[raw_idx]) - float(ask_log_prefix[ask_last_raw_idx])
+                                        ask_log_item(raw_idx) - ask_log_item(ask_last_raw_idx)
                                     )
                         elif ask_last_lqty > 1e-12:
                             non_trd_drop = (ask_last_lqty - cur_aq) - ask_trd_vol
@@ -1068,6 +1245,7 @@ def simulate_market_maker(
             if bid_pend_new and bid_pend_act_ts == ev_ts:
                 bid_pend_new = False
                 bid_pend_act_ts = inf_ts
+                run_decision = True
                 if bid_pend_cxl_ts <= ev_ts:
                     bid_pend_cxl_ts = inf_ts
                 elif bid_pend_price >= cur_ask - 1e-12:
@@ -1079,6 +1257,7 @@ def simulate_market_maker(
                     bid_rem_qty = bid_pend_qty
                     bid_decision_ts = bid_pend_dec_ts
                     bid_had_fill = False
+                    bid_hyst_held = False
                     bid_cxl_flight = bid_pend_cxl_ts < inf_ts
                     bid_cxl_ts = bid_pend_cxl_ts
                     bid_pend_cxl_ts = inf_ts
@@ -1094,10 +1273,12 @@ def simulate_market_maker(
                     else:
                         bid_queue = cur_bq * q_scale
                         bid_last_lqty = -1.0
+                    bid_init_queue = bid_queue
 
             if ask_pend_new and ask_pend_act_ts == ev_ts:
                 ask_pend_new = False
                 ask_pend_act_ts = inf_ts
+                run_decision = True
                 if ask_pend_cxl_ts <= ev_ts:
                     ask_pend_cxl_ts = inf_ts
                 elif ask_pend_price <= cur_bid + 1e-12:
@@ -1109,6 +1290,7 @@ def simulate_market_maker(
                     ask_rem_qty = ask_pend_qty
                     ask_decision_ts = ask_pend_dec_ts
                     ask_had_fill = False
+                    ask_hyst_held = False
                     ask_cxl_flight = ask_pend_cxl_ts < inf_ts
                     ask_cxl_ts = ask_pend_cxl_ts
                     ask_pend_cxl_ts = inf_ts
@@ -1124,6 +1306,7 @@ def simulate_market_maker(
                     else:
                         ask_queue = cur_aq * q_scale
                         ask_last_lqty = -1.0
+                    ask_init_queue = ask_queue
 
             if price_changed or (not bid_active and not bid_pend_new) or (not ask_active and not ask_pend_new):
                 run_decision = True
@@ -1157,16 +1340,40 @@ def simulate_market_maker(
             elif cur_alpha <= -alpha_thresh:
                 adverse_bid = True
 
+        # Dynamic Avellaneda-Stoikov volatility-scaled half-spread buffer.
+        eff_half_spread_bps = base_half_spread_bps
+        if vol_spread_mult > 0.0:
+            vol_buf = vol_spread_mult * cur_vol
+            if vol_buf > eff_half_spread_bps:
+                eff_half_spread_bps = vol_buf
+
+        # Optional regime spread gate: quote when market spread or favorable side edge clears threshold
+        # (always permitting inventory-reducing quotes so positions never get trapped).
+        bid_spread_ok = True
+        ask_spread_ok = True
+        if min_spread_bps > 0.0:
+            mkt_spread_bps = 10_000.0 * (cur_ask - cur_bid) / cur_mid if cur_mid > 0.0 else 0.0
+            if mkt_spread_bps < min_spread_bps:
+                side_alpha = cur_alpha if strategy_code >= 2 else 0.0
+                bid_spread_ok = (0.5 * mkt_spread_bps + side_alpha >= min_spread_bps) or (inv_notional < -1e-9)
+                ask_spread_ok = (0.5 * mkt_spread_bps - side_alpha >= min_spread_bps) or (inv_notional > 1e-9)
+
         # Desired passive bid price (None = pull/suppress bid)
         desired_bid: float | None
-        if inv_notional >= max_inv_notional or (adverse_bid and pull_adverse):
+        if inv_notional >= max_inv_notional or (adverse_bid and pull_adverse) or not bid_spread_ok:
             desired_bid = None
         else:
-            bid_backoff_bps = base_half_spread_bps + (-shift_bps if shift_bps < 0.0 else 0.0)
-            raw_bid = cur_bid * (1.0 - bid_backoff_bps * 1e-4)
+            bid_backoff_bps = eff_half_spread_bps + (-shift_bps if shift_bps < 0.0 else 0.0)
+            raw_bid = cur_bid * (1.0 - bid_backoff_bps * 1e-4) - passive_offset_px
             if adverse_bid and not pull_adverse and raw_bid > cur_bid - alpha_backoff_px:
                 raw_bid = cur_bid - alpha_backoff_px
-            if improve_touch and strategy_code == 2 and adverse_ask and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9:
+            if (
+                improve_touch
+                and strategy_code >= 2
+                and passive_offset_px == 0.0
+                and adverse_ask
+                and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
+            ):
                 raw_bid = cur_bid + tick_size
             snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) * tick_size
             if snapped_bid >= cur_ask - 1e-12:
@@ -1175,42 +1382,73 @@ def simulate_market_maker(
 
         # Desired passive ask price (None = pull/suppress ask)
         desired_ask: float | None
-        if inv_notional <= -max_inv_notional or (adverse_ask and pull_adverse):
+        if inv_notional <= -max_inv_notional or (adverse_ask and pull_adverse) or not ask_spread_ok:
             desired_ask = None
         else:
-            ask_backoff_bps = base_half_spread_bps + (shift_bps if shift_bps > 0.0 else 0.0)
-            raw_ask = cur_ask * (1.0 + ask_backoff_bps * 1e-4)
+            ask_backoff_bps = eff_half_spread_bps + (shift_bps if shift_bps > 0.0 else 0.0)
+            raw_ask = cur_ask * (1.0 + ask_backoff_bps * 1e-4) + passive_offset_px
             if adverse_ask and not pull_adverse and raw_ask < cur_ask + alpha_backoff_px:
                 raw_ask = cur_ask + alpha_backoff_px
-            if improve_touch and strategy_code == 2 and adverse_bid and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9:
+            if (
+                improve_touch
+                and strategy_code >= 2
+                and passive_offset_px == 0.0
+                and adverse_bid
+                and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
+            ):
                 raw_ask = cur_ask - tick_size
             snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) * tick_size
             if snapped_ask <= cur_bid + 1e-12:
                 snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
             desired_ask = snapped_ask
 
-        # Reconcile BID side (preserve queue priority if price unchanged; arm exact refresh timer if throttled)
+        # Reconcile BID side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
         bid_ref_wake_ts = inf_ts
         if bid_active and not bid_cxl_flight:
+            bid_front_protected = (
+                strategy_code == 3
+                and q_preserve_frac > 0.0
+                and (bid_queue <= q_preserve_frac * bid_init_queue + 1e-12)
+            )
             if desired_bid is None or bid_price > desired_bid + half_tick:
-                cancels_sent += 1
-                if adverse_bid:
-                    adverse_cancels_sent += 1
-                if cancel_lat == 0:
-                    bid_active = False
-                else:
-                    bid_cxl_flight = True
-                    bid_cxl_ts = ev_ts + cancel_lat
-            elif bid_price < desired_bid - half_tick:
-                if ev_ts - bid_last_ref_ts >= quote_refresh_ms:
+                bid_severe_adverse = (-cur_alpha) >= hyst_override_bps
+                bid_must_cancel = (
+                    (not bid_front_protected)
+                    or (inv_notional >= max_inv_notional)
+                    or bid_severe_adverse
+                    or (bid_price > cur_bid + half_tick)
+                )
+                if bid_must_cancel:
                     cancels_sent += 1
+                    bid_hyst_held = False
+                    if adverse_bid or (strategy_code == 3 and bid_severe_adverse):
+                        adverse_cancels_sent += 1
                     if cancel_lat == 0:
                         bid_active = False
                     else:
                         bid_cxl_flight = True
                         bid_cxl_ts = ev_ts + cancel_lat
+                elif not bid_hyst_held:
+                    hysteresis_holds += 1
+                    bid_hyst_held = True
+            elif bid_price < desired_bid - half_tick:
+                if ev_ts - bid_last_ref_ts >= quote_refresh_ms:
+                    if bid_front_protected and (desired_bid - bid_price) <= chase_hyst_px:
+                        if not bid_hyst_held:
+                            hysteresis_holds += 1
+                            bid_hyst_held = True
+                    else:
+                        cancels_sent += 1
+                        bid_hyst_held = False
+                        if cancel_lat == 0:
+                            bid_active = False
+                        else:
+                            bid_cxl_flight = True
+                            bid_cxl_ts = ev_ts + cancel_lat
                 else:
                     bid_ref_wake_ts = bid_last_ref_ts + quote_refresh_ms
+            else:
+                bid_hyst_held = False
 
         if bid_pend_new and (desired_bid is None or bid_pend_price > desired_bid + half_tick):
             cxl_arrival = ev_ts + cancel_lat
@@ -1241,6 +1479,7 @@ def simulate_market_maker(
                             bid_rem_qty = qty
                             bid_decision_ts = ev_ts
                             bid_had_fill = False
+                            bid_hyst_held = False
                             bid_cxl_flight = False
                             bid_cxl_ts = inf_ts
                             bid_trd_vol = 0.0
@@ -1255,6 +1494,7 @@ def simulate_market_maker(
                             else:
                                 bid_queue = cur_bq * q_scale
                                 bid_last_lqty = -1.0
+                            bid_init_queue = bid_queue
                     else:
                         bid_pend_new = True
                         bid_pend_price = desired_bid
@@ -1265,28 +1505,53 @@ def simulate_market_maker(
             else:
                 bid_ref_wake_ts = bid_last_ref_ts + quote_refresh_ms
 
-        # Reconcile ASK side (preserve queue priority if price unchanged; arm exact refresh timer if throttled)
+        # Reconcile ASK side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
         ask_ref_wake_ts = inf_ts
         if ask_active and not ask_cxl_flight:
+            ask_front_protected = (
+                strategy_code == 3
+                and q_preserve_frac > 0.0
+                and (ask_queue <= q_preserve_frac * ask_init_queue + 1e-12)
+            )
             if desired_ask is None or ask_price < desired_ask - half_tick:
-                cancels_sent += 1
-                if adverse_ask:
-                    adverse_cancels_sent += 1
-                if cancel_lat == 0:
-                    ask_active = False
-                else:
-                    ask_cxl_flight = True
-                    ask_cxl_ts = ev_ts + cancel_lat
-            elif ask_price > desired_ask + half_tick:
-                if ev_ts - ask_last_ref_ts >= quote_refresh_ms:
+                ask_severe_adverse = cur_alpha >= hyst_override_bps
+                ask_must_cancel = (
+                    (not ask_front_protected)
+                    or (inv_notional <= -max_inv_notional)
+                    or ask_severe_adverse
+                    or (ask_price < cur_ask - half_tick)
+                )
+                if ask_must_cancel:
                     cancels_sent += 1
+                    ask_hyst_held = False
+                    if adverse_ask or (strategy_code == 3 and ask_severe_adverse):
+                        adverse_cancels_sent += 1
                     if cancel_lat == 0:
                         ask_active = False
                     else:
                         ask_cxl_flight = True
                         ask_cxl_ts = ev_ts + cancel_lat
+                elif not ask_hyst_held:
+                    hysteresis_holds += 1
+                    ask_hyst_held = True
+            elif ask_price > desired_ask + half_tick:
+                if ev_ts - ask_last_ref_ts >= quote_refresh_ms:
+                    if ask_front_protected and (ask_price - desired_ask) <= chase_hyst_px:
+                        if not ask_hyst_held:
+                            hysteresis_holds += 1
+                            ask_hyst_held = True
+                    else:
+                        cancels_sent += 1
+                        ask_hyst_held = False
+                        if cancel_lat == 0:
+                            ask_active = False
+                        else:
+                            ask_cxl_flight = True
+                            ask_cxl_ts = ev_ts + cancel_lat
                 else:
                     ask_ref_wake_ts = ask_last_ref_ts + quote_refresh_ms
+            else:
+                ask_hyst_held = False
 
         if ask_pend_new and (desired_ask is None or ask_pend_price < desired_ask - half_tick):
             cxl_arrival = ev_ts + cancel_lat
@@ -1317,6 +1582,7 @@ def simulate_market_maker(
                             ask_rem_qty = qty
                             ask_decision_ts = ev_ts
                             ask_had_fill = False
+                            ask_hyst_held = False
                             ask_cxl_flight = False
                             ask_cxl_ts = inf_ts
                             ask_trd_vol = 0.0
@@ -1331,6 +1597,7 @@ def simulate_market_maker(
                             else:
                                 ask_queue = cur_aq * q_scale
                                 ask_last_lqty = -1.0
+                            ask_init_queue = ask_queue
                     else:
                         ask_pend_new = True
                         ask_pend_price = desired_ask
@@ -1343,26 +1610,26 @@ def simulate_market_maker(
 
         # Apply any remaining dropped raw quotes sharing the exact same timestamp ev_ts.
         if timer_post_raw_idx > cur_raw_idx:
-            cur_bq = float(raw_bq_arr[timer_post_raw_idx])
-            cur_aq = float(raw_aq_arr[timer_post_raw_idx])
+            cur_bq = raw_bq_item(timer_post_raw_idx)
+            cur_aq = raw_aq_item(timer_post_raw_idx)
             cur_raw_idx = timer_post_raw_idx
             if bid_active and timer_post_raw_idx > bid_last_raw_idx and abs(cur_bid - bid_price) <= half_tick:
                 if cancel_frac > 0.0:
-                    if int(bid_zero_prefix[timer_post_raw_idx]) > int(bid_zero_prefix[bid_last_raw_idx]):
+                    if bid_zero_item(timer_post_raw_idx) > bid_zero_item(bid_last_raw_idx):
                         bid_queue = 0.0
                     else:
                         bid_queue *= math.exp(
-                            float(bid_log_prefix[timer_post_raw_idx]) - float(bid_log_prefix[bid_last_raw_idx])
+                            bid_log_item(timer_post_raw_idx) - bid_log_item(bid_last_raw_idx)
                         )
                 bid_last_raw_idx = timer_post_raw_idx
                 bid_last_lqty = cur_bq
             if ask_active and timer_post_raw_idx > ask_last_raw_idx and abs(cur_ask - ask_price) <= half_tick:
                 if cancel_frac > 0.0:
-                    if int(ask_zero_prefix[timer_post_raw_idx]) > int(ask_zero_prefix[ask_last_raw_idx]):
+                    if ask_zero_item(timer_post_raw_idx) > ask_zero_item(ask_last_raw_idx):
                         ask_queue = 0.0
                     else:
                         ask_queue *= math.exp(
-                            float(ask_log_prefix[timer_post_raw_idx]) - float(ask_log_prefix[ask_last_raw_idx])
+                            ask_log_item(timer_post_raw_idx) - ask_log_item(ask_last_raw_idx)
                         )
                 ask_last_raw_idx = timer_post_raw_idx
                 ask_last_lqty = cur_aq
@@ -1493,6 +1760,7 @@ def simulate_market_maker(
         initial_capital=init_cap,
         session_duration_ms=session_duration_ms,
         fill_records=fill_records,
+        hysteresis_holds=hysteresis_holds,
     )
 
 
@@ -1510,6 +1778,7 @@ def compare_mm_strategies(
         if isinstance(stream, PreparedTickStream)
         else prepare_tick_stream(stream, signals, coalesce_same_price=base_config.coalesce_same_price)
     )
+    buffers = _build_sim_buffers(prepared, base_config.cancel_ahead_fraction)
     results: dict[str, MarketMakerResult] = {}
     for strategy in strategies:
         cfg = MarketMakerConfig(
@@ -1538,8 +1807,13 @@ def compare_mm_strategies(
             flatten_at_end=base_config.flatten_at_end,
             periods_per_year=base_config.periods_per_year,
             coalesce_same_price=base_config.coalesce_same_price,
+            queue_preserve_fraction=base_config.queue_preserve_fraction,
+            hysteresis_override_bps=base_config.hysteresis_override_bps,
+            passive_offset_ticks=base_config.passive_offset_ticks,
+            vol_spread_mult=base_config.vol_spread_mult,
+            min_spread_bps=base_config.min_spread_bps,
         )
-        results[strategy] = simulate_market_maker(prepared, cfg, signals=signals, return_fills=return_fills)
+        results[strategy] = _simulate_with_buffers(buffers, cfg, signals=signals, return_fills=return_fills)
     return results
 
 
@@ -1634,6 +1908,7 @@ def reprice_with_maker_fee(
         initial_capital=init_cap,
         session_duration_ms=result.session_duration_ms,
         fill_records=result.fill_records,
+        hysteresis_holds=result.hysteresis_holds,
     )
 
 
@@ -1781,6 +2056,7 @@ def aggregate_market_maker_sessions(
         initial_capital=init_cap,
         session_duration_ms=total_dur,
         fill_records=None,
+        hysteresis_holds=sum(s.hysteresis_holds for s in sessions),
     )
 
 
@@ -1887,3 +2163,1353 @@ def _sharpe(values: list[float], *, periods_per_year: float = 365.0) -> float:
     variance = sum((val - mean) ** 2 for val in values) / (len(values) - 1)
     std = math.sqrt(max(0.0, variance))
     return mean / std * math.sqrt(periods_per_year) if std > 0.0 else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Event-Driven Sub-Second Causal Alpha Stream
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EventDrivenAlphaWeights:
+    """Out-of-sample fitted linear weights for strictly causal event-driven alpha."""
+
+    feature_names: tuple[str, ...]
+    feature_mean: NDArray[np.float64]
+    feature_std: NDArray[np.float64]
+    coef: NDArray[np.float64]
+    intercept: float
+    horizon_ms: int
+    latency_ms: int
+    ridge_alpha: float
+    min_interval_ms: int
+    trade_burst_notional: float
+    trade_burst_count: int
+    quote_burst_count: int
+    heartbeat_ms: int
+    depth_window_ms: int
+    vol_window_ms: int
+    max_quote_age_ms: int
+    ofi_transform: EventOfiTransform
+    n_train_samples: int
+    train_r2: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "feature_names": list(self.feature_names),
+            "feature_mean": [float(v) for v in self.feature_mean.tolist()],
+            "feature_std": [float(v) for v in self.feature_std.tolist()],
+            "coef": [float(v) for v in self.coef.tolist()],
+            "intercept": float(self.intercept),
+            "horizon_ms": self.horizon_ms,
+            "latency_ms": self.latency_ms,
+            "ridge_alpha": float(self.ridge_alpha),
+            "min_interval_ms": self.min_interval_ms,
+            "trade_burst_notional": float(self.trade_burst_notional),
+            "trade_burst_count": self.trade_burst_count,
+            "quote_burst_count": self.quote_burst_count,
+            "heartbeat_ms": self.heartbeat_ms,
+            "depth_window_ms": self.depth_window_ms,
+            "vol_window_ms": self.vol_window_ms,
+            "max_quote_age_ms": self.max_quote_age_ms,
+            "ofi_transform": self.ofi_transform,
+            "n_train_samples": self.n_train_samples,
+            "train_r2": float(self.train_r2),
+        }
+
+
+def _unwrap_raw_stream(stream: RawTickStream | PreparedTickStream) -> RawTickStream:
+    return stream.raw if isinstance(stream, PreparedTickStream) else stream
+
+
+def _transform_event_flow(raw_norm: NDArray[np.float64], mode: EventOfiTransform) -> NDArray[np.float64]:
+    if mode == "signed_log":
+        return np.asarray(np.sign(raw_norm) * np.log1p(np.abs(raw_norm)), dtype=np.float64)
+    if mode == "rolling_mean_depth":
+        return np.asarray(raw_norm, dtype=np.float64)
+    raise ValueError(f"Unsupported ofi_transform mode: {mode!r}")
+
+
+def _select_event_trigger_timestamps(
+    stream: RawTickStream,
+    *,
+    min_interval_ms: int,
+    trade_burst_notional: float,
+    trade_burst_count: int,
+    quote_burst_count: int,
+    heartbeat_ms: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Select strictly prefix-causal signal timestamps (`t_trigger < signal_ts_ms`).
+
+    Every trigger generated by an event at timestamp `t_e` emits candidate timestamp
+    `t_e + 1` ms so the triggering event strictly precedes `signal_ts_ms` and mutating
+    any quote/trade at `t >= T` never alters any emitted timestamp `<= T`.
+    Returns `(signal_ts_ms, price_change_idx)` where `price_change_idx` indexes
+    transitions `k -> k + 1` with changed BBO price.
+    """
+    q_ts = stream.quote_ts_ms
+    n_q = len(q_ts)
+    if n_q == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+
+    if n_q > 1:
+        price_changed = (stream.bid[1:] != stream.bid[:-1]) | (stream.ask[1:] != stream.ask[:-1])
+        chg_idx = np.flatnonzero(price_changed).astype(np.int64)
+    else:
+        chg_idx = np.empty(0, dtype=np.int64)
+
+    parts: list[NDArray[np.int64]] = []
+    if len(chg_idx) > 0:
+        parts.append(q_ts[chg_idx + 1] + np.int64(1))
+
+    if quote_burst_count > 0 and n_q > quote_burst_count:
+        parts.append(q_ts[quote_burst_count::quote_burst_count] + np.int64(1))
+
+    t_ts = stream.trade_ts_ms
+    n_t = len(t_ts)
+    if n_t > 0:
+        if trade_burst_count > 0 and n_t >= trade_burst_count:
+            parts.append(t_ts[trade_burst_count - 1 :: trade_burst_count] + np.int64(1))
+        if trade_burst_notional > 0.0:
+            cum_notional = np.cumsum(stream.trade_price * stream.trade_qty, dtype=np.float64)
+            buckets = np.floor(cum_notional / trade_burst_notional).astype(np.int64)
+            burst_mask = np.empty(n_t, dtype=np.bool_)
+            burst_mask[0] = buckets[0] >= 1
+            if n_t > 1:
+                burst_mask[1:] = buckets[1:] > buckets[:-1]
+            if bool(np.any(burst_mask)):
+                parts.append(t_ts[burst_mask] + np.int64(1))
+
+    first_q_ts = int(q_ts[0])
+    last_q_ts = int(q_ts[-1])
+    if heartbeat_ms > 0:
+        hb_start = ((first_q_ts // heartbeat_ms) + 1) * heartbeat_ms
+        hb_end = (last_q_ts // heartbeat_ms) * heartbeat_ms
+        if hb_end >= hb_start:
+            parts.append(np.arange(hb_start, hb_end + 1, heartbeat_ms, dtype=np.int64))
+
+    if not parts:
+        return np.empty(0, dtype=np.int64), chg_idx
+
+    cand = np.unique(np.concatenate(parts)).astype(np.int64)
+    # Require strictly at least one prior quote (`q_ts[0] < d`).
+    cand = cand[cand > first_q_ts]
+    if len(cand) == 0:
+        return cand, chg_idx
+
+    if min_interval_ms > 0 and len(cand) > 1:
+        kept: list[int] = []
+        last_kept = -(1 << 62)
+        for ts_val in cand.tolist():
+            if ts_val - last_kept >= min_interval_ms:
+                kept.append(ts_val)
+                last_kept = ts_val
+        cand = np.asarray(kept, dtype=np.int64)
+
+    return cand, chg_idx
+
+
+def _extract_event_alpha_features(
+    stream: RawTickStream,
+    *,
+    min_interval_ms: int,
+    trade_burst_notional: float,
+    trade_burst_count: int,
+    quote_burst_count: int,
+    heartbeat_ms: int,
+    depth_window_ms: int,
+    vol_window_ms: int,
+    max_quote_age_ms: int,
+    ofi_transform: EventOfiTransform,
+) -> tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]:
+    """Compute strictly causal (`t < d`) event-driven feature matrix and short-horizon vol."""
+    validate_tick_stream(stream)
+    if min_interval_ms < 0:
+        raise ValueError("min_interval_ms must be non-negative")
+    if trade_burst_notional < 0.0 or not math.isfinite(trade_burst_notional):
+        raise ValueError("trade_burst_notional must be finite and non-negative")
+    if trade_burst_count < 0 or quote_burst_count < 0 or heartbeat_ms < 0:
+        raise ValueError("burst counts and heartbeat_ms must be non-negative")
+    if depth_window_ms <= 0 or vol_window_ms <= 0 or max_quote_age_ms <= 0:
+        raise ValueError("depth_window_ms, vol_window_ms, and max_quote_age_ms must be positive")
+
+    d_ts, chg_idx = _select_event_trigger_timestamps(
+        stream,
+        min_interval_ms=min_interval_ms,
+        trade_burst_notional=trade_burst_notional,
+        trade_burst_count=trade_burst_count,
+        quote_burst_count=quote_burst_count,
+        heartbeat_ms=heartbeat_ms,
+    )
+    n_d = len(d_ts)
+    n_feat = len(EVENT_ALPHA_FEATURE_NAMES)
+    if n_d == 0:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty((0, n_feat), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+
+    q_ts = stream.quote_ts_ms
+    bid = stream.bid
+    ask = stream.ask
+    bid_qty = stream.bid_qty
+    ask_qty = stream.ask_qty
+    n_q = len(q_ts)
+
+    # Strict causality: searchsorted(side="left") counts quotes strictly satisfying q_ts < d.
+    q_end = np.searchsorted(q_ts, d_ts, side="left")
+    has_q = q_end > 0
+    last_q = np.maximum(q_end - 1, 0)
+
+    cur_bid = bid[last_q]
+    cur_ask = ask[last_q]
+    cur_bq = bid_qty[last_q]
+    cur_aq = ask_qty[last_q]
+    cur_mid = 0.5 * (cur_bid + cur_ask)
+    depth_sum = cur_bq + cur_aq
+    safe_depth_sum = np.where(depth_sum > 0.0, depth_sum, 1.0)
+    safe_mid = np.where(cur_mid > 0.0, cur_mid, 1.0)
+
+    top_imbalance = np.where(has_q & (depth_sum > 0.0), (cur_bq - cur_aq) / safe_depth_sum, 0.0)
+    microprice = np.where(depth_sum > 0.0, (cur_bid * cur_aq + cur_ask * cur_bq) / safe_depth_sum, cur_mid)
+    microprice_dev_bps = np.where(has_q & (cur_mid > 0.0), 10_000.0 * (microprice - cur_mid) / safe_mid, 0.0)
+
+    # Cont-Kukanov-Stoikov raw event OFI over every BBO transition.
+    raw_ofi = np.zeros(n_q, dtype=np.float64)
+    if n_q > 1:
+        b_prev = bid[:-1]
+        b_curr = bid[1:]
+        bq_prev = bid_qty[:-1]
+        bq_curr = bid_qty[1:]
+        a_prev = ask[:-1]
+        a_curr = ask[1:]
+        aq_prev = ask_qty[:-1]
+        aq_curr = ask_qty[1:]
+        e_bid = np.where(b_curr > b_prev, bq_curr, np.where(b_curr == b_prev, bq_curr - bq_prev, -bq_prev))
+        e_ask = np.where(a_curr > a_prev, -aq_prev, np.where(a_curr == a_prev, aq_curr - aq_prev, aq_curr))
+        raw_ofi[1:] = e_bid - e_ask
+
+    cum_ofi = np.empty(n_q + 1, dtype=np.float64)
+    cum_ofi[0] = 0.0
+    np.cumsum(raw_ofi, out=cum_ofi[1:])
+
+    tob_depth = 0.5 * (bid_qty + ask_qty)
+    cum_depth = np.empty(n_q + 1, dtype=np.float64)
+    cum_depth[0] = 0.0
+    np.cumsum(tob_depth, out=cum_depth[1:])
+
+    q_start_depth = np.searchsorted(q_ts, d_ts - depth_window_ms, side="left")
+    depth_counts = q_end - q_start_depth
+    depth_mean = np.where(
+        depth_counts > 0,
+        (cum_depth[q_end] - cum_depth[q_start_depth]) / np.maximum(depth_counts, 1),
+        tob_depth[last_q],
+    )
+    ref_depth = np.maximum(depth_mean, 1e-9)
+
+    q_start_200 = np.searchsorted(q_ts, d_ts - 200, side="left")
+    q_start_1s = np.searchsorted(q_ts, d_ts - 1_000, side="left")
+    ofi_200ms = np.where(
+        has_q,
+        _transform_event_flow((cum_ofi[q_end] - cum_ofi[q_start_200]) / ref_depth, ofi_transform),
+        0.0,
+    )
+    ofi_1s = np.where(
+        has_q,
+        _transform_event_flow((cum_ofi[q_end] - cum_ofi[q_start_1s]) / ref_depth, ofi_transform),
+        0.0,
+    )
+
+    # Aggressive signed trade flow over strictly causal [d - W, d).
+    t_ts = stream.trade_ts_ms
+    n_t = len(t_ts)
+    if n_t > 0:
+        t_qty = stream.trade_qty
+        t_signed = np.where(stream.trade_is_sell, -t_qty, t_qty)
+        cum_t_signed = np.empty(n_t + 1, dtype=np.float64)
+        cum_t_signed[0] = 0.0
+        np.cumsum(t_signed, out=cum_t_signed[1:])
+
+        cum_t_abs = np.empty(n_t + 1, dtype=np.float64)
+        cum_t_abs[0] = 0.0
+        np.cumsum(t_qty, out=cum_t_abs[1:])
+
+        t_end = np.searchsorted(t_ts, d_ts, side="left")
+        t_start_200 = np.searchsorted(t_ts, d_ts - 200, side="left")
+        t_start_1s = np.searchsorted(t_ts, d_ts - 1_000, side="left")
+        signed_200 = cum_t_signed[t_end] - cum_t_signed[t_start_200]
+        signed_1s = cum_t_signed[t_end] - cum_t_signed[t_start_1s]
+        abs_200 = cum_t_abs[t_end] - cum_t_abs[t_start_200]
+
+        tfi_200ms = np.where(has_q, _transform_event_flow(signed_200 / ref_depth, ofi_transform), 0.0)
+        tfi_1s = np.where(has_q, _transform_event_flow(signed_1s / ref_depth, ofi_transform), 0.0)
+        signed_trade_ratio_200ms = np.where(
+            abs_200 > 0.0,
+            signed_200 / np.where(abs_200 > 0.0, abs_200, 1.0),
+            0.0,
+        )
+    else:
+        tfi_200ms = np.zeros(n_d, dtype=np.float64)
+        tfi_1s = np.zeros(n_d, dtype=np.float64)
+        signed_trade_ratio_200ms = np.zeros(n_d, dtype=np.float64)
+
+    # Short-horizon trailing mid return over [d - 200ms, d) with gap guard.
+    past_target = d_ts - 200
+    past_q = np.searchsorted(q_ts, past_target, side="left") - 1
+    has_past = past_q >= 0
+    safe_past = np.maximum(past_q, 0)
+    past_age = past_target - q_ts[safe_past]
+    quote_age = d_ts - q_ts[last_q]
+    past_mid = 0.5 * (bid[safe_past] + ask[safe_past])
+    safe_past_mid = np.where(past_mid > 0.0, past_mid, 1.0)
+    fresh_ret = (
+        has_q
+        & has_past
+        & (quote_age <= max_quote_age_ms)
+        & (past_age <= max_quote_age_ms)
+        & (past_mid > 0.0)
+    )
+    ret_200ms_bps = np.where(fresh_ret, 10_000.0 * (cur_mid - past_mid) / safe_past_mid, 0.0)
+
+    # Short-horizon causal realized volatility over BBO price transitions in [d - vol_window_ms, d).
+    if len(chg_idx) > 0:
+        chg_ts = q_ts[chg_idx + 1]
+        dt_c = chg_ts - q_ts[chg_idx]
+        m0 = 0.5 * (bid[chg_idx] + ask[chg_idx])
+        m1 = 0.5 * (bid[chg_idx + 1] + ask[chg_idx + 1])
+        safe_m0 = np.where(m0 > 0.0, m0, 1.0)
+        step_ret = np.where((dt_c <= max_quote_age_ms) & (m0 > 0.0), 10_000.0 * (m1 - m0) / safe_m0, 0.0)
+        cum_r2 = np.empty(len(chg_idx) + 1, dtype=np.float64)
+        cum_r2[0] = 0.0
+        np.cumsum(step_ret * step_ret, out=cum_r2[1:])
+
+        c_end = np.searchsorted(chg_ts, d_ts, side="left")
+        c_start = np.searchsorted(chg_ts, d_ts - vol_window_ms, side="left")
+        vol_bps = np.where(
+            has_q & (quote_age <= max_quote_age_ms),
+            np.sqrt(np.maximum(cum_r2[c_end] - cum_r2[c_start], 0.0)),
+            0.0,
+        )
+    else:
+        vol_bps = np.zeros(n_d, dtype=np.float64)
+
+    features = np.empty((n_d, n_feat), dtype=np.float64)
+    features[:, 0] = top_imbalance
+    features[:, 1] = microprice_dev_bps
+    features[:, 2] = ofi_200ms
+    features[:, 3] = ofi_1s
+    features[:, 4] = tfi_200ms
+    features[:, 5] = tfi_1s
+    features[:, 6] = signed_trade_ratio_200ms
+    features[:, 7] = ret_200ms_bps
+    return d_ts, features, np.ascontiguousarray(vol_bps, dtype=np.float64)
+
+
+def fit_event_driven_alpha_weights(
+    train_stream: RawTickStream | PreparedTickStream | Sequence[RawTickStream | PreparedTickStream],
+    *,
+    horizon_ms: int = 1_000,
+    latency_ms: int = 25,
+    ridge_alpha: float = 100.0,
+    min_interval_ms: int = 50,
+    trade_burst_notional: float = 50_000.0,
+    trade_burst_count: int = 20,
+    quote_burst_count: int = 250,
+    heartbeat_ms: int = 1_000,
+    depth_window_ms: int = 60_000,
+    vol_window_ms: int = 5_000,
+    max_quote_age_ms: int = 5_000,
+    ofi_transform: EventOfiTransform = "signed_log",
+    purge_tail_ms: int = 0,
+) -> EventDrivenAlphaWeights:
+    """Fit standardized Ridge weights for event-driven alpha strictly on training stream(s).
+
+    Supports either a single `RawTickStream`/`PreparedTickStream` or a chronological sequence
+    of daily dev streams. Targets use strictly forward mid-returns over
+    `[d + latency_ms, d + latency_ms + horizon_ms]` within each stream so no cross-day
+    or holdout leakage can occur.
+    """
+    if horizon_ms <= 0:
+        raise ValueError("horizon_ms must be positive")
+    if latency_ms < 0:
+        raise ValueError("latency_ms must be non-negative")
+    if not math.isfinite(ridge_alpha) or ridge_alpha < 0.0:
+        raise ValueError("ridge_alpha must be finite and non-negative")
+    if purge_tail_ms < 0:
+        raise ValueError("purge_tail_ms must be non-negative")
+
+    streams: list[RawTickStream]
+    if isinstance(train_stream, (RawTickStream, PreparedTickStream)):
+        streams = [_unwrap_raw_stream(train_stream)]
+    else:
+        streams = [_unwrap_raw_stream(s) for s in train_stream]
+    if not streams:
+        raise ValueError("train_stream cannot be empty")
+
+    p = len(EVENT_ALPHA_FEATURE_NAMES)
+    n_total = 0
+    mean_x = np.zeros(p, dtype=np.float64)
+    mean_y = 0.0
+    s_xx = np.zeros((p, p), dtype=np.float64)
+    s_xy = np.zeros(p, dtype=np.float64)
+    s_yy = 0.0
+
+    for stream_idx, raw in enumerate(streams):
+        d_ts, x_mat, _ = _extract_event_alpha_features(
+            raw,
+            min_interval_ms=min_interval_ms,
+            trade_burst_notional=trade_burst_notional,
+            trade_burst_count=trade_burst_count,
+            quote_burst_count=quote_burst_count,
+            heartbeat_ms=heartbeat_ms,
+            depth_window_ms=depth_window_ms,
+            vol_window_ms=vol_window_ms,
+            max_quote_age_ms=max_quote_age_ms,
+            ofi_transform=ofi_transform,
+        )
+        if len(d_ts) == 0:
+            continue
+
+        q_ts = raw.quote_ts_ms
+        n_q = len(q_ts)
+        last_q_ts = int(q_ts[-1])
+        tail_cutoff = last_q_ts - (purge_tail_ms if stream_idx == len(streams) - 1 else 0)
+
+        entry_ts = d_ts + np.int64(latency_ms)
+        exit_ts = entry_ts + np.int64(horizon_ms)
+        idx_entry = np.searchsorted(q_ts, entry_ts, side="right") - 1
+        idx_exit = np.searchsorted(q_ts, exit_ts, side="right") - 1
+
+        in_bounds = (idx_entry >= 0) & (idx_exit >= 0) & (exit_ts <= tail_cutoff)
+        safe_e = np.clip(idx_entry, 0, n_q - 1)
+        safe_x = np.clip(idx_exit, 0, n_q - 1)
+        fresh = (
+            in_bounds
+            & ((entry_ts - q_ts[safe_e]) <= max_quote_age_ms)
+            & ((exit_ts - q_ts[safe_x]) <= max_quote_age_ms)
+        )
+        mid_e = 0.5 * (raw.bid[safe_e] + raw.ask[safe_e])
+        mid_x = 0.5 * (raw.bid[safe_x] + raw.ask[safe_x])
+        safe_mid_e = np.where(mid_e > 0.0, mid_e, 1.0)
+        y_all = np.where(fresh & (mid_e > 0.0), 10_000.0 * (mid_x - mid_e) / safe_mid_e, np.nan)
+
+        valid = fresh & np.isfinite(y_all) & np.all(np.isfinite(x_mat), axis=1)
+        n_b = int(np.sum(valid))
+        if n_b == 0:
+            continue
+
+        x_b = x_mat[valid]
+        y_b = y_all[valid]
+        mean_x_b = np.mean(x_b, axis=0)
+        mean_y_b = float(np.mean(y_b))
+        dx_b = x_b - mean_x_b
+        dy_b = y_b - mean_y_b
+        s_xx_b = dx_b.T @ dx_b
+        s_xy_b = dx_b.T @ dy_b
+        s_yy_b = float(np.dot(dy_b, dy_b))
+
+        # Chan's exact parallel covariance merge across days/batches.
+        if n_total == 0:
+            n_total = n_b
+            mean_x = mean_x_b
+            mean_y = mean_y_b
+            s_xx = s_xx_b
+            s_xy = s_xy_b
+            s_yy = s_yy_b
+        else:
+            n_new = n_total + n_b
+            delta_x = mean_x_b - mean_x
+            delta_y = mean_y_b - mean_y
+            w_merge = (n_total * n_b) / float(n_new)
+            s_xx = s_xx + s_xx_b + w_merge * np.outer(delta_x, delta_x)
+            s_xy = s_xy + s_xy_b + w_merge * delta_x * delta_y
+            s_yy = s_yy + s_yy_b + w_merge * (delta_y * delta_y)
+            mean_x = mean_x + delta_x * (n_b / float(n_new))
+            mean_y = mean_y + delta_y * (n_b / float(n_new))
+            n_total = n_new
+
+    if n_total < 2:
+        return EventDrivenAlphaWeights(
+            feature_names=EVENT_ALPHA_FEATURE_NAMES,
+            feature_mean=np.zeros(p, dtype=np.float64),
+            feature_std=np.ones(p, dtype=np.float64),
+            coef=np.zeros(p, dtype=np.float64),
+            intercept=float(mean_y) if n_total == 1 else 0.0,
+            horizon_ms=horizon_ms,
+            latency_ms=latency_ms,
+            ridge_alpha=ridge_alpha,
+            min_interval_ms=min_interval_ms,
+            trade_burst_notional=trade_burst_notional,
+            trade_burst_count=trade_burst_count,
+            quote_burst_count=quote_burst_count,
+            heartbeat_ms=heartbeat_ms,
+            depth_window_ms=depth_window_ms,
+            vol_window_ms=vol_window_ms,
+            max_quote_age_ms=max_quote_age_ms,
+            ofi_transform=ofi_transform,
+            n_train_samples=n_total,
+            train_r2=0.0,
+        )
+
+    var_x = np.maximum(np.diag(s_xx) / float(n_total), 0.0)
+    std_x = np.where(var_x > 1e-24, np.sqrt(var_x), 1.0)
+    inv_std = 1.0 / std_x
+    z_t_z = s_xx * np.outer(inv_std, inv_std)
+    z_t_y = s_xy * inv_std
+
+    reg_mat = z_t_z + ridge_alpha * np.eye(p, dtype=np.float64)
+    if ridge_alpha > 0.0:
+        coef = np.asarray(np.linalg.solve(reg_mat, z_t_y), dtype=np.float64)
+    else:
+        coef = np.asarray(np.linalg.lstsq(reg_mat, z_t_y, rcond=None)[0], dtype=np.float64)
+
+    sse = s_yy - 2.0 * float(np.dot(coef, z_t_y)) + float(coef @ z_t_z @ coef)
+    train_r2 = (1.0 - sse / s_yy) if s_yy > 1e-18 else 0.0
+
+    return EventDrivenAlphaWeights(
+        feature_names=EVENT_ALPHA_FEATURE_NAMES,
+        feature_mean=np.ascontiguousarray(mean_x, dtype=np.float64),
+        feature_std=np.ascontiguousarray(std_x, dtype=np.float64),
+        coef=np.ascontiguousarray(coef, dtype=np.float64),
+        intercept=float(mean_y),
+        horizon_ms=horizon_ms,
+        latency_ms=latency_ms,
+        ridge_alpha=ridge_alpha,
+        min_interval_ms=min_interval_ms,
+        trade_burst_notional=trade_burst_notional,
+        trade_burst_count=trade_burst_count,
+        quote_burst_count=quote_burst_count,
+        heartbeat_ms=heartbeat_ms,
+        depth_window_ms=depth_window_ms,
+        vol_window_ms=vol_window_ms,
+        max_quote_age_ms=max_quote_age_ms,
+        ofi_transform=ofi_transform,
+        n_train_samples=n_total,
+        train_r2=float(train_r2),
+    )
+
+
+def predict_event_driven_alpha(
+    eval_stream: RawTickStream | PreparedTickStream,
+    weights: EventDrivenAlphaWeights,
+    *,
+    min_interval_ms: int | None = None,
+    trade_burst_notional: float | None = None,
+    trade_burst_count: int | None = None,
+    quote_burst_count: int | None = None,
+    heartbeat_ms: int | None = None,
+    max_quote_age_ms: int | None = None,
+) -> AlphaSignalStream:
+    """Predict strictly causal (`t < signal_ts_ms`) event-driven alpha using fitted weights."""
+    raw = _unwrap_raw_stream(eval_stream)
+    d_ts, x_mat, vol_bps = _extract_event_alpha_features(
+        raw,
+        min_interval_ms=weights.min_interval_ms if min_interval_ms is None else min_interval_ms,
+        trade_burst_notional=(
+            weights.trade_burst_notional if trade_burst_notional is None else trade_burst_notional
+        ),
+        trade_burst_count=weights.trade_burst_count if trade_burst_count is None else trade_burst_count,
+        quote_burst_count=weights.quote_burst_count if quote_burst_count is None else quote_burst_count,
+        heartbeat_ms=weights.heartbeat_ms if heartbeat_ms is None else heartbeat_ms,
+        depth_window_ms=weights.depth_window_ms,
+        vol_window_ms=weights.vol_window_ms,
+        max_quote_age_ms=weights.max_quote_age_ms if max_quote_age_ms is None else max_quote_age_ms,
+        ofi_transform=weights.ofi_transform,
+    )
+    if len(d_ts) == 0:
+        return AlphaSignalStream(
+            signal_ts_ms=np.empty(0, dtype=np.int64),
+            alpha_bps=np.empty(0, dtype=np.float64),
+            vol_bps=np.empty(0, dtype=np.float64),
+        )
+
+    z = (x_mat - weights.feature_mean) / weights.feature_std
+    alpha = weights.intercept + z @ weights.coef
+    alpha = np.where(np.isfinite(alpha), alpha, 0.0)
+    return AlphaSignalStream(
+        signal_ts_ms=np.ascontiguousarray(d_ts, dtype=np.int64),
+        alpha_bps=np.ascontiguousarray(alpha, dtype=np.float64),
+        vol_bps=np.ascontiguousarray(vol_bps, dtype=np.float64),
+    )
+
+
+def build_event_driven_alpha_stream(
+    stream: RawTickStream | PreparedTickStream,
+    weights: EventDrivenAlphaWeights | NDArray[np.float64] | Sequence[float] | None = None,
+    *,
+    min_interval_ms: int | None = None,
+    trade_burst_notional: float | None = None,
+    trade_burst_count: int | None = None,
+    quote_burst_count: int | None = None,
+    heartbeat_ms: int | None = None,
+    depth_window_ms: int = 60_000,
+    vol_window_ms: int = 5_000,
+    max_quote_age_ms: int | None = None,
+    ofi_transform: EventOfiTransform = "signed_log",
+    intercept: float = 0.0,
+) -> AlphaSignalStream:
+    """Build a fast, strictly causal (`t < signal_ts_ms`) event-driven sub-second alpha stream.
+
+    - When `weights` is an `EventDrivenAlphaWeights` (from `fit_event_driven_alpha_weights`),
+      applies standardized out-of-sample Ridge predictions.
+    - When `weights` is a 1D coefficient vector of length `len(EVENT_ALPHA_FEATURE_NAMES)`,
+      applies `intercept + X @ weights` directly on the causal event features.
+    - When `weights` is `None`, applies a fixed zero-fit directional microstructure prior
+      (never fits on `stream`, guaranteeing zero in-sample leakage).
+    """
+    if isinstance(weights, EventDrivenAlphaWeights):
+        return predict_event_driven_alpha(
+            stream,
+            weights,
+            min_interval_ms=min_interval_ms,
+            trade_burst_notional=trade_burst_notional,
+            trade_burst_count=trade_burst_count,
+            quote_burst_count=quote_burst_count,
+            heartbeat_ms=heartbeat_ms,
+            max_quote_age_ms=max_quote_age_ms,
+        )
+
+    raw = _unwrap_raw_stream(stream)
+    d_ts, x_mat, vol_bps = _extract_event_alpha_features(
+        raw,
+        min_interval_ms=50 if min_interval_ms is None else min_interval_ms,
+        trade_burst_notional=50_000.0 if trade_burst_notional is None else trade_burst_notional,
+        trade_burst_count=20 if trade_burst_count is None else trade_burst_count,
+        quote_burst_count=250 if quote_burst_count is None else quote_burst_count,
+        heartbeat_ms=1_000 if heartbeat_ms is None else heartbeat_ms,
+        depth_window_ms=depth_window_ms,
+        vol_window_ms=vol_window_ms,
+        max_quote_age_ms=5_000 if max_quote_age_ms is None else max_quote_age_ms,
+        ofi_transform=ofi_transform,
+    )
+    if len(d_ts) == 0:
+        return AlphaSignalStream(
+            signal_ts_ms=np.empty(0, dtype=np.int64),
+            alpha_bps=np.empty(0, dtype=np.float64),
+            vol_bps=np.empty(0, dtype=np.float64),
+        )
+
+    if weights is None:
+        w_vec = np.asarray(_DEFAULT_EVENT_ALPHA_WEIGHTS, dtype=np.float64)
+    else:
+        w_vec = np.asarray(weights, dtype=np.float64)
+        if w_vec.ndim != 1 or len(w_vec) != len(EVENT_ALPHA_FEATURE_NAMES):
+            raise ValueError(
+                f"weights vector must be 1D with length {len(EVENT_ALPHA_FEATURE_NAMES)}, got shape {w_vec.shape}"
+            )
+    if not math.isfinite(intercept):
+        raise ValueError("intercept must be finite")
+
+    alpha = intercept + x_mat @ w_vec
+    alpha = np.where(np.isfinite(alpha), alpha, 0.0)
+    return AlphaSignalStream(
+        signal_ts_ms=np.ascontiguousarray(d_ts, dtype=np.int64),
+        alpha_bps=np.ascontiguousarray(alpha, dtype=np.float64),
+        vol_bps=np.ascontiguousarray(vol_bps, dtype=np.float64),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Latency Breakeven & Realized-Spread vs Turnover Pareto Frontier Sweep
+# ---------------------------------------------------------------------------
+
+
+def _fee_key(fee_bps: float) -> str:
+    return f"{fee_bps:.2f}"
+
+
+def _clone_config(
+    base: MarketMakerConfig,
+    *,
+    strategy: str | None = None,
+    maker_fee_bps: float | None = None,
+    order_latency_ms: int | None = None,
+    cancel_latency_ms: int | None = None,
+    queue_preserve_fraction: float | None = None,
+    passive_offset_ticks: int | None = None,
+    vol_spread_mult: float | None = None,
+    markout_horizons_ms: tuple[int, ...] | None = None,
+) -> MarketMakerConfig:
+    return MarketMakerConfig(
+        strategy=base.strategy if strategy is None else strategy,
+        quote_notional=base.quote_notional,
+        max_inventory_notional=base.max_inventory_notional,
+        tick_size=base.tick_size,
+        lot_size=base.lot_size,
+        maker_fee_bps=base.maker_fee_bps if maker_fee_bps is None else maker_fee_bps,
+        taker_fee_bps=base.taker_fee_bps,
+        order_latency_ms=base.order_latency_ms if order_latency_ms is None else order_latency_ms,
+        cancel_latency_ms=base.cancel_latency_ms if cancel_latency_ms is None else cancel_latency_ms,
+        queue_position_scale=base.queue_position_scale,
+        cancel_ahead_fraction=base.cancel_ahead_fraction,
+        quote_refresh_ms=base.quote_refresh_ms,
+        inventory_skew_bps=base.inventory_skew_bps,
+        inventory_risk_aversion=base.inventory_risk_aversion,
+        base_half_spread_bps=base.base_half_spread_bps,
+        alpha_skew_weight=base.alpha_skew_weight,
+        alpha_cancel_threshold_bps=base.alpha_cancel_threshold_bps,
+        alpha_backoff_ticks=base.alpha_backoff_ticks,
+        pull_adverse_quote=base.pull_adverse_quote,
+        improve_touch_on_alpha=base.improve_touch_on_alpha,
+        markout_horizons_ms=base.markout_horizons_ms if markout_horizons_ms is None else markout_horizons_ms,
+        initial_capital=base.initial_capital,
+        flatten_at_end=base.flatten_at_end,
+        periods_per_year=base.periods_per_year,
+        coalesce_same_price=base.coalesce_same_price,
+        queue_preserve_fraction=(
+            base.queue_preserve_fraction if queue_preserve_fraction is None else queue_preserve_fraction
+        ),
+        hysteresis_override_bps=base.hysteresis_override_bps,
+        passive_offset_ticks=base.passive_offset_ticks if passive_offset_ticks is None else passive_offset_ticks,
+        vol_spread_mult=base.vol_spread_mult if vol_spread_mult is None else vol_spread_mult,
+        min_spread_bps=base.min_spread_bps,
+    )
+
+
+@dataclass(frozen=True)
+class MMLatencyPoint:
+    strategy_label: str
+    strategy: str
+    signal_mode: str
+    latency_ms: int
+    fills_total: int
+    quotes_activated: int
+    fill_rate: float
+    turnover_notional: float
+    cancels_sent: int
+    adverse_cancels_sent: int
+    fills_during_cancel_flight: int
+    cancel_flight_fill_pct: float
+    hysteresis_holds: int
+    gross_spread_captured_bps: float
+    adverse_selection_bps: float
+    realized_spread_bps: float
+    markout_count: int
+    net_pnl_usd_by_fee: dict[str, float]
+    net_pnl_bps_by_fee: dict[str, float]
+    net_realized_spread_bps_by_fee: dict[str, float]
+    daily_sharpe_by_fee: dict[str, float]
+    peak_abs_inventory_notional: float
+    max_drawdown_usd: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy_label": self.strategy_label,
+            "strategy": self.strategy,
+            "signal_mode": self.signal_mode,
+            "latency_ms": self.latency_ms,
+            "fills_total": self.fills_total,
+            "quotes_activated": self.quotes_activated,
+            "fill_rate": self.fill_rate,
+            "turnover_notional": self.turnover_notional,
+            "cancels_sent": self.cancels_sent,
+            "adverse_cancels_sent": self.adverse_cancels_sent,
+            "fills_during_cancel_flight": self.fills_during_cancel_flight,
+            "cancel_flight_fill_pct": self.cancel_flight_fill_pct,
+            "hysteresis_holds": self.hysteresis_holds,
+            "gross_spread_captured_bps": self.gross_spread_captured_bps,
+            "adverse_selection_bps": self.adverse_selection_bps,
+            "realized_spread_bps": self.realized_spread_bps,
+            "markout_count": self.markout_count,
+            "net_pnl_usd_by_fee": dict(self.net_pnl_usd_by_fee),
+            "net_pnl_bps_by_fee": dict(self.net_pnl_bps_by_fee),
+            "net_realized_spread_bps_by_fee": dict(self.net_realized_spread_bps_by_fee),
+            "daily_sharpe_by_fee": dict(self.daily_sharpe_by_fee),
+            "peak_abs_inventory_notional": self.peak_abs_inventory_notional,
+            "max_drawdown_usd": self.max_drawdown_usd,
+        }
+
+
+@dataclass(frozen=True)
+class MMParetoPoint:
+    passive_offset_ticks: int
+    vol_spread_mult: float
+    queue_preserve_fraction: float
+    latency_ms: int
+    fills_total: int
+    quotes_activated: int
+    fill_rate: float
+    turnover_notional: float
+    cancels_sent: int
+    adverse_cancels_sent: int
+    fills_during_cancel_flight: int
+    cancel_flight_fill_pct: float
+    hysteresis_holds: int
+    gross_spread_captured_bps: float
+    adverse_selection_bps: float
+    realized_spread_bps: float
+    markout_count: int
+    net_pnl_usd_by_fee: dict[str, float]
+    net_pnl_bps_by_fee: dict[str, float]
+    net_realized_spread_bps_by_fee: dict[str, float]
+    peak_abs_inventory_notional: float
+    is_pareto_optimal: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passive_offset_ticks": self.passive_offset_ticks,
+            "vol_spread_mult": self.vol_spread_mult,
+            "queue_preserve_fraction": self.queue_preserve_fraction,
+            "latency_ms": self.latency_ms,
+            "fills_total": self.fills_total,
+            "quotes_activated": self.quotes_activated,
+            "fill_rate": self.fill_rate,
+            "turnover_notional": self.turnover_notional,
+            "cancels_sent": self.cancels_sent,
+            "adverse_cancels_sent": self.adverse_cancels_sent,
+            "fills_during_cancel_flight": self.fills_during_cancel_flight,
+            "cancel_flight_fill_pct": self.cancel_flight_fill_pct,
+            "hysteresis_holds": self.hysteresis_holds,
+            "gross_spread_captured_bps": self.gross_spread_captured_bps,
+            "adverse_selection_bps": self.adverse_selection_bps,
+            "realized_spread_bps": self.realized_spread_bps,
+            "markout_count": self.markout_count,
+            "net_pnl_usd_by_fee": dict(self.net_pnl_usd_by_fee),
+            "net_pnl_bps_by_fee": dict(self.net_pnl_bps_by_fee),
+            "net_realized_spread_bps_by_fee": dict(self.net_realized_spread_bps_by_fee),
+            "peak_abs_inventory_notional": self.peak_abs_inventory_notional,
+            "is_pareto_optimal": self.is_pareto_optimal,
+        }
+
+
+@dataclass(frozen=True)
+class MMLatencyParetoSweepResult:
+    latencies_ms: tuple[int, ...]
+    pareto_latency_ms: int
+    markout_horizon_ms: int
+    maker_fee_tiers_bps: tuple[float, ...]
+    latency_curve: list[MMLatencyPoint]
+    breakeven_latency_ms: dict[str, dict[str, float | None]]
+    realized_spread_breakeven_latency_ms: dict[str, dict[str, float | None]]
+    pareto_grid: list[MMParetoPoint]
+    pareto_frontier: list[MMParetoPoint]
+    elapsed_seconds: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "latencies_ms": list(self.latencies_ms),
+            "pareto_latency_ms": self.pareto_latency_ms,
+            "markout_horizon_ms": self.markout_horizon_ms,
+            "maker_fee_tiers_bps": list(self.maker_fee_tiers_bps),
+            "latency_curve": [pt.to_dict() for pt in self.latency_curve],
+            "breakeven_latency_ms": {
+                strat: dict(fees) for strat, fees in self.breakeven_latency_ms.items()
+            },
+            "realized_spread_breakeven_latency_ms": {
+                strat: dict(fees) for strat, fees in self.realized_spread_breakeven_latency_ms.items()
+            },
+            "pareto_grid": [pt.to_dict() for pt in self.pareto_grid],
+            "pareto_frontier": [pt.to_dict() for pt in self.pareto_frontier],
+            "elapsed_seconds": self.elapsed_seconds,
+        }
+
+
+def _estimate_breakeven_latency(pairs: Sequence[tuple[int, float]]) -> float | None:
+    """Estimate highest latency (ms) where performance >= 0 via piecewise-linear interpolation.
+
+    Returns `None` if performance is negative at every tested latency, `float(max_lat)` if
+    non-negative across the entire grid, or the linearly interpolated crossing latency.
+    """
+    if not pairs:
+        return None
+    ordered = sorted(pairs, key=lambda item: item[0])
+    nonneg_indices = [i for i, (_, val) in enumerate(ordered) if val >= 0.0]
+    if not nonneg_indices:
+        return None
+    last_pos = nonneg_indices[-1]
+    if last_pos == len(ordered) - 1:
+        return float(ordered[last_pos][0])
+    l0, y0 = ordered[last_pos]
+    l1, y1 = ordered[last_pos + 1]
+    denom = y0 - y1
+    if denom <= 1e-18:
+        return float(l0)
+    return float(l0 + (l1 - l0) * (y0 / denom))
+
+
+def _compute_breakeven_maps(
+    latency_curve: Sequence[MMLatencyPoint],
+    maker_fee_tiers_bps: Sequence[float],
+) -> tuple[dict[str, dict[str, float | None]], dict[str, dict[str, float | None]]]:
+    labels: list[str] = []
+    for pt in latency_curve:
+        if pt.strategy_label not in labels:
+            labels.append(pt.strategy_label)
+    pnl_be: dict[str, dict[str, float | None]] = {}
+    rs_be: dict[str, dict[str, float | None]] = {}
+    for label in labels:
+        pts = [pt for pt in latency_curve if pt.strategy_label == label]
+        pnl_be[label] = {}
+        rs_be[label] = {}
+        for fee in maker_fee_tiers_bps:
+            fkey = _fee_key(fee)
+            pnl_pairs = [(pt.latency_ms, pt.net_pnl_bps_by_fee[fkey]) for pt in pts if pt.fills_total > 0]
+            rs_pairs = [(pt.latency_ms, pt.net_realized_spread_bps_by_fee[fkey]) for pt in pts if pt.markout_count > 0]
+            pnl_be[label][fkey] = _estimate_breakeven_latency(pnl_pairs)
+            rs_be[label][fkey] = _estimate_breakeven_latency(rs_pairs)
+    return pnl_be, rs_be
+
+
+def _mark_pareto_frontier(points: Sequence[MMParetoPoint]) -> tuple[list[MMParetoPoint], list[MMParetoPoint]]:
+    """Mark active points non-dominated in `(realized_spread_bps, turnover_notional)`."""
+    n = len(points)
+    is_opt = [False] * n
+    for i, a in enumerate(points):
+        if a.fills_total <= 0 or a.turnover_notional <= 0.0:
+            continue
+        dominated = False
+        for j, b in enumerate(points):
+            if i == j or b.fills_total <= 0 or b.turnover_notional <= 0.0:
+                continue
+            if (
+                b.realized_spread_bps >= a.realized_spread_bps - 1e-12
+                and b.turnover_notional >= a.turnover_notional - 1e-9
+                and (
+                    b.realized_spread_bps > a.realized_spread_bps + 1e-12
+                    or b.turnover_notional > a.turnover_notional + 1e-9
+                )
+            ):
+                dominated = True
+                break
+        if not dominated:
+            is_opt[i] = True
+
+    updated: list[MMParetoPoint] = []
+    frontier: list[MMParetoPoint] = []
+    for pt, opt in zip(points, is_opt, strict=True):
+        new_pt = MMParetoPoint(
+            passive_offset_ticks=pt.passive_offset_ticks,
+            vol_spread_mult=pt.vol_spread_mult,
+            queue_preserve_fraction=pt.queue_preserve_fraction,
+            latency_ms=pt.latency_ms,
+            fills_total=pt.fills_total,
+            quotes_activated=pt.quotes_activated,
+            fill_rate=pt.fill_rate,
+            turnover_notional=pt.turnover_notional,
+            cancels_sent=pt.cancels_sent,
+            adverse_cancels_sent=pt.adverse_cancels_sent,
+            fills_during_cancel_flight=pt.fills_during_cancel_flight,
+            cancel_flight_fill_pct=pt.cancel_flight_fill_pct,
+            hysteresis_holds=pt.hysteresis_holds,
+            gross_spread_captured_bps=pt.gross_spread_captured_bps,
+            adverse_selection_bps=pt.adverse_selection_bps,
+            realized_spread_bps=pt.realized_spread_bps,
+            markout_count=pt.markout_count,
+            net_pnl_usd_by_fee=dict(pt.net_pnl_usd_by_fee),
+            net_pnl_bps_by_fee=dict(pt.net_pnl_bps_by_fee),
+            net_realized_spread_bps_by_fee=dict(pt.net_realized_spread_bps_by_fee),
+            peak_abs_inventory_notional=pt.peak_abs_inventory_notional,
+            is_pareto_optimal=opt,
+        )
+        updated.append(new_pt)
+        if opt:
+            frontier.append(new_pt)
+
+    frontier.sort(key=lambda item: (item.turnover_notional, -item.realized_spread_bps))
+    return updated, frontier
+
+
+def run_mm_latency_pareto_sweep(
+    stream: RawTickStream | PreparedTickStream,
+    *,
+    base_config: MarketMakerConfig,
+    signals_1hz: AlphaSignalStream | None = None,
+    signals_event: AlphaSignalStream | None = None,
+    event_weights: EventDrivenAlphaWeights | None = None,
+    latencies_ms: Sequence[int] = (0, 1, 2, 5, 10, 25, 100),
+    passive_offset_grid: Sequence[int] = (0, 1, 2),
+    vol_spread_grid: Sequence[float] = (0.0, 0.25, 0.5),
+    queue_preserve_grid: Sequence[float] = (0.0, 0.35, 0.7),
+    maker_fee_tiers_bps: Sequence[float] = (-0.2, 0.0),
+    pareto_latency_ms: int | None = None,
+    markout_horizon_ms: int = 1_000,
+    run_latency_curve: bool = True,
+    run_pareto: bool = True,
+) -> MMLatencyParetoSweepResult:
+    """Prepare the tick stream ONCE and sweep (a) latency breakeven curves and (b) Pareto frontier."""
+    t0 = time.perf_counter()
+    validate_config(base_config)
+    if markout_horizon_ms <= 0:
+        raise ValueError("markout_horizon_ms must be positive")
+    if any(lat < 0 for lat in latencies_ms):
+        raise ValueError("latencies_ms must be non-negative")
+    if any(off < 0 for off in passive_offset_grid):
+        raise ValueError("passive_offset_grid must be non-negative")
+    if any(not math.isfinite(v) or v < 0.0 for v in vol_spread_grid):
+        raise ValueError("vol_spread_grid must be finite and non-negative")
+    if any(not math.isfinite(q) or not 0.0 <= q <= 1.0 for q in queue_preserve_grid):
+        raise ValueError("queue_preserve_grid must be finite and in [0, 1]")
+    if not maker_fee_tiers_bps:
+        raise ValueError("maker_fee_tiers_bps cannot be empty")
+
+    raw_stream = _unwrap_raw_stream(stream)
+    if signals_event is not None:
+        sig_ev = signals_event
+    elif event_weights is not None:
+        sig_ev = predict_event_driven_alpha(raw_stream, event_weights)
+    else:
+        sig_ev = build_event_driven_alpha_stream(raw_stream)
+
+    extra_ts: list[NDArray[np.int64]] = []
+    if signals_1hz is not None and len(signals_1hz.signal_ts_ms) > 0:
+        extra_ts.append(signals_1hz.signal_ts_ms)
+    if isinstance(stream, PreparedTickStream):
+        prepared = stream
+    else:
+        prepared = prepare_tick_stream(
+            raw_stream,
+            sig_ev,
+            coalesce_same_price=base_config.coalesce_same_price,
+            extra_signal_ts_ms=extra_ts if extra_ts else None,
+        )
+
+    buffers = _build_sim_buffers(prepared, base_config.cancel_ahead_fraction)
+    horizons = (
+        base_config.markout_horizons_ms
+        if markout_horizon_ms in base_config.markout_horizons_ms
+        else tuple(sorted((*base_config.markout_horizons_ms, markout_horizon_ms)))
+    )
+    fee_tiers = tuple(float(f) for f in maker_fee_tiers_bps)
+    lat_tuple = tuple(int(lat) for lat in latencies_ms)
+    p_lat = base_config.order_latency_ms if pareto_latency_ms is None else int(pareto_latency_ms)
+    if p_lat < 0:
+        raise ValueError("pareto_latency_ms must be non-negative")
+
+    latency_curve: list[MMLatencyPoint] = []
+    if run_latency_curve:
+        specs: list[tuple[str, str, str, AlphaSignalStream | None]] = [
+            ("naive_mm", "naive_mm", "none", None),
+            ("inventory_mm", "inventory_mm", "none", None),
+        ]
+        if signals_1hz is not None:
+            specs.append(("alpha_skew_mm_1hz", "alpha_skew_mm", "1hz", signals_1hz))
+        specs.append(("alpha_skew_mm_event", "alpha_skew_mm", "event_driven", sig_ev))
+        specs.append(("queue_preserve_mm", "queue_preserve_mm", "event_driven", sig_ev))
+
+        for lat in lat_tuple:
+            for label, strat, sig_mode, sig_stream in specs:
+                cfg = _clone_config(
+                    base_config,
+                    strategy=strat,
+                    maker_fee_bps=0.0,
+                    order_latency_ms=lat,
+                    cancel_latency_ms=lat,
+                    markout_horizons_ms=horizons,
+                )
+                base_res = _simulate_with_buffers(buffers, cfg, signals=sig_stream, return_fills=True)
+                pnl_usd_map: dict[str, float] = {}
+                pnl_bps_map: dict[str, float] = {}
+                net_rs_map: dict[str, float] = {}
+                sharpe_map: dict[str, float] = {}
+                for fee in fee_tiers:
+                    fkey = _fee_key(fee)
+                    rep = (
+                        base_res
+                        if abs(fee) <= 1e-12
+                        else reprice_with_maker_fee(base_res, fee, periods_per_year=base_config.periods_per_year)
+                    )
+                    pnl_usd_map[fkey] = rep.net_flattened_pnl_usd
+                    pnl_bps_map[fkey] = rep.net_pnl_bps_on_turnover
+                    net_rs_map[fkey] = rep.net_realized_spread_bps.get(markout_horizon_ms, 0.0)
+                    sharpe_map[fkey] = rep.daily_sharpe
+
+                cxl_flight_pct = (
+                    100.0 * base_res.fills_during_cancel_flight / base_res.fills_total
+                    if base_res.fills_total > 0
+                    else 0.0
+                )
+                latency_curve.append(
+                    MMLatencyPoint(
+                        strategy_label=label,
+                        strategy=strat,
+                        signal_mode=sig_mode,
+                        latency_ms=lat,
+                        fills_total=base_res.fills_total,
+                        quotes_activated=base_res.quotes_activated,
+                        fill_rate=base_res.fill_rate,
+                        turnover_notional=base_res.turnover_notional,
+                        cancels_sent=base_res.cancels_sent,
+                        adverse_cancels_sent=base_res.adverse_cancels_sent,
+                        fills_during_cancel_flight=base_res.fills_during_cancel_flight,
+                        cancel_flight_fill_pct=cxl_flight_pct,
+                        hysteresis_holds=base_res.hysteresis_holds,
+                        gross_spread_captured_bps=base_res.gross_spread_captured_bps,
+                        adverse_selection_bps=base_res.adverse_selection_bps.get(markout_horizon_ms, 0.0),
+                        realized_spread_bps=base_res.realized_spread_bps.get(markout_horizon_ms, 0.0),
+                        markout_count=base_res.markout_counts.get(markout_horizon_ms, 0),
+                        net_pnl_usd_by_fee=pnl_usd_map,
+                        net_pnl_bps_by_fee=pnl_bps_map,
+                        net_realized_spread_bps_by_fee=net_rs_map,
+                        daily_sharpe_by_fee=sharpe_map,
+                        peak_abs_inventory_notional=base_res.peak_abs_inventory_notional,
+                        max_drawdown_usd=base_res.max_drawdown_usd,
+                    )
+                )
+
+    pnl_be, rs_be = _compute_breakeven_maps(latency_curve, fee_tiers)
+
+    raw_pareto: list[MMParetoPoint] = []
+    if run_pareto:
+        for offset in passive_offset_grid:
+            for vmult in vol_spread_grid:
+                for qpf in queue_preserve_grid:
+                    cfg = _clone_config(
+                        base_config,
+                        strategy="queue_preserve_mm",
+                        maker_fee_bps=0.0,
+                        order_latency_ms=p_lat,
+                        cancel_latency_ms=p_lat,
+                        passive_offset_ticks=int(offset),
+                        vol_spread_mult=float(vmult),
+                        queue_preserve_fraction=float(qpf),
+                        markout_horizons_ms=horizons,
+                    )
+                    base_res = _simulate_with_buffers(buffers, cfg, signals=sig_ev, return_fills=False)
+                    pnl_usd_map = {}
+                    pnl_bps_map = {}
+                    net_rs_map = {}
+                    for fee in fee_tiers:
+                        fkey = _fee_key(fee)
+                        rep = (
+                            base_res
+                            if abs(fee) <= 1e-12
+                            else reprice_with_maker_fee(base_res, fee, periods_per_year=base_config.periods_per_year)
+                        )
+                        pnl_usd_map[fkey] = rep.net_flattened_pnl_usd
+                        pnl_bps_map[fkey] = rep.net_pnl_bps_on_turnover
+                        net_rs_map[fkey] = rep.net_realized_spread_bps.get(markout_horizon_ms, 0.0)
+
+                    cxl_flight_pct = (
+                        100.0 * base_res.fills_during_cancel_flight / base_res.fills_total
+                        if base_res.fills_total > 0
+                        else 0.0
+                    )
+                    raw_pareto.append(
+                        MMParetoPoint(
+                            passive_offset_ticks=int(offset),
+                            vol_spread_mult=float(vmult),
+                            queue_preserve_fraction=float(qpf),
+                            latency_ms=p_lat,
+                            fills_total=base_res.fills_total,
+                            quotes_activated=base_res.quotes_activated,
+                            fill_rate=base_res.fill_rate,
+                            turnover_notional=base_res.turnover_notional,
+                            cancels_sent=base_res.cancels_sent,
+                            adverse_cancels_sent=base_res.adverse_cancels_sent,
+                            fills_during_cancel_flight=base_res.fills_during_cancel_flight,
+                            cancel_flight_fill_pct=cxl_flight_pct,
+                            hysteresis_holds=base_res.hysteresis_holds,
+                            gross_spread_captured_bps=base_res.gross_spread_captured_bps,
+                            adverse_selection_bps=base_res.adverse_selection_bps.get(markout_horizon_ms, 0.0),
+                            realized_spread_bps=base_res.realized_spread_bps.get(markout_horizon_ms, 0.0),
+                            markout_count=base_res.markout_counts.get(markout_horizon_ms, 0),
+                            net_pnl_usd_by_fee=pnl_usd_map,
+                            net_pnl_bps_by_fee=pnl_bps_map,
+                            net_realized_spread_bps_by_fee=net_rs_map,
+                            peak_abs_inventory_notional=base_res.peak_abs_inventory_notional,
+                            is_pareto_optimal=False,
+                        )
+                    )
+
+    pareto_grid, pareto_frontier = _mark_pareto_frontier(raw_pareto)
+
+    return MMLatencyParetoSweepResult(
+        latencies_ms=lat_tuple,
+        pareto_latency_ms=p_lat,
+        markout_horizon_ms=markout_horizon_ms,
+        maker_fee_tiers_bps=fee_tiers,
+        latency_curve=latency_curve,
+        breakeven_latency_ms=pnl_be,
+        realized_spread_breakeven_latency_ms=rs_be,
+        pareto_grid=pareto_grid,
+        pareto_frontier=pareto_frontier,
+        elapsed_seconds=time.perf_counter() - t0,
+    )
+
+
+def aggregate_mm_latency_pareto_sweeps(
+    sweeps: Sequence[MMLatencyParetoSweepResult],
+) -> MMLatencyParetoSweepResult:
+    """Aggregate multiple daily `MMLatencyParetoSweepResult` runs into one multi-day summary."""
+    if not sweeps:
+        raise ValueError("sweeps cannot be empty")
+    ref = sweeps[0]
+    fee_tiers = ref.maker_fee_tiers_bps
+    fee_keys = [_fee_key(f) for f in fee_tiers]
+
+    # Aggregate latency curve points by (latency_ms, strategy_label) preserving insertion order.
+    lat_groups: dict[tuple[int, str], list[MMLatencyPoint]] = {}
+    for sw in sweeps:
+        for pt in sw.latency_curve:
+            lat_groups.setdefault((pt.latency_ms, pt.strategy_label), []).append(pt)
+
+    agg_latency: list[MMLatencyPoint] = []
+    for pts in lat_groups.values():
+        p0 = pts[0]
+        fills_total = sum(p.fills_total for p in pts)
+        quotes_activated = sum(p.quotes_activated for p in pts)
+        filled_quotes_est = sum(p.fill_rate * p.quotes_activated for p in pts)
+        fill_rate = filled_quotes_est / quotes_activated if quotes_activated > 0 else 0.0
+        turnover = sum(p.turnover_notional for p in pts)
+        cancels = sum(p.cancels_sent for p in pts)
+        adv_cancels = sum(p.adverse_cancels_sent for p in pts)
+        cxl_fills = sum(p.fills_during_cancel_flight for p in pts)
+        cxl_pct = 100.0 * cxl_fills / fills_total if fills_total > 0 else 0.0
+        hyst_holds = sum(p.hysteresis_holds for p in pts)
+        mk_cnt = sum(p.markout_count for p in pts)
+
+        gross_sp = (
+            sum(p.gross_spread_captured_bps * p.turnover_notional for p in pts) / turnover
+            if turnover > 0.0
+            else 0.0
+        )
+        mk_weights = [
+            (p.turnover_notional * (p.markout_count / p.fills_total)) if p.fills_total > 0 else 0.0
+            for p in pts
+        ]
+        mw_sum = sum(mk_weights)
+        adv_sel = (
+            sum(w * p.adverse_selection_bps for w, p in zip(mk_weights, pts, strict=True)) / mw_sum
+            if mw_sum > 0.0
+            else 0.0
+        )
+        real_sp = (
+            sum(w * p.realized_spread_bps for w, p in zip(mk_weights, pts, strict=True)) / mw_sum
+            if mw_sum > 0.0
+            else 0.0
+        )
+
+        pnl_usd_map: dict[str, float] = {}
+        pnl_bps_map: dict[str, float] = {}
+        net_rs_map: dict[str, float] = {}
+        sharpe_map: dict[str, float] = {}
+        for fee, fkey in zip(fee_tiers, fee_keys, strict=True):
+            total_usd = sum(p.net_pnl_usd_by_fee.get(fkey, 0.0) for p in pts)
+            pnl_usd_map[fkey] = total_usd
+            pnl_bps_map[fkey] = (total_usd / turnover * 10_000.0) if turnover > 0.0 else 0.0
+            net_rs_map[fkey] = (real_sp - fee) if mk_cnt > 0 else 0.0
+            sharpe_map[fkey] = _sharpe([p.net_pnl_usd_by_fee.get(fkey, 0.0) for p in pts])
+
+        agg_latency.append(
+            MMLatencyPoint(
+                strategy_label=p0.strategy_label,
+                strategy=p0.strategy,
+                signal_mode=p0.signal_mode,
+                latency_ms=p0.latency_ms,
+                fills_total=fills_total,
+                quotes_activated=quotes_activated,
+                fill_rate=fill_rate,
+                turnover_notional=turnover,
+                cancels_sent=cancels,
+                adverse_cancels_sent=adv_cancels,
+                fills_during_cancel_flight=cxl_fills,
+                cancel_flight_fill_pct=cxl_pct,
+                hysteresis_holds=hyst_holds,
+                gross_spread_captured_bps=gross_sp,
+                adverse_selection_bps=adv_sel,
+                realized_spread_bps=real_sp,
+                markout_count=mk_cnt,
+                net_pnl_usd_by_fee=pnl_usd_map,
+                net_pnl_bps_by_fee=pnl_bps_map,
+                net_realized_spread_bps_by_fee=net_rs_map,
+                daily_sharpe_by_fee=sharpe_map,
+                peak_abs_inventory_notional=max(p.peak_abs_inventory_notional for p in pts),
+                max_drawdown_usd=max(p.max_drawdown_usd for p in pts),
+            )
+        )
+
+    pnl_be, rs_be = _compute_breakeven_maps(agg_latency, fee_tiers)
+
+    pareto_groups: dict[tuple[int, float, float], list[MMParetoPoint]] = {}
+    for sw in sweeps:
+        for p_pt in sw.pareto_grid:
+            pareto_groups.setdefault(
+                (p_pt.passive_offset_ticks, p_pt.vol_spread_mult, p_pt.queue_preserve_fraction), []
+            ).append(p_pt)
+
+    raw_pareto: list[MMParetoPoint] = []
+    for p_pts in pareto_groups.values():
+        pp0 = p_pts[0]
+        fills_total = sum(p.fills_total for p in p_pts)
+        quotes_activated = sum(p.quotes_activated for p in p_pts)
+        filled_quotes_est = sum(p.fill_rate * p.quotes_activated for p in p_pts)
+        fill_rate = filled_quotes_est / quotes_activated if quotes_activated > 0 else 0.0
+        turnover = sum(p.turnover_notional for p in p_pts)
+        cancels = sum(p.cancels_sent for p in p_pts)
+        adv_cancels = sum(p.adverse_cancels_sent for p in p_pts)
+        cxl_fills = sum(p.fills_during_cancel_flight for p in p_pts)
+        cxl_pct = 100.0 * cxl_fills / fills_total if fills_total > 0 else 0.0
+        hyst_holds = sum(p.hysteresis_holds for p in p_pts)
+        mk_cnt = sum(p.markout_count for p in p_pts)
+
+        gross_sp = (
+            sum(p.gross_spread_captured_bps * p.turnover_notional for p in p_pts) / turnover
+            if turnover > 0.0
+            else 0.0
+        )
+        mk_weights = [
+            (p.turnover_notional * (p.markout_count / p.fills_total)) if p.fills_total > 0 else 0.0
+            for p in p_pts
+        ]
+        mw_sum = sum(mk_weights)
+        adv_sel = (
+            sum(w * p.adverse_selection_bps for w, p in zip(mk_weights, p_pts, strict=True)) / mw_sum
+            if mw_sum > 0.0
+            else 0.0
+        )
+        real_sp = (
+            sum(w * p.realized_spread_bps for w, p in zip(mk_weights, p_pts, strict=True)) / mw_sum
+            if mw_sum > 0.0
+            else 0.0
+        )
+        pnl_usd_map = {}
+        pnl_bps_map = {}
+        net_rs_map = {}
+        for fee, fkey in zip(fee_tiers, fee_keys, strict=True):
+            total_usd = sum(p.net_pnl_usd_by_fee.get(fkey, 0.0) for p in p_pts)
+            pnl_usd_map[fkey] = total_usd
+            pnl_bps_map[fkey] = (total_usd / turnover * 10_000.0) if turnover > 0.0 else 0.0
+            net_rs_map[fkey] = (real_sp - fee) if mk_cnt > 0 else 0.0
+
+        raw_pareto.append(
+            MMParetoPoint(
+                passive_offset_ticks=pp0.passive_offset_ticks,
+                vol_spread_mult=pp0.vol_spread_mult,
+                queue_preserve_fraction=pp0.queue_preserve_fraction,
+                latency_ms=pp0.latency_ms,
+                fills_total=fills_total,
+                quotes_activated=quotes_activated,
+                fill_rate=fill_rate,
+                turnover_notional=turnover,
+                cancels_sent=cancels,
+                adverse_cancels_sent=adv_cancels,
+                fills_during_cancel_flight=cxl_fills,
+                cancel_flight_fill_pct=cxl_pct,
+                hysteresis_holds=hyst_holds,
+                gross_spread_captured_bps=gross_sp,
+                adverse_selection_bps=adv_sel,
+                realized_spread_bps=real_sp,
+                markout_count=mk_cnt,
+                net_pnl_usd_by_fee=pnl_usd_map,
+                net_pnl_bps_by_fee=pnl_bps_map,
+                net_realized_spread_bps_by_fee=net_rs_map,
+                peak_abs_inventory_notional=max(p.peak_abs_inventory_notional for p in p_pts),
+                is_pareto_optimal=False,
+            )
+        )
+
+    pareto_grid, pareto_frontier = _mark_pareto_frontier(raw_pareto)
+    return MMLatencyParetoSweepResult(
+        latencies_ms=ref.latencies_ms,
+        pareto_latency_ms=ref.pareto_latency_ms,
+        markout_horizon_ms=ref.markout_horizon_ms,
+        maker_fee_tiers_bps=fee_tiers,
+        latency_curve=agg_latency,
+        breakeven_latency_ms=pnl_be,
+        realized_spread_breakeven_latency_ms=rs_be,
+        pareto_grid=pareto_grid,
+        pareto_frontier=pareto_frontier,
+        elapsed_seconds=sum(sw.elapsed_seconds for sw in sweeps),
+    )
