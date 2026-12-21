@@ -573,7 +573,14 @@ def _predict_3class_probs(
         probs[:, only_col] = 1.0 - 2e-6
         return probs
 
-    clf = LogisticRegression(C=c_reg, max_iter=200, solver="lbfgs")
+    if not c_reg > 0:
+        raise ValueError("c_reg must be positive")
+    clf = LogisticRegression(max_iter=200, solver="lbfgs")
+    # scikit-learn 1.10 replaced inverse regularization C with alpha = 1 / C.
+    if "alpha" in clf.get_params(deep=False):
+        clf.set_params(alpha=1.0 / c_reg)
+    else:
+        clf.set_params(C=c_reg)
     clf.fit(z_train, y_train)
     raw = np.asarray(clf.predict_proba(z_test), dtype=np.float64)
     aligned = np.full((n_test, 3), 1e-9, dtype=np.float64)

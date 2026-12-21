@@ -18,6 +18,7 @@ from lob_forge.models import (
     OnlineRLSAlpha,
     PurgedWalkForwardCV,
     RidgeExpectedEdge,
+    _predict_3class_probs,
     analyze_horizon_latency_decay,
     compare_batch_vs_online_rls,
     decay_results_to_dataframe,
@@ -156,6 +157,19 @@ def test_expected_edge_models_and_hgb_disables_early_stopping() -> None:
         preds = alpha_model.predict_alpha_bps(x[300:])
         corr = float(np.corrcoef(preds, y_long[300:])[0, 1])
         assert corr > 0.85
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_direction_probabilities_keep_inverse_regularization() -> None:
+    train = np.arange(-3, 4, dtype=np.float64)[:, None]
+    labels = np.array([-1, -1, 0, 0, 0, 1, 1], dtype=np.int8)
+    test = np.array([[-2.0], [0.0], [2.0]])
+    probs = _predict_3class_probs(train, labels, test, c_reg=0.25)
+
+    # Reference probabilities from the original C=0.25 fit, columns ordered -1, 0, +1.
+    np.testing.assert_allclose(probs[0], [0.513347, 0.418642, 0.068011], atol=2e-4)
+    np.testing.assert_allclose(probs[2], probs[0, ::-1], atol=1e-8)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0)
 
 
 def test_analyze_horizon_latency_decay_measures_signal_and_decomposition() -> None:

@@ -46,7 +46,7 @@ import polars as pl
 import yaml
 from numpy.typing import NDArray
 from scipy import stats
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import Ridge
 
 from lob_forge.binance_vision import archive_key, download_archive, sha256_file
 from lob_forge.cpp_book import benchmark_l2_replay
@@ -119,6 +119,7 @@ from lob_forge.models import (
     PurgedWalkForwardCV,
     RidgeExpectedEdge,
     RLSModelMetrics,
+    _predict_3class_probs,
     compare_batch_vs_online_rls,
     long_net_edge_bps,
     run_purged_taker_walk_forward,
@@ -569,29 +570,6 @@ def _full_causal_feature_cols(symbol: str, *, delay_suffix: str = "") -> list[st
     return cols
 
 
-def _fit_predict_3class_probs(
-    z_train: NDArray[np.float64],
-    y_train: NDArray[np.int8],
-    z_test: NDArray[np.float64],
-    *,
-    c_reg: float = 1.0,
-) -> NDArray[np.float64]:
-    classes = np.unique(y_train)
-    n_test = z_test.shape[0]
-    if classes.size < 2:
-        probs = np.full((n_test, 3), 1e-6, dtype=np.float64)
-        probs[:, int(classes[0]) + 1] = 1.0 - 2e-6
-        return probs
-    clf = LogisticRegression(C=c_reg, max_iter=200, solver="lbfgs")
-    clf.fit(z_train, y_train)
-    raw = np.asarray(clf.predict_proba(z_test), dtype=np.float64)
-    aligned = np.full((n_test, 3), 1e-9, dtype=np.float64)
-    for col_idx, cls_val in enumerate(clf.classes_):
-        aligned[:, int(cls_val) + 1] = raw[:, col_idx]
-    aligned /= np.sum(aligned, axis=1, keepdims=True)
-    return aligned
-
-
 def _evaluate_decay_surface(
     feat_df: pl.DataFrame,
     tgt_df: pl.DataFrame,
@@ -669,7 +647,7 @@ def _evaluate_decay_surface(
             label_col = f"label_{tag}"
             if lat == primary_latency_ms and label_col in tgt_df.columns:
                 y_cls = np.asarray(tgt_df[label_col].to_numpy(), dtype=np.int8)
-                probs = _fit_predict_3class_probs(z_tr, y_cls[tr_mask], z_te)
+                probs = _predict_3class_probs(z_tr, y_cls[tr_mask], z_te)
                 decomp = decompose_log_loss(y_cls[te_mask], probs)
                 decomp_dict = {
                     "total_log_loss": decomp.total_log_loss,
