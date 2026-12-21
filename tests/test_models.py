@@ -159,7 +159,7 @@ def test_expected_edge_models_and_hgb_disables_early_stopping() -> None:
         assert corr > 0.85
 
 
-@pytest.mark.filterwarnings("error::FutureWarning")
+@pytest.mark.filterwarnings("error")
 def test_direction_probabilities_keep_inverse_regularization() -> None:
     train = np.arange(-3, 4, dtype=np.float64)[:, None]
     labels = np.array([-1, -1, 0, 0, 0, 1, 1], dtype=np.int8)
