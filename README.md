@@ -109,6 +109,10 @@ make reproduce-fast    # Bounded fast dev reproduction across regimes + bounded 
 make reproduce         # Full 20-day multi-regime + real 500-level L2 + portfolio MM study
 ```
 
+Fast runs put the summary, figures and holdout manifest in `artifacts/fast/` by default. Use `--fast` again with `--figures-only` or `--update-study-f` to work on those outputs. Full runs retain the paths in `configs/study.yaml`. Explicit `--output-summary` and `--figures-dir` paths take precedence.
+
+Declare each regime’s days once in increasing ISO date order. All fast dates must belong to that regime’s full development window. A terminal test day cannot appear in another regime. New summaries and holdout manifests record both the configuration digest (`config_sha256`) and the input archive digest (`input_manifest_sha256`). Partial updates check the mode, windows and configuration digest when present.
+
 ### Concise CLI (`lob-forge`)
 
 The package installs `lob-forge` (and alias `microstructure-alpha-lab`) with **11 focused subcommands**:
