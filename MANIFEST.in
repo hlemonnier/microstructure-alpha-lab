@@ -8,7 +8,7 @@ recursive-include examples/fixtures *.csv
 recursive-include docs *.md *.json *.png
 recursive-include scripts *.py *.sh
 recursive-include tests *.py
-global-exclude *.py[cod] *.so *.dylib *.dll *.o *.a *.bak *.tmp *.swp .DS_Store
+# Include only the source and fixture types listed above.
 prune data/raw
 prune data/processed
 prune data/normalized_l2
