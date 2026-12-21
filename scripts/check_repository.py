@@ -120,7 +120,9 @@ def _is_forbidden_inventory_path(relative: Path, name: str) -> bool:
         return True
     if relative.parts[0] == "docs" and len(relative.parts) > 1 and relative.parts[1] == "research":
         return True
-    if relative.name in {"WORKLOG.md", ".DS_Store", ".env", "credentials.json", "AGENTS.md"}:
+    if relative.name == "AGENTS.md" and name != "AGENTS.md":
+        return True
+    if relative.name in {"WORKLOG.md", ".DS_Store", ".env", "credentials.json"}:
         return True
     if relative.name.startswith(".env.") and relative.name != ".env.example":
         return True

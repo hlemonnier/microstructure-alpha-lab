@@ -32,6 +32,8 @@ def _populate_minimal_clean_repo(root: Path, required: tuple[str, ...]) -> None:
 def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) -> None:
     module = _load_check_repository_module()
     _populate_minimal_clean_repo(tmp_path, module.REQUIRED)
+    instructions = tmp_path / "AGENTS.md"
+    instructions.write_text("# Project instructions\n", encoding="utf-8")
 
     clean = module.inspect_repository(tmp_path)
     assert clean["status"] == "passed", clean["errors"]
@@ -61,6 +63,8 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
 
     # Secret token pattern (constructed dynamically).
     fake_secret = "AKIA" + "1234567890ABCDEF"
+    instructions.write_text(f"Key {fake_secret}\n", encoding="utf-8")
+    (tmp_path / "docs" / "AGENTS.md").write_text("# Local instructions\n", encoding="utf-8")
     (tmp_path / "src" / "lob_forge" / "secret_sample.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
 
     bad = module.inspect_repository(tmp_path)
@@ -82,6 +86,8 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
     assert "invalid relative documentation target" in reasons_by_path["docs/broken.md"]
     assert "third-person agent prose in documentation" in reasons_by_path["docs/agent_prose.md"]
     assert "credential pattern (value withheld)" in reasons_by_path["src/lob_forge/secret_sample.py"]
+    assert "credential pattern (value withheld)" in reasons_by_path["AGENTS.md"]
+    assert "local/generated/private/legacy file in public inventory" in reasons_by_path["docs/AGENTS.md"]
 
 
 def _toml_section(text: str, header: str) -> str:
