@@ -33,7 +33,7 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -191,36 +191,75 @@ def _archive_path(raw_root: Path, market: str, dataset: str, symbol: str, date_v
     return raw_root / key
 
 
-def _extract_regimes(cfg: Mapping[str, Any], mode: str) -> dict[str, dict[str, Any]]:
-    """Extract and validate chronological dev/holdout date windows across configured regimes."""
-    regimes_raw = cfg.get("regimes")
-    regimes: dict[str, dict[str, Any]] = {}
-    if isinstance(regimes_raw, Mapping) and regimes_raw:
-        for reg_id, rcfg in regimes_raw.items():
-            date_block = rcfg[mode]
-            dev = [str(d) for d in date_block["dev_dates"]]
-            ho = [str(d) for d in date_block["holdout_dates"]]
-            assert_terminal_holdout_partition(dev, ho)
-            regimes[str(reg_id)] = {
-                "label": str(rcfg.get("label", reg_id)),
-                "dev_dates": dev,
-                "holdout_dates": ho,
-                "rationale": str(rcfg.get("rationale", "")).strip(),
-            }
-        return regimes
+def _study_outputs(cfg: Mapping[str, Any], root: Path, fast: bool) -> tuple[Path, Path, Path]:
+    """Keep short development runs separate from the published full study."""
+    paths = cfg["paths"]
+    if fast:
+        directory = _resolve_path(paths.get("fast_output_dir", "artifacts/fast"), root)
+        return directory / "study_summary.json", directory / "figures", directory / "holdout_manifest.json"
+    return (
+        _resolve_path(paths["summary_json"], root),
+        _resolve_path(paths["figures_dir"], root),
+        _resolve_path(paths["holdout_manifest"], root),
+    )
 
-    date_cfg = cfg["dates"][mode]
-    dev = [str(d) for d in date_cfg["dev_dates"]]
-    ho = [str(d) for d in date_cfg["holdout_dates"]]
-    assert_terminal_holdout_partition(dev, ho)
-    return {
-        "volatile_2024q1": {
-            "label": "Primary Regime",
+
+def _study_dates(block: Mapping[str, Any], key: str) -> list[str]:
+    # Some folds fit on a prefix and validate on the last day. Never silently reorder it.
+    days = [str(d) for d in block[key]]
+    try:
+        canonical = [date.fromisoformat(d).isoformat() for d in days]
+    except ValueError as exc:
+        raise ValueError(f"{key} must contain valid YYYY-MM-DD dates") from exc
+    if days != canonical or days != sorted(set(days)):
+        raise ValueError(f"{key} must contain unique YYYY-MM-DD dates in chronological order")
+    return days
+
+
+def _extract_regimes(cfg: Mapping[str, Any], mode: str) -> dict[str, dict[str, Any]]:
+    """Check selected windows before downloads, feature construction or partial refreshes."""
+    blocks = cfg.get("regimes") or {"volatile_2024q1": {**cfg["dates"], "label": "Primary Regime"}}
+    # Validate the full schedule too, so another regime cannot expose a terminal day.
+    full = _extract_regimes(cfg, "full") if mode == "fast" else {}
+    regimes: dict[str, dict[str, Any]] = {}
+    seen_dev: set[str] = set()
+    seen_holdout: set[str] = set()
+    for reg_id, rcfg in blocks.items():
+        block = rcfg[mode]
+        dev = _study_dates(block, "dev_dates")
+        ho = _study_dates(block, "holdout_dates")
+        assert_terminal_holdout_partition(dev, ho)
+        if seen_holdout.intersection(dev + ho) or seen_dev.intersection(ho):
+            raise ValueError(f"{reg_id}: holdout dates cannot be reused across regimes")
+        if mode == "fast" and not set(dev + ho).issubset(full[str(reg_id)]["dev_dates"]):
+            raise ValueError(f"{reg_id}: fast dates must lie within the full development window")
+        seen_dev.update(dev)
+        seen_holdout.update(ho)
+        regimes[str(reg_id)] = {
+            "label": str(rcfg.get("label", reg_id)),
             "dev_dates": dev,
             "holdout_dates": ho,
-            "rationale": str(date_cfg.get("rationale", "")).strip(),
+            "rationale": str(rcfg.get("rationale", block.get("rationale", ""))).strip(),
         }
-    }
+    return regimes
+
+
+def _check_refresh(
+    summary: Mapping[str, Any], mode: str, regimes: Mapping[str, Any], config_sha256: str,
+) -> None:
+    metadata = summary["metadata"]
+    if metadata["mode"] != mode:
+        raise ValueError("Study mode differs from the saved summary")
+    saved = summary["multi_regime"]["regimes"]
+    if set(saved) != set(regimes):
+        raise ValueError("Study regimes differ from the saved summary")
+    for name, window in regimes.items():
+        for key in ("dev_dates", "holdout_dates"):
+            if saved[name][key] != window[key]:
+                raise ValueError(f"{name}: {key} differ from the saved summary")
+    # Earlier published summaries predate the configuration digest.
+    if metadata.get("config_sha256", config_sha256) != config_sha256:
+        raise ValueError("Study configuration changed. Regenerate the complete summary first.")
 
 
 def ensure_archives(
@@ -4148,14 +4187,16 @@ def run_study_from_config(
 ) -> dict[str, Any]:
     """Execute the full reproducible Phase-2 microstructure study from a YAML config file."""
     t_start = time.perf_counter()
-    cfg: dict[str, Any] = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw_config = config_path.read_bytes()
+    config_sha256 = hashlib.sha256(raw_config).hexdigest()
+    cfg: dict[str, Any] = yaml.safe_load(raw_config)
     root = base_dir.resolve() if base_dir is not None else REPO_ROOT
 
     raw_root = _resolve_path(cfg["paths"]["raw_data_dir"], root)
     processed_root = _resolve_path(cfg["paths"]["processed_data_dir"], root)
-    holdout_manifest_path = _resolve_path(cfg["paths"]["holdout_manifest"], root)
-    summary_path = output_summary if output_summary is not None else _resolve_path(cfg["paths"]["summary_json"], root)
-    figs_path = figures_dir if figures_dir is not None else _resolve_path(cfg["paths"]["figures_dir"], root)
+    default_summary, default_figures, holdout_manifest_path = _study_outputs(cfg, root, fast)
+    summary_path = output_summary or default_summary
+    figs_path = figures_dir or default_figures
 
     mode = "fast" if fast else "full"
     regimes = _extract_regimes(cfg, mode)
@@ -4184,6 +4225,7 @@ def run_study_from_config(
             rid: {"label": rinfo["label"], "dev_dates": rinfo["dev_dates"], "holdout_dates": rinfo["holdout_dates"]}
             for rid, rinfo in regimes.items()
         },
+        "config_sha256": config_sha256,
         "input_manifest_sha256": provenance["manifest_sha256"],
         "archive_count": provenance["file_count"],
         "total_bytes": provenance["total_bytes"],
@@ -4346,6 +4388,7 @@ def run_study_from_config(
                 "elapsed_seconds": round(time.perf_counter() - t_start, 2),
                 "archive_count": provenance["file_count"],
                 "total_archive_bytes": provenance["total_bytes"],
+                "config_sha256": config_sha256,
                 "input_manifest_sha256": provenance["manifest_sha256"],
                 "checksums_verified": provenance["checksums_verified"],
                 "raw_volume_by_symbol": raw_stats_all,
@@ -4397,24 +4440,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--figures-dir", type=Path, default=None, help="Override figures output directory.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if args.figures_only:
-        cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-        summary_path = args.output_summary or _resolve_path(cfg["paths"]["summary_json"], REPO_ROOT)
-        figs_path = args.figures_dir or _resolve_path(cfg["paths"]["figures_dir"], REPO_ROOT)
+    if args.figures_only or args.update_study_f:
+        raw_config = args.config.read_bytes()
+        cfg = yaml.safe_load(raw_config)
+        default_summary, default_figures, _ = _study_outputs(cfg, REPO_ROOT, args.fast)
+        summary_path = args.output_summary or default_summary
+        figs_path = args.figures_dir or default_figures
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        figs = generate_all_figures(summary, figs_path)
-        print(f"[figures-only] Regenerated {figs} in {figs_path}")
-        return 0
+        mode = "fast" if args.fast else "full"
+        if args.figures_only:
+            if summary["metadata"]["mode"] != mode:
+                raise ValueError("Study mode differs from the saved summary")
+            figs = generate_all_figures(summary, figs_path)
+            print(f"[figures-only] Regenerated {figs} in {figs_path}")
+            return 0
 
-    if args.update_study_f:
-        cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-        summary_path = args.output_summary or _resolve_path(cfg["paths"]["summary_json"], REPO_ROOT)
-        figs_path = args.figures_dir or _resolve_path(cfg["paths"]["figures_dir"], REPO_ROOT)
+        regimes = _extract_regimes(cfg, mode)
+        _check_refresh(summary, mode, regimes, hashlib.sha256(raw_config).hexdigest())
         raw_root = _resolve_path(cfg["paths"]["raw_data_dir"], REPO_ROOT)
         processed_root = _resolve_path(cfg["paths"]["processed_data_dir"], REPO_ROOT)
-        mode = "fast" if args.fast else "full"
-        regimes = _extract_regimes(cfg, mode)
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
         qr_frontier = run_queue_rebate_frontier(cfg, raw_root=raw_root, regimes=regimes, workers=max(1, int(args.workers)))
         if qr_frontier is not None and isinstance(summary.get("study_b2_mm_frontier"), dict):
             summary["study_b2_mm_frontier"]["queue_rebate_frontier"] = _sanitize_json(qr_frontier)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import importlib.util
 import io
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 
 import numpy as np
+import pytest
 import yaml
 
 from lob_forge.binance_vision import archive_key
@@ -157,6 +159,64 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
                 zf.writestr(f"{day}_{sym}_ob500.data", "\n".join(lines) + "\n")
 
 
+def test_fast_windows_respect_full_development_across_regimes() -> None:
+    runner = _load_study_runner()
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    for mode in ("full", "fast"):
+        assert len(runner._extract_regimes(cfg, mode)) == 2
+
+    windows = cfg["regimes"]["volatile_2024q1"]
+    windows["fast"]["holdout_dates"] = windows["full"]["holdout_dates"][:1]
+    with pytest.raises(ValueError, match="full development"):
+        runner._extract_regimes(cfg, "fast")
+    with pytest.raises(ValueError, match="full development"):
+        runner._extract_regimes({"dates": windows}, "fast")
+
+    # A full test day from one regime cannot train or be scored again in another.
+    other = cfg["regimes"]["calm_2023q3"]["full"]
+    other["holdout_dates"] = windows["full"]["dev_dates"][:1]
+    with pytest.raises(ValueError, match="regimes"):
+        runner._extract_regimes(cfg, "full")
+    other["holdout_dates"] = windows["full"]["holdout_dates"][:1]
+    with pytest.raises(ValueError, match="regimes"):
+        runner._extract_regimes(cfg, "full")
+
+
+@pytest.mark.parametrize("days", [
+    ["2024-03-26", "2024-03-25"],
+    ["2024-03-25", "2024-03-25"],
+    ["2024-02-31"],
+    ["2024-3-1"],
+])
+def test_bad_dates_fail_before_market_data_access(tmp_path: Path, days: list[str]) -> None:
+    runner = _load_study_runner()
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    cfg["regimes"]["volatile_2024q1"]["full"]["dev_dates"] = days
+    path = tmp_path / "study.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match="dev_dates"):
+        runner.run_study_from_config(path, base_dir=tmp_path, skip_download=True)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_study_refresh_rejects_mixed_windows_before_writes(tmp_path: Path) -> None:
+    runner = _load_study_runner()
+    cfg = REPO_ROOT / "configs/study.yaml"
+    pinned = json.loads((REPO_ROOT / "docs/study_summary.json").read_text())
+    path = tmp_path / "summary.json"
+    args = ["--config", str(cfg), "--update-study-f", "--output-summary", str(path),
+            "--figures-dir", str(tmp_path / "figures")]
+    path.write_text(json.dumps(pinned))
+    with pytest.raises(ValueError, match="mode"):
+        runner.main([*args, "--fast"])
+    pinned["multi_regime"]["regimes"]["calm_2023q3"]["holdout_dates"] = ["2099-01-01"]
+    path.write_text(json.dumps(pinned))
+    with pytest.raises(ValueError, match="holdout_dates"):
+        runner.main(args)
+    assert json.loads(path.read_text()) == pinned
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
     runner = _load_study_runner()
     symbols = ["BTCUSDT", "ETHUSDT"]
@@ -188,19 +248,19 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "datasets": {"perp_quotes": "bookTicker", "perp_trades": "aggTrades", "spot_trades": "aggTrades"},
         },
         "dates": {
-            "full": {"dev_dates": vol_dev, "holdout_dates": vol_ho, "rationale": "Synthetic test"},
+            "full": {"dev_dates": vol_dev + vol_ho, "holdout_dates": ["2024-03-28"], "rationale": "Synthetic test"},
             "fast": {"dev_dates": vol_dev, "holdout_dates": vol_ho, "rationale": "Synthetic fast test"},
         },
         "regimes": {
             "volatile_2024q1": {
                 "label": "Volatile (Mar 2024)",
-                "full": {"dev_dates": vol_dev, "holdout_dates": vol_ho},
+                "full": {"dev_dates": vol_dev + vol_ho, "holdout_dates": ["2024-03-28"]},
                 "fast": {"dev_dates": vol_dev, "holdout_dates": vol_ho},
                 "rationale": "Synthetic volatile regime",
             },
             "calm_2023q3": {
                 "label": "Calm (Aug 2023)",
-                "full": {"dev_dates": calm_dev, "holdout_dates": calm_ho},
+                "full": {"dev_dates": calm_dev + calm_ho, "holdout_dates": ["2023-08-10"]},
                 "fast": {"dev_dates": calm_dev, "holdout_dates": calm_ho},
                 "rationale": "Synthetic calm regime",
             },
@@ -319,6 +379,13 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
     cfg_path = tmp_path / "study.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
+    # A quick reproduction must leave the published evidence intact.
+    published = [tmp_path / "docs/study_summary.json", tmp_path / "docs/figures/cpp_replay_benchmark.png",
+                 tmp_path / "data/processed/holdout_manifest.json"]
+    for path in published:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"published")
+
     summary = runner.run_study_from_config(
         cfg_path,
         fast=True,
@@ -328,7 +395,9 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         workers=1,
     )
 
-    summary_path = tmp_path / "docs" / "study_summary.json"
+    assert all(path.read_bytes() == b"published" for path in published)
+    fast_dir = tmp_path / "artifacts/fast"
+    summary_path = fast_dir / "study_summary.json"
     assert summary_path.is_file()
     raw_text = summary_path.read_text(encoding="utf-8")
     assert str(tmp_path) not in raw_text
@@ -360,7 +429,11 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         "timed_hybrid",
     }
     assert loaded["cpp_benchmark"]["mismatches"] == 0
-    assert (tmp_path / "data" / "processed" / "holdout_manifest.json").is_file()
+    manifest = json.loads((fast_dir / "holdout_manifest.json").read_text())
+    assert manifest["mode"] == loaded["metadata"]["mode"] == "fast"
+    assert manifest["input_manifest_sha256"] == loaded["metadata"]["input_manifest_sha256"]
+    digest = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+    assert manifest["config_sha256"] == loaded["metadata"]["config_sha256"] == digest
 
     expected_figs = (
         "horizon_latency_decay.png",
@@ -374,6 +447,6 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         "dislocation_alpha_hybrid.png",
     )
     for fig_name in expected_figs:
-        fig_path = tmp_path / "docs" / "figures" / fig_name
+        fig_path = fast_dir / "figures" / fig_name
         assert fig_path.is_file() and fig_path.stat().st_size > 10_000
     assert len(summary["metadata"]["figures"]) == 9
