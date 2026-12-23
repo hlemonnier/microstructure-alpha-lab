@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pytest
 
 from lob_forge.cli import build_parser, main
 
@@ -546,3 +547,89 @@ def test_cli_backtest_dislocation_offline(tmp_path: Path) -> None:
     payload = json.loads(buf.getvalue())
     assert set(payload["modes"].keys()) == {"hysteresis_taker", "timed_taker", "timed_hybrid"}
     assert out_json.is_file()
+
+
+def test_backtest_taker_single_day_split_purges_overlapping_labels(tmp_path: Path, monkeypatch) -> None:
+    """Fewer than three dates falls back to a row split, which must still honour the time purge."""
+    import lob_forge.cli as cli
+
+    quotes_path, trades_path = _write_synthetic_quotes_and_trades(tmp_path, n_seconds=1_200)
+    features = tmp_path / "features.parquet"
+    with redirect_stdout(io.StringIO()):
+        main(
+            ["build-features", "--quotes", str(quotes_path), "--trades", str(trades_path), "--horizon-ms", "60000",
+             "--latency-ms", "25", "--source-date", "2024-03-28", "--output", str(features)]
+        )
+
+    seen: dict[str, object] = {}
+    real_run = cli.run_purged_taker_walk_forward
+
+    def _spy(df, feature_cols, folds, **kwargs):
+        seen["df"], seen["folds"] = df, folds
+        return real_run(df, feature_cols, folds, **kwargs)
+
+    monkeypatch.setattr(cli, "run_purged_taker_walk_forward", _spy)
+    purge_ms, embargo_ms = 30_000, 45_000
+    with redirect_stdout(io.StringIO()):
+        rc = main(
+            ["backtest-taker", "--features", str(features), "--fee-grid", "0.0", "--bootstrap-samples", "20",
+             "--purge-ms", str(purge_ms), "--embargo-ms", str(embargo_ms)]
+        )
+    assert rc == 0
+    decision = seen["df"]["decision_time_ms"].to_numpy()  # type: ignore[index]
+    label_end = seen["df"]["exit_ts_ms"].to_numpy()  # type: ignore[index]
+    folds = seen["folds"]
+    assert folds
+    for fold in folds:  # type: ignore[attr-defined]
+        for prior, following in ((fold.train_idx, fold.val_idx), (fold.val_idx, fold.test_idx)):
+            boundary = decision[following].min()
+            assert prior.size > 0
+            assert label_end[prior].max() < boundary - embargo_ms
+            assert decision[prior].max() < boundary - purge_ms - embargo_ms
+        assert fold.train_purged > 0 and fold.val_purged > 0
+
+
+def _write_dislocation_inputs(tmp_path: Path, *, train_start: int, n_train: int, eval_start: int) -> list[str]:
+    from lob_forge.dislocation_strategy import FAST_TIMING_FEATURE_COLS, SLOW_BASE_FEATURE_COLS
+
+    rng = np.random.default_rng(5)
+    for name, start, n in (("train", train_start, n_train), ("eval", eval_start, 120)):
+        frame: dict[str, object] = {"decision_time_ms": start + np.arange(n, dtype=np.int64) * 1_000}
+        for col in sorted(set(FAST_TIMING_FEATURE_COLS) | set(SLOW_BASE_FEATURE_COLS)):
+            frame[col] = rng.normal(size=n)
+        frame["mid_ret_L25_H1000"] = rng.normal(size=n)
+        frame["mid_ret_L25_H60000"] = rng.normal(size=n)
+        pl.DataFrame(frame).write_parquet(tmp_path / f"{name}.parquet")
+    q_path, _ = _write_synthetic_quotes_and_trades(tmp_path, n_seconds=120, base_ts=eval_start)
+    return [
+        "backtest-dislocation", "--train-features", str(tmp_path / "train.parquet"),
+        "--eval-features", str(tmp_path / "eval.parquet"), "--eval-quotes", str(q_path),
+        "--modes", "timed_taker", "--bootstrap-samples", "20", "--json",
+    ]
+
+
+def test_backtest_dislocation_rejects_eval_data_that_precedes_training(tmp_path: Path) -> None:
+    base = 1_711_584_000_000
+    args = _write_dislocation_inputs(tmp_path, train_start=base + 86_400_000, n_train=300, eval_start=base)
+    with pytest.raises(ValueError, match="training features must end before evaluation features begin"):
+        main(args)
+
+
+def test_backtest_dislocation_purges_training_labels_that_reach_evaluation(tmp_path: Path, monkeypatch) -> None:
+    import lob_forge.cli as cli
+
+    base = 1_711_584_000_000
+    args = _write_dislocation_inputs(tmp_path, train_start=base, n_train=300, eval_start=base + 300_000)
+    fitted_rows: list[int] = []
+    real_fit = cli.fit_dual_horizon_model
+
+    def _spy(x_fast, y_fast, x_slow, y_slow, **kwargs):
+        fitted_rows.append(len(y_slow))
+        assert len(x_fast) == len(y_fast) == len(x_slow) == len(y_slow)
+        return real_fit(x_fast, y_fast, x_slow, y_slow, **kwargs)
+
+    monkeypatch.setattr(cli, "fit_dual_horizon_model", _spy)
+    with redirect_stdout(io.StringIO()):
+        assert main(args) == 0
+    # Labels end 60.025 s after decision time. The row at 239 s ends just before evaluation starts at 300 s; later rows do not.
+    assert fitted_rows == [240]

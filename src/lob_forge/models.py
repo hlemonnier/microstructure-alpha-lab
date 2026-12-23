@@ -235,7 +235,10 @@ class PurgedWalkForwardCV:
         prediction_horizon_rows: int = 1,
         latency_buffer_rows: int = 0,
         embargo_rows: int = 0,
+        timestamps_ms: NDArray[np.int64] | None = None,
+        label_end_ms: NDArray[np.int64] | None = None,
     ) -> list[CVFold]:
+        """Split by row blocks; pass timestamps to also apply ``purge_ms``/``embargo_ms`` at each boundary."""
         raw_splits = purged_walk_forward_indices(
             row_count,
             train_size=train_size,
@@ -246,17 +249,30 @@ class PurgedWalkForwardCV:
             latency_buffer=latency_buffer_rows,
             embargo=embargo_rows,
         )
-        return [
-            CVFold(
-                fold=idx,
-                train_idx=np.asarray(split.train_indices, dtype=np.int64),
-                val_idx=np.asarray(split.validation_indices, dtype=np.int64),
-                test_idx=np.asarray(split.test_indices, dtype=np.int64),
-                train_purged=split.train_purged,
-                val_purged=split.validation_purged,
+        folds: list[CVFold] = []
+        for idx, split in enumerate(raw_splits, start=1):
+            val_raw = np.asarray(split.validation_indices, dtype=np.int64)
+            test_idx = np.asarray(split.test_indices, dtype=np.int64)
+            train_idx, train_purged = self._purge_prior_indices(
+                np.asarray(split.train_indices, dtype=np.int64),
+                next_idx=val_raw if val_raw.size > 0 else test_idx,
+                timestamps_ms=timestamps_ms,
+                label_end_ms=label_end_ms,
             )
-            for idx, split in enumerate(raw_splits, start=1)
-        ]
+            val_idx, val_purged = self._purge_prior_indices(
+                val_raw, next_idx=test_idx, timestamps_ms=timestamps_ms, label_end_ms=label_end_ms
+            )
+            folds.append(
+                CVFold(
+                    fold=idx,
+                    train_idx=train_idx,
+                    val_idx=val_idx,
+                    test_idx=test_idx,
+                    train_purged=split.train_purged + train_purged,
+                    val_purged=split.validation_purged + val_purged,
+                )
+            )
+        return folds
 
 
 def split_development_and_holdout(

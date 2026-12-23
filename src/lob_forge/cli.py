@@ -344,8 +344,8 @@ def _cmd_backtest_taker(args: argparse.Namespace) -> int:
             train_size=train_sz,
             validation_size=val_sz,
             test_size=test_sz,
-            prediction_horizon_rows=5,
-            embargo_rows=2,
+            timestamps_ms=ts_arr,
+            label_end_ms=end_arr,
         )
 
     summaries = run_purged_taker_walk_forward(
@@ -784,6 +784,14 @@ def _cmd_run_study(args: argparse.Namespace) -> int:
 def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
     train_df = _read_table(args.train_features).sort("decision_time_ms")
     eval_df = _read_table(args.eval_features).sort("decision_time_ms")
+    if train_df.height == 0 or eval_df.height == 0:
+        raise ValueError("training and evaluation features must both contain rows")
+    train_ts = train_df["decision_time_ms"].to_numpy().astype(np.int64)
+    eval_start_ts = int(eval_df["decision_time_ms"][0])
+    if int(train_ts[-1]) >= eval_start_ts:
+        raise ValueError("training features must end before evaluation features begin")
+    # Drop training rows whose forward label (entry latency + horizon) reaches the evaluation window.
+    fit_rows = train_ts + int(args.latency_ms) + int(args.purge_ms) < eval_start_ts
 
     if "source_date" not in train_df.columns:
         train_df = train_df.with_columns(pl.lit("train").alias("source_date"))
@@ -814,10 +822,10 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
     y_fast_tr = train_df[y_fast_col].to_numpy().astype(np.float64)
     y_slow_tr = train_df[y_slow_col].to_numpy().astype(np.float64)
     model = fit_dual_horizon_model(
-        x_fast_all[:n_train],
-        y_fast_tr,
-        x_slow_all[:n_train],
-        y_slow_tr,
+        x_fast_all[:n_train][fit_rows],
+        y_fast_tr[fit_rows],
+        x_slow_all[:n_train][fit_rows],
+        y_slow_tr[fit_rows],
         fast_ridge_alpha=float(args.fast_ridge_alpha),
         slow_ridge_alpha=float(args.slow_ridge_alpha),
     )
@@ -873,7 +881,7 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
 
     payload = {
         "symbol": str(args.symbol),
-        "n_train": int(n_train),
+        "n_train": int(np.sum(fit_rows)),
         "n_eval": int(eval_df.height),
         "modes": results_by_mode,
     }
@@ -1103,6 +1111,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_disloc.add_argument("--maker-fee-bps", type=float, default=0.0)
     p_disloc.add_argument("--latency-ms", type=int, default=25)
     p_disloc.add_argument("--cancel-latency-ms", type=int, default=25)
+    p_disloc.add_argument(
+        "--purge-ms", type=int, default=60000, help="Drop training rows whose label horizon reaches evaluation."
+    )
     p_disloc.add_argument("--max-hold-s", type=int, default=300)
     p_disloc.add_argument("--max-passive-wait-ms", type=int, default=30000)
     p_disloc.add_argument("--order-notional", type=float, default=10000.0)
