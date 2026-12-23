@@ -352,3 +352,31 @@ def test_hold_and_cooldown_limits_are_seconds_on_any_decision_grid(grid_ms: int)
     assert {trade.hold_ms for trade in trades[:-1]} == {60_000}
     gaps = [later.entry_exec_ms - earlier.exit_ts_ms for earlier, later in zip(trades, trades[1:], strict=False)]
     assert min(gaps) == 30_000
+
+
+@pytest.mark.parametrize("side_to_close", [1, -1])
+def test_unwind_queue_does_not_count_traded_volume_as_cancellations(side_to_close: int) -> None:
+    """100 ahead, 60 trade, the book then shows 40: exactly 40 remain ahead, not 28."""
+    touch = np.array([100.0, 40.0, 40.0])
+    deep = np.full(3, 500.0)
+    quotes = QuoteTickStream(
+        ts_ms=np.array([0, 20, 40]),
+        bid=np.full(3, 99.0),
+        ask=np.full(3, 100.0),
+        bid_qty=deep if side_to_close == 1 else touch,
+        ask_qty=touch if side_to_close == 1 else deep,
+    )
+    price = 100.0 if side_to_close == 1 else 99.0
+
+    def _filled(second_trade: float) -> float:
+        trades = TradeTickStream(
+            np.array([10, 30]), np.full(2, price), np.array([60.0, second_trade]), np.full(2, side_to_close == -1)
+        )
+        return execute_fifo_passive_unwind(
+            quotes, trades, start_ts_ms=0, max_end_ts_ms=50, side_to_close=side_to_close, quantity=1.0,
+            order_latency_ms=0, cancel_latency_ms=0,
+        ).passive_filled_qty
+
+    assert _filled(39.0) == 0.0
+    assert _filled(40.5) == pytest.approx(0.5)
+    assert _filled(41.0) == pytest.approx(1.0)

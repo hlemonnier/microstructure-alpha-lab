@@ -653,8 +653,8 @@ def execute_fifo_passive_unwind(
     - Initial queue ahead equals `queue_position_scale * resting_touch_qty` at arrival.
     - Same-price trades deplete queue ahead first, then fill our order (partial fills tracked
       exactly); trade-through and price-through quote updates fill remaining quantity at our
-      resting limit price; same-price top-depth decreases shrink queue ahead multiplicatively
-      by `cancel_ahead_fraction * drop_fraction`.
+      resting limit price; same-price top-depth decreases beyond the traded volume shrink queue
+      ahead multiplicatively by `cancel_ahead_fraction * drop_fraction`.
     - If unfilled quantity remains at `max_end_ts_ms`, a cancel is dispatched and takes
       `cancel_latency_ms` to reach the exchange; fills during `[max_end_ts_ms, cancel_ack_ts]`
       are accounted as cancel-in-flight passive fills, and any remaining quantity flattens via
@@ -695,6 +695,7 @@ def execute_fifo_passive_unwind(
     passive_notional = 0.0
     flight_filled = 0.0
     last_fill_ts = arrive_ts
+    traded_at_limit = 0.0  # Volume printed at our price since the last quote; not a cancellation.
 
     qi_next = qi + 1
     ti = int(np.searchsorted(trades.ts_ms, arrive_ts, side="left"))
@@ -721,6 +722,7 @@ def execute_fifo_passive_unwind(
                     fill = rem_qty
                     q_ahead = 0.0
                 elif abs(px - limit_px) <= 1e-9:
+                    traded_at_limit += qty
                     if qty > q_ahead:
                         fill = min(rem_qty, qty - q_ahead)
                         q_ahead = 0.0
@@ -731,6 +733,7 @@ def execute_fifo_passive_unwind(
                     fill = rem_qty
                     q_ahead = 0.0
                 elif abs(px - limit_px) <= 1e-9:
+                    traded_at_limit += qty
                     if qty > q_ahead:
                         fill = min(rem_qty, qty - q_ahead)
                         q_ahead = 0.0
@@ -766,7 +769,7 @@ def execute_fifo_passive_unwind(
                     and naq < cur_aq
                     and cur_aq > 0.0
                 ):
-                    drop_ratio = (cur_aq - naq) / cur_aq
+                    drop_ratio = max(0.0, cur_aq - naq - traded_at_limit) / cur_aq
                     q_ahead *= max(0.0, 1.0 - float(cancel_ahead_fraction) * drop_ratio)
             else:
                 if na <= limit_px + 1e-12:
@@ -783,10 +786,11 @@ def execute_fifo_passive_unwind(
                     and nbq < cur_bq
                     and cur_bq > 0.0
                 ):
-                    drop_ratio = (cur_bq - nbq) / cur_bq
+                    drop_ratio = max(0.0, cur_bq - nbq - traded_at_limit) / cur_bq
                     q_ahead *= max(0.0, 1.0 - float(cancel_ahead_fraction) * drop_ratio)
 
             cur_bid, cur_ask, cur_bq, cur_aq = nb, na, nbq, naq
+            traded_at_limit = 0.0
 
     taker_filled = 0.0
     taker_notional = 0.0
