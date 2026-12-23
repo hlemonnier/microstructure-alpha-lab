@@ -315,3 +315,40 @@ def test_dual_horizon_walkforward_portfolio_dev_selection_and_fdr() -> None:
     fdr = apply_study_f_bh_fdr([("cell_a", 0.001), ("cell_b", 0.02), ("cell_c", 0.5)], alpha=0.05)
     assert fdr["cell_a"]["rejected"] is True
     assert fdr["cell_c"]["rejected"] is False
+
+
+def _oscillating_session(*, grid_ms: int, **config: object):
+    n = 6 * 3_600_000 // grid_ms
+    ts = 1_704_067_200_000 + np.arange(n, dtype=np.int64) * grid_ms
+    elapsed_s = np.arange(n) * grid_ms / 1_000.0
+    bid = np.round(100.0 + 0.4 * np.sin(elapsed_s / 700.0), 2)
+    quotes = QuoteTickStream(ts, bid, np.round(bid + 0.01, 2), np.full(n, 5.0), np.full(n, 5.0))
+    p60 = 8.0 * np.sin(elapsed_s / 400.0)
+    return simulate_dislocation_strategy(
+        symbol="X",
+        session_dates=["2024-01-01"] * n,
+        decision_time_ms=ts,
+        p1_bps=np.sign(p60),
+        p60_bps=p60,
+        exec_quotes=extract_executable_quotes_at_latency(ts, quotes, latency_ms=25),
+        config=DislocationConfig(mode="timed_taker", tick_size=0.01, **config),  # type: ignore[arg-type]
+        bootstrap_n_boot=50,
+    )
+
+
+def test_bootstrap_sharpe_uses_the_same_annualization_as_the_headline_sharpe() -> None:
+    result = _oscillating_session(grid_ms=1_000)
+    assert abs(result.annualized_sharpe) > 0.0
+    assert result.hourly_bootstrap.sharpe == pytest.approx(result.annualized_sharpe, rel=1e-9)
+    portfolio = aggregate_dislocation_portfolio({"X": result}, bootstrap_n_boot=50)
+    assert portfolio.hourly_bootstrap.sharpe == pytest.approx(portfolio.annualized_sharpe, rel=1e-9)
+
+
+@pytest.mark.parametrize("grid_ms", [250, 1_000, 2_000])
+def test_hold_and_cooldown_limits_are_seconds_on_any_decision_grid(grid_ms: int) -> None:
+    result = _oscillating_session(grid_ms=grid_ms, max_hold_s=60, cooldown_s=30, exit_threshold_bps=100.0)
+    trades = result.trades
+    assert len(trades) > 3
+    assert {trade.hold_ms for trade in trades[:-1]} == {60_000}
+    gaps = [later.entry_exec_ms - earlier.exit_ts_ms for earlier, later in zip(trades, trades[1:], strict=False)]
+    assert min(gaps) == 30_000

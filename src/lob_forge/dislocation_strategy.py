@@ -901,7 +901,7 @@ def _summarize_trades_and_hours(
             expected_block_size=6.0,
             samples=bootstrap_n_boot,
             seed=bootstrap_seed,
-            annualization_factor=math.sqrt(8_760.0),
+            annualization_factor=8_760.0,
         )
         if len(hr_arr) >= 4
         else StationaryBootstrapResult(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 6.0, 0, 0.95)
@@ -1011,10 +1011,9 @@ def _simulate_dislocation_session(
     entry_fee_usd = 0.0
     entry_decision_ms = 0
     entry_exec_ms = 0
-    entry_local = -1
     entry_p60 = 0.0
     entry_p1 = 0.0
-    last_exit_local = -10_000_000
+    last_exit_ms: int | None = None
 
     realized_day_bps = 0.0
     day_trades = 0
@@ -1112,7 +1111,7 @@ def _simulate_dislocation_session(
             continue
 
         if pos == 0:
-            if local_i - last_exit_local >= config.cooldown_s:
+            if last_exit_ms is None or ts_k - last_exit_ms >= config.cooldown_s * 1_000:
                 timing_ok_long = (
                     config.mode == "hysteresis_taker" or pr1 >= config.timing_gate_bps
                 )
@@ -1127,7 +1126,6 @@ def _simulate_dislocation_session(
                     entry_fee_usd = entry_notional * taker_rate
                     entry_decision_ms = ts_k
                     entry_exec_ms = ts_k + config.latency_ms
-                    entry_local = local_i
                     entry_p60 = pr60
                     entry_p1 = pr1
                 elif pr60 <= -config.enter_threshold_bps and timing_ok_short:
@@ -1138,15 +1136,13 @@ def _simulate_dislocation_session(
                     entry_fee_usd = entry_notional * taker_rate
                     entry_decision_ms = ts_k
                     entry_exec_ms = ts_k + config.latency_ms
-                    entry_local = local_i
                     entry_p60 = pr60
                     entry_p1 = pr1
         else:
-            held_s = local_i - entry_local
             reverted = (pos == 1 and pr60 <= -config.exit_threshold_bps) or (
                 pos == -1 and pr60 >= config.exit_threshold_bps
             )
-            timed_out_hold = held_s >= config.max_hold_s
+            timed_out_hold = ts_k - entry_decision_ms >= config.max_hold_s * 1_000
             if reverted or timed_out_hold:
                 reason = "signal_reversion" if reverted else "max_hold_timeout"
                 if config.mode == "timed_hybrid":
@@ -1184,7 +1180,7 @@ def _simulate_dislocation_session(
                             hourly_pnl_bps.append(realized_day_bps - prev_hr_mtm_bps)
                             prev_hr_mtm_bps = realized_day_bps
                             cur_hr = next_hr
-                    last_exit_local = local_i
+                    last_exit_ms = int(decision_time_ms[idxs[local_i]])
                 else:
                     ex_px = bk if pos == 1 else ak
                     _record_closed_trade(
@@ -1197,7 +1193,7 @@ def _simulate_dislocation_session(
                         exit_reason=reason,
                     )
                     pos = 0
-                    last_exit_local = local_i
+                    last_exit_ms = ts_k
         local_i += 1
 
     if pos != 0:
@@ -1453,7 +1449,7 @@ def aggregate_dislocation_portfolio(
             expected_block_size=6.0,
             samples=bootstrap_n_boot,
             seed=bootstrap_seed,
-            annualization_factor=math.sqrt(8_760.0),
+            annualization_factor=8_760.0,
         )
         if len(port_hourly) >= 4
         else StationaryBootstrapResult(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 6.0, 0, 0.95)

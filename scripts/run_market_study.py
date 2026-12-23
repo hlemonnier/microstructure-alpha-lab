@@ -3118,7 +3118,7 @@ def run_study_f_dislocation_alpha(
                 expected_block_size=6.0,
                 samples=boot_samples,
                 seed=seed,
-                annualization_factor=math.sqrt(8_760.0),
+                annualization_factor=8_760.0,
             )
             if len(hr_arr) >= 4
             else None
