@@ -454,6 +454,32 @@ def test_stream_stop_on_error_and_benchmark_exact_parity() -> None:
     assert "/home/" not in serialized
 
 
+@pytest.mark.parametrize("bad_level, expected", [((7, 100, 1), "INVALID_SIDE"), ((0, 0, 1), "INVALID_PRICE"), ((1, 105, -1), "INVALID_SIZE")])
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_invalid_level_outranks_duplicate_level_on_both_engines(
+    backend: str, bad_level: tuple[int, int, int], expected: str
+) -> None:
+    """One message with a duplicate level and, later, an invalid level must report the same code everywhere."""
+    with _make_book(backend, price_scale=100, size_scale=100) as book:
+        metrics = book.apply_event_ticks(
+            event_type=L2EventType.SNAPSHOT,
+            exchange_timestamp=1,
+            sequence=1,
+            levels=[(0, 100, 1), (0, 100, 2), bad_level],
+        )
+    assert L2ErrorCode(metrics.error_code).name == expected
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_staged_ticks_reject_values_beyond_tick_range_immediately(backend: str) -> None:
+    from lob_forge.l2_replay import MAX_TICK_VALUE
+
+    with _make_book(backend) as book:
+        book.begin_event(event_type=L2EventType.SNAPSHOT, exchange_timestamp=1, sequence=1)
+        assert book.add_level_ticks(L2Side.BID, MAX_TICK_VALUE, 1) == L2ErrorCode.INVALID_PRICE
+        assert book.add_level_ticks(L2Side.BID, 100, MAX_TICK_VALUE) == L2ErrorCode.INVALID_SIZE
+
+
 def test_cpp_cli_rejects_mixed_instruments(tmp_path: Path) -> None:
     path = tmp_path / "mixed.csv"
     path.write_text(

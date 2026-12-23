@@ -17,6 +17,7 @@ from lob_forge.l2_replay import (
     DEFAULT_OFI_LEVELS,
     DEFAULT_PRICE_SCALE,
     DEFAULT_SIZE_SCALE,
+    MAX_TICK_VALUE,
     AtomicOrderBookReplayer,
     BookLevel,
     BookMetrics,
@@ -458,11 +459,11 @@ class CppOrderBook:
             if self._staged_error == L2ErrorCode.OK:
                 self._staged_error = L2ErrorCode.INVALID_SIDE
             return int(L2ErrorCode.INVALID_SIDE)
-        if price_ticks <= 0:
+        if price_ticks <= 0 or price_ticks >= MAX_TICK_VALUE:
             if self._staged_error == L2ErrorCode.OK:
                 self._staged_error = L2ErrorCode.INVALID_PRICE
             return int(L2ErrorCode.INVALID_PRICE)
-        if size_ticks < 0:
+        if size_ticks < 0 or size_ticks >= MAX_TICK_VALUE:
             if self._staged_error == L2ErrorCode.OK:
                 self._staged_error = L2ErrorCode.INVALID_SIZE
             return int(L2ErrorCode.INVALID_SIZE)
