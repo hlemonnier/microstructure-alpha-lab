@@ -1531,3 +1531,24 @@ def test_mm_queue_rebate_frontier_and_aggregation() -> None:
     assert agg.points[0].fills_total == 2 * fr1.points[0].fills_total
     assert agg.points[0].breakeven_maker_fee_bps == pytest.approx(fr1.points[0].breakeven_maker_fee_bps, abs=1e-9)
     assert "breakeven_maker_fee_bps" in json.dumps(agg.to_dict(), allow_nan=False)
+
+
+def test_queue_rebate_frontier_keeps_two_decimal_fee_tiers_apart() -> None:
+    stream = _make_stream(
+        quotes=[(t, 100.0, 100.2, 5.0, 5.0) for t in (0, 100, 200, 300, 1_500)],
+        trades=[(120, 100.0, 2.0, True), (220, 100.2, 2.0, False), (280, 100.0, 8.0, True), (350, 100.2, 8.0, False)],
+    )
+    cfg = MarketMakerConfig(
+        strategy="naive_mm", quote_notional=100.0, tick_size=0.1, lot_size=0.01, order_latency_ms=5, cancel_latency_ms=5
+    )
+    tiers = (0.0, 0.04, -0.2, -0.25)
+    frontier = run_mm_queue_rebate_frontier(stream, base_config=cfg, queue_scales=(0.0,), maker_fee_tiers_bps=tiers)
+    for result in (frontier, aggregate_mm_queue_rebate_frontiers([frontier, frontier])):
+        point = result.points[0]
+        assert point.turnover_notional > 0.0
+        # Published one-decimal tiers keep their existing labels.
+        assert list(point.net_pnl_bps_by_fee) == ["+0.0", "+0.04", "-0.2", "-0.25"]
+        zero_fee = frontier.points[0].breakeven_maker_fee_bps
+        assert point.breakeven_maker_fee_bps == pytest.approx(zero_fee, abs=1e-9)
+        for tier, value in zip(tiers, point.net_pnl_bps_by_fee.values(), strict=True):
+            assert value == pytest.approx(zero_fee - tier, abs=1e-9)

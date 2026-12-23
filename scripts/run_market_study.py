@@ -105,6 +105,7 @@ from lob_forge.market_maker import (
     fit_event_driven_alpha_weights,
     predict_event_driven_alpha,
     prepare_tick_stream,
+    rebate_fee_key,
     reprice_with_maker_fee,
     run_mm_latency_pareto_sweep,
     run_mm_queue_rebate_frontier,
@@ -4167,11 +4168,11 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             for ri, pt in enumerate(sym_fr["points"]):
                 be_list.append(float(pt["breakeven_maker_fee_bps"]))
                 for ci, mf in enumerate(m_fees_f):
-                    mat[ri, ci] = float(pt["net_pnl_bps_by_fee"].get(f"{mf:+.1f}", 0.0))
+                    mat[ri, ci] = float(pt["net_pnl_bps_by_fee"][rebate_fee_key(mf)])
             vmax = max(0.35, float(np.max(np.abs(mat))))
             im = ax3.imshow(mat, cmap="RdYlGn", vmin=-vmax, vmax=vmax, aspect="auto")
             ax3.set_xticks(np.arange(len(m_fees_f)))
-            ax3.set_xticklabels([f"{f:+.1f}" for f in m_fees_f], fontsize=8.0)
+            ax3.set_xticklabels([rebate_fee_key(f) for f in m_fees_f], fontsize=8.0)
             ax3.set_yticks(np.arange(len(q_scales_f)))
             ax3.set_yticklabels([f"q={q:.2f}\n(BE {be:+.2f})" for q, be in zip(q_scales_f, be_list, strict=True)], fontsize=7.8)
             for ri in range(len(q_scales_f)):

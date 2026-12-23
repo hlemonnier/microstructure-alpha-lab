@@ -2820,6 +2820,11 @@ def _fee_key(fee_bps: float) -> str:
     return f"{fee_bps:.2f}"
 
 
+def rebate_fee_key(fee_bps: float) -> str:
+    """Label a maker tier with one decimal when that is exact, and with every digit otherwise."""
+    return f"{fee_bps:+.1f}" if math.isclose(round(fee_bps, 1), fee_bps, abs_tol=1e-12) else f"{fee_bps:+.10g}"
+
+
 def _clone_config(
     base: MarketMakerConfig,
     *,
@@ -3596,7 +3601,7 @@ def run_mm_queue_rebate_frontier(
         else prepare_tick_stream(stream, signals, coalesce_same_price=base_config.coalesce_same_price)
     )
     buffers = _build_sim_buffers(prepared, base_config.cancel_ahead_fraction)
-    fee_keys = [f"{f:+.1f}" for f in fee_tiers]
+    fee_keys = [rebate_fee_key(f) for f in fee_tiers]
 
     points: list[MMQueueRebatePoint] = []
     for qs in q_scales:
@@ -3649,7 +3654,7 @@ def aggregate_mm_queue_rebate_frontiers(
         raise ValueError("frontiers must be non-empty")
     ref = frontiers[0]
     fee_tiers = ref.maker_fee_tiers_bps
-    fee_keys = [f"{f:+.1f}" for f in fee_tiers]
+    fee_keys = [rebate_fee_key(f) for f in fee_tiers]
 
     grouped: dict[float, list[MMQueueRebatePoint]] = {}
     for fr in frontiers:
@@ -3690,7 +3695,7 @@ def aggregate_mm_queue_rebate_frontiers(
             pnl_bps_map[fkey] = (tot_u / turnover * 10_000.0) if turnover > 0.0 else 0.0
 
         # Exact turnover-weighted zero-fee PnL bps = breakeven maker fee
-        zero_key = f"{0.0:+.1f}"
+        zero_key = rebate_fee_key(0.0)
         if zero_key in pnl_bps_map:
             be_fee = pnl_bps_map[zero_key]
         else:
