@@ -452,3 +452,16 @@ def test_stream_stop_on_error_and_benchmark_exact_parity() -> None:
     serialized = json.dumps(res.to_dict())
     assert "/Users/" not in serialized
     assert "/home/" not in serialized
+
+
+def test_cpp_cli_rejects_mixed_instruments(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.csv"
+    path.write_text(
+        "event_type,exchange_timestamp,local_timestamp,side,price,size,sequence,update_id,venue,symbol\n"
+        "snapshot,1,2,bid,100,1,1,1,bybit,BTCUSDT\n"
+        "snapshot,1,2,ask,101,1,1,1,bybit,BTCUSDT\n"
+        "delta,2,3,bid,50,9,2,2,bybit,ETHUSDT\n"
+    )
+    proc = subprocess.run([str(REPO_ROOT / "build" / "l2_replay"), str(path)], capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "mixed venue/symbol" in proc.stderr

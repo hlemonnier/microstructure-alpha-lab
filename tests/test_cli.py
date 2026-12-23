@@ -633,3 +633,16 @@ def test_backtest_dislocation_purges_training_labels_that_reach_evaluation(tmp_p
         assert main(args) == 0
     # Labels end 60.025 s after decision time. The row at 239 s ends just before evaluation starts at 300 s; later rows do not.
     assert fitted_rows == [240]
+
+
+def test_replay_l2_rejects_mixed_instruments(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.csv"
+    path.write_text(
+        "event_type,exchange_timestamp,local_timestamp,side,price,size,sequence,update_id,venue,symbol\n"
+        "snapshot,1,2,bid,100,1,1,1,bybit,BTCUSDT\n"
+        "snapshot,1,2,ask,101,1,1,1,bybit,BTCUSDT\n"
+        "delta,2,3,bid,50,9,2,2,bybit,ETHUSDT\n"
+    )
+    for backend in ("cpp", "python"):
+        with pytest.raises(ValueError, match="mixed venue/symbol"):
+            main(["replay-l2", "--input", str(path), "--backend", backend, "--json"])

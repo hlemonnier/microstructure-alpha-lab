@@ -494,6 +494,8 @@ def _load_normalized_l2_csv(path: Path) -> list[NormalizedL2Row]:
 
 def _cmd_replay_l2(args: argparse.Namespace) -> int:
     rows = _load_normalized_l2_csv(args.input)
+    if len({(row.venue, row.symbol) for row in rows}) > 1:
+        raise ValueError("mixed venue/symbol in one replay stream; split the input by instrument")
     events = list(iter_l2_events(rows))
     backend_pref: Literal["auto", "cpp", "python"] = args.backend
     allow_fallback = backend_pref != "cpp"
