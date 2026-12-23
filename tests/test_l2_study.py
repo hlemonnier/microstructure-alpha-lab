@@ -642,3 +642,36 @@ def test_end_to_end_bybit_zip_and_tardis_gz_replay_and_clean_json(tmp_path: Path
     assert tardis_out.telemetry.parity_passed is True
     assert tardis_out.telemetry.total_atomic_events == 25
     assert tardis_out.features_df.height >= 10
+
+
+def test_tardis_reconnect_snapshot_opens_a_new_segment(tmp_path: Path) -> None:
+    """Tardis has no update IDs, so a mid-file snapshot is the only sign of a feed reconnect."""
+    from lob_forge.l2_study import iter_tardis_csr_chunks
+
+    base_us = 1_704_067_200_000_000
+    rows = ["exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount"]
+
+    def _event(ms: int, snapshot: bool, levels: list[tuple[str, float, float]]) -> None:
+        ts = base_us + ms * 1_000
+        rows.extend(f"binance-futures,BTCUSDT,{ts},{ts},{str(snapshot).lower()},{s},{p},{q}" for s, p, q in levels)
+
+    for start_ms, bid in ((0, 100.0), (3_500, 200.0)):
+        _event(start_ms, True, [("bid", bid, 1.0), ("ask", bid + 1.0, 1.0)])
+        for step in range(1, 31):
+            _event(start_ms + step * 100, False, [("bid", bid, 1.0 + step % 3)])
+    path = tmp_path / "book.csv"
+    path.write_text("\n".join(rows) + "\n")
+
+    out = replay_l2_chunks_to_features(
+        iter_tardis_csr_chunks(path),
+        source_id="tardis",
+        symbol="BTCUSDT",
+        session_date="2024-01-01",
+        horizons_ms=(1_000,),
+        parity_sample_events=0,
+    )
+    assert out.telemetry.events_rejected == 0
+    assert out.telemetry.snapshot_count == out.telemetry.snapshot_resets == 2
+    # Nothing traded: a return or target other than zero can only come from bridging the outage.
+    assert out.features_df["ret_1s_bps"].drop_nans().abs().max() == 0.0
+    assert out.features_df["target_mid_ret_bps_1000"].drop_nans().abs().max() == 0.0

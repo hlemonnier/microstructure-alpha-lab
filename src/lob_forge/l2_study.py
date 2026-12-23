@@ -93,7 +93,8 @@ _MICROSECOND_THRESHOLD = 100_000_000_000_000
 _MIN_SLOPE_DIST_BPS = 0.05
 _DEPTH_FLOOR = 1e-9
 _DEFAULT_CHUNK_EVENTS = 20_000
-_CACHE_SCHEMA_VERSION = "v1"
+# Tardis v2: snapshots after the first open a new replay segment.
+_CACHE_SCHEMA_VERSIONS = {"bybit": "v1", "tardis": "v2"}
 
 
 @dataclass(frozen=True)
@@ -447,6 +448,7 @@ def iter_tardis_csr_chunks(
     exchange message, timestamps are normalized from microseconds to milliseconds, duplicate
     `(side, price_ticks)` entries within one batch resolve last-wins, and deterministic
     monotonic sequence numbers are assigned because Tardis CSV omits exchange update IDs.
+    Snapshots after the first one break the sequence because they mark a feed reconnect.
     """
     if chunk_events <= 0:
         raise ValueError("chunk_events must be positive")
@@ -485,6 +487,10 @@ def iter_tardis_csr_chunks(
             if current_key is None or not current_levels:
                 return
             ev_type_k, ts_ms_k, local_ms_k = current_key
+            if ev_type_k == int(L2EventType.SNAPSHOT) and seq_counter > 0:
+                # A later snapshot follows a feed reconnect. Skip one number so replay opens a new
+                # segment instead of reading the unobserved gap as one continuous book update.
+                seq_counter += 1
             ev_types.append(ev_type_k)
             ev_ts.append(ts_ms_k)
             ev_local_ts.append(local_ms_k)
@@ -1827,6 +1833,7 @@ def _cache_paths(
 def _cache_signature(
     archive_sha256: str,
     *,
+    source_id: str,
     horizons_ms: Sequence[int],
     latency_ms: int,
     grid_ms: int,
@@ -1839,7 +1846,7 @@ def _cache_signature(
 ) -> str:
     payload = json.dumps(
         {
-            "v": _CACHE_SCHEMA_VERSION,
+            "v": _CACHE_SCHEMA_VERSIONS[source_id],
             "sha256": archive_sha256,
             "horizons_ms": sorted(int(h) for h in horizons_ms),
             "latency_ms": int(latency_ms),
@@ -1915,6 +1922,7 @@ def run_real_l2_study(
             archive_sha = sha256_file(archive_path)
             sig = _cache_signature(
                 archive_sha,
+                source_id=cfg.source_id,
                 horizons_ms=cfg.horizons_ms,
                 latency_ms=cfg.latency_ms,
                 grid_ms=cfg.grid_ms,
