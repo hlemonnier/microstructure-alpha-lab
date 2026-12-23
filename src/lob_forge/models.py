@@ -856,6 +856,10 @@ def run_purged_taker_walk_forward(
     non-empty; otherwise 0.0), and evaluates non-overlapping OOS test trades.
     """
     assert_valid_selection_metric(selection_metric)
+    if selection_metric not in {"validation_net_pnl", "validation_gross_pnl"}:
+        raise ValueError(
+            f"taker threshold selection supports only validation_net_pnl or validation_gross_pnl, got {selection_metric!r}"
+        )
     required = {"decision_time_ms", "exit_ts_ms", "source_date", "long_gross_bps", "short_gross_bps", *feature_cols}
     missing = sorted(required - set(df.columns))
     if missing:
