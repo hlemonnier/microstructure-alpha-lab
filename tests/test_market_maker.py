@@ -1552,3 +1552,43 @@ def test_queue_rebate_frontier_keeps_two_decimal_fee_tiers_apart() -> None:
         assert point.breakeven_maker_fee_bps == pytest.approx(zero_fee, abs=1e-9)
         for tier, value in zip(tiers, point.net_pnl_bps_by_fee.values(), strict=True):
             assert value == pytest.approx(zero_fee - tier, abs=1e-9)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_coalescing_and_portfolio_replay_match_raw_replay_when_quotes_share_a_millisecond(seed: int) -> None:
+    """Order activation can coincide with several quotes stamped in one millisecond, as in real bookTicker data."""
+    from dataclasses import replace
+
+    from lob_forge.portfolio_mm import PortfolioMMConfig, simulate_portfolio_market_maker
+
+    rng = np.random.default_rng(seed)
+    fields = ("fills_total", "quotes_submitted", "cancels_sent", "turnover_notional", "net_flattened_pnl_usd",
+              "final_inventory_qty", "peak_abs_inventory_notional", "max_drawdown_usd")
+    fills = 0
+    for _ in range(60):
+        n, m = 200, 50
+        ts = np.cumsum(rng.choice([0, 0, 1, 2, 5, 40], n)) + 1_700_000_000_000
+        bid = np.round((1_000 + np.cumsum(rng.choice([0, 0, 0, 0, 0, 1, -1], n))) * 0.1, 1)
+        ask = np.round(bid + 0.1 * rng.choice([1, 1, 1, 2, 3], n), 1)
+        at = np.sort(rng.integers(0, n, m))
+        sell = rng.random(m) < 0.5
+        stream = RawTickStream(
+            ts, bid, ask, rng.uniform(0.1, 5.0, n), rng.uniform(0.1, 5.0, n),
+            ts[at], np.where(sell, bid[at], ask[at]), rng.uniform(0.1, 4.0, m), sell,
+        )
+        order_latency, cancel_latency = ((0, 0), (1, 1), (5, 5), (25, 25), (1, 5), (25, 0))[int(rng.integers(6))]
+        cfg = MarketMakerConfig(
+            strategy="inventory_mm", quote_notional=200.0, max_inventory_notional=1_000.0,
+            order_latency_ms=order_latency, cancel_latency_ms=cancel_latency, quote_refresh_ms=int(rng.choice([0, 10, 100])),
+        )
+        raw = simulate_market_maker(stream, replace(cfg, coalesce_same_price=False))
+        coalesced = simulate_market_maker(stream, cfg)
+        portfolio = simulate_portfolio_market_maker(
+            {"A": stream, "B": stream},
+            PortfolioMMConfig(mode="isolated_mm", hedge_symbol="A", base_config=cfg, asset_configs={"A": cfg, "B": cfg}, betas={"B": 1.0}),
+        ).asset_results["A"]
+        fills += raw.fills_total
+        for name in fields:
+            assert getattr(coalesced, name) == pytest.approx(getattr(raw, name), abs=1e-7), name
+            assert getattr(portfolio, name) == pytest.approx(getattr(raw, name), abs=1e-7), name
+    assert fills > 100

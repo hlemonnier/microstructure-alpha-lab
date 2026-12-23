@@ -1093,6 +1093,29 @@ def _simulate_with_buffers(
             iq += 1
             next_q_ts = q_ts_list[iq] if iq < n_q else inf_ts
 
+            # Several unchanged-price quotes can share this millisecond at the end of a coalesced gap. An
+            # order activating or decided now must see the first of them, as in uncoalesced replay. The rest
+            # apply through timer_post_raw_idx once the decision is made.
+            if (
+                is_gap
+                and raw_idx > cur_raw_idx + 1
+                and raw_q_ts[raw_idx - 1] == ev_ts
+                and (
+                    run_decision
+                    or bid_pend_act_ts == ev_ts
+                    or ask_pend_act_ts == ev_ts
+                    or (not bid_active and not bid_pend_new)
+                    or (not ask_active and not ask_pend_new)
+                )
+            ):
+                lo = cur_raw_idx + 1
+                first_raw_idx = lo + int(np.searchsorted(raw_q_ts[lo : raw_idx + 1], ev_ts, side="left"))
+                if first_raw_idx < raw_idx:
+                    timer_post_raw_idx = raw_idx
+                    raw_idx = first_raw_idx
+                    new_bq = raw_bq_item(first_raw_idx)
+                    new_aq = raw_aq_item(first_raw_idx)
+
             price_changed = (not has_quote) or (new_bid != cur_bid) or (new_ask != cur_ask)
             cur_bid = new_bid
             cur_ask = new_ask
@@ -1142,6 +1165,9 @@ def _simulate_with_buffers(
                     bid_cxl_flight = False
                     bid_cxl_ts = inf_ts
                     bid_hyst_held = False
+                    abs_inv_now = abs(inv_qty * cur_mid)
+                    if abs_inv_now > peak_abs_inv_notional:
+                        peak_abs_inv_notional = abs_inv_now
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
                     if eq_now > peak_equity:
                         peak_equity = eq_now
@@ -1206,6 +1232,9 @@ def _simulate_with_buffers(
                     ask_cxl_flight = False
                     ask_cxl_ts = inf_ts
                     ask_hyst_held = False
+                    abs_inv_now = abs(inv_qty * cur_mid)
+                    if abs_inv_now > peak_abs_inv_notional:
+                        peak_abs_inv_notional = abs_inv_now
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
                     if eq_now > peak_equity:
                         peak_equity = eq_now
