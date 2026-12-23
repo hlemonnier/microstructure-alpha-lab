@@ -46,7 +46,7 @@ from lob_forge.l2_replay import (
     L2Side,
     iter_l2_events,
 )
-from lob_forge.l2_study import L2StudyConfig, run_real_l2_study
+from lob_forge.l2_study import L2StudyConfig, _sanitize_json, run_real_l2_study
 from lob_forge.market_maker import (
     AlphaSignalStream,
     EventDrivenAlphaWeights,
@@ -139,9 +139,14 @@ def _write_table(df: pl.DataFrame, path: Path) -> None:
         df.write_csv(path)
 
 
+def _dump_json(payload: Any) -> str:
+    """Serialize as standard JSON, with undefined metrics as null rather than NaN or Infinity."""
+    return json.dumps(_sanitize_json(payload), indent=2, sort_keys=True, allow_nan=False)
+
+
 def _write_json(payload: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(_dump_json(payload) + "\n", encoding="utf-8")
 
 
 def _load_alpha_signals(path: Path) -> AlphaSignalStream:
@@ -212,7 +217,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         "files": records,
     }
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"Fetched {len(records)} {args.market}/{args.dataset} archive(s) for {args.symbol.upper()} "
@@ -267,7 +272,7 @@ def _cmd_build_features(args: argparse.Namespace) -> int:
         "output": str(args.output),
     }
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"Built {payload['rows']:,d} feature rows x {payload['columns']} columns "
@@ -300,7 +305,7 @@ def _cmd_horizon_decay(args: argparse.Namespace) -> int:
             _write_table(decay_results_to_dataframe(points), args.output)
 
     if args.json:
-        print(json.dumps(records, indent=2, sort_keys=True))
+        print(_dump_json(records))
     else:
         print(f"{'L(ms)':>6} {'H(ms)':>7} {'R2':>9} {'Spearman':>9} {'DecSpd(bps)':>12} {'TakerGr(bps)':>13}")
         for pt in points:
@@ -363,7 +368,7 @@ def _cmd_backtest_taker(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(records, args.output)
     if args.json:
-        print(json.dumps(records, indent=2, sort_keys=True))
+        print(_dump_json(records))
     else:
         print(f"{'Fee(bps)':>9} {'Trades':>8} {'Win%':>7} {'Net(bps)':>10} {'Mean/Trd':>10} {'HAC_t':>8} {'DSR':>7}")
         for item in summaries:
@@ -440,7 +445,7 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
         if args.output is not None:
             _write_json(payload, args.output)
         if args.json:
-            print(json.dumps(payload, indent=2, sort_keys=True))
+            print(_dump_json(payload))
         else:
             print(
                 f"MM Latency & Pareto Sweep: {len(sweep.latency_curve)} latency points, "
@@ -467,7 +472,7 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"{'Strategy':<18} {'Fills':>7} {'Turnover($)':>13} {'AS_1s(bps)':>11} "
@@ -554,7 +559,7 @@ def _cmd_replay_l2(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"Replayed {len(events)} L2 events ({len(rows)} rows) via {backend_used}: "
@@ -587,7 +592,7 @@ def _cmd_l2_study(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         tel = result.pooled_summary["telemetry"]
         print(
@@ -704,7 +709,7 @@ def _cmd_backtest_portfolio_mm(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"{'Mode':<24} {'NetPnL($)':>11} {'MaxDD($)':>10} {'PeakDelta($)':>13} "
@@ -733,7 +738,7 @@ def _cmd_benchmark_cpp(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"L2 Replay Benchmark ({result.num_events:,d} events, depth={result.depth}, "
@@ -890,7 +895,7 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         for mode_name, mdata in results_by_mode.items():
             hac = cast(dict[str, float], mdata["hourly_hac"])

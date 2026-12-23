@@ -549,6 +549,10 @@ def test_cli_backtest_dislocation_offline(tmp_path: Path) -> None:
     assert out_json.is_file()
 
 
+def _reject_constant(token: str) -> object:
+    raise AssertionError(f"CLI emitted non-standard JSON token {token}")
+
+
 def test_backtest_taker_single_day_split_purges_overlapping_labels(tmp_path: Path, monkeypatch) -> None:
     """Fewer than three dates falls back to a row split, which must still honour the time purge."""
     import lob_forge.cli as cli
@@ -646,3 +650,21 @@ def test_replay_l2_rejects_mixed_instruments(tmp_path: Path) -> None:
     for backend in ("cpp", "python"):
         with pytest.raises(ValueError, match="mixed venue/symbol"):
             main(["replay-l2", "--input", str(path), "--backend", backend, "--json"])
+
+
+def test_json_output_is_standard_json_when_metrics_are_undefined(tmp_path: Path) -> None:
+    quotes_path, trades_path = _write_synthetic_quotes_and_trades(tmp_path, n_seconds=180)
+    features = tmp_path / "features.parquet"
+    decay_path = tmp_path / "decay.json"
+    with redirect_stdout(io.StringIO()):
+        main(["build-features", "--quotes", str(quotes_path), "--trades", str(trades_path), "--output", str(features)])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        main(
+            ["horizon-decay", "--features", str(features), "--quotes", str(quotes_path), "--horizons-ms", "1000",
+             "--latencies-ms", "25", "--embargo-ms", "1000", "--no-decomposition", "--output", str(decay_path), "--json"]
+        )
+    for text in (buf.getvalue(), decay_path.read_text()):
+        rows = json.loads(text, parse_constant=_reject_constant)
+        assert rows[0]["total_log_loss"] is None
+        assert rows[0]["oos_r2"] is not None
