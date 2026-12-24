@@ -49,6 +49,29 @@ def test_read_book_ticker_handles_headered_and_headerless_zips(tmp_path: Path) -
     np.testing.assert_allclose(s1.mid, [100.1, 100.15])
 
 
+@pytest.mark.parametrize("block_bytes", [1, 50, 64, 1000])
+@pytest.mark.parametrize("header", ["", "bid,ask,bid_qty,ask_qty,ts_ms,note\n"])
+def test_read_book_ticker_gives_the_same_quotes_for_any_block_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_bytes: int, header: str
+) -> None:
+    prices = [(100.0 + i, 101 + i, 5, 4.5, 1711000000100 + i) for i in range(6)]
+    if header:
+        body = "\n".join(f"{b},{a},{bq},{aq},{t},x{t}" for b, a, bq, aq, t in prices)  # no final line break
+    else:
+        body = "".join(f"{i},{b},{bq},{a},{aq},{t - 5},{t}\n" for i, (b, a, bq, aq, t) in enumerate(prices))
+    archive = _write_zip(tmp_path / "quotes.zip", "quotes.csv", header + body)
+    plain = tmp_path / "quotes.csv"
+    plain.write_text(header + body)
+    monkeypatch.setattr("lob_forge.data_pipeline.CSV_BLOCK_BYTES", block_bytes)
+
+    for source in (archive, plain):
+        quotes = read_book_ticker(source)
+        np.testing.assert_array_equal(quotes.ts_ms, [t for *_, t in prices])
+        np.testing.assert_array_equal(quotes.bid, [b for b, *_ in prices])
+        np.testing.assert_array_equal(quotes.ask, [a for _, a, *_ in prices])
+        np.testing.assert_array_equal(quotes.ask_qty, np.full(6, 4.5))
+
+
 def test_read_agg_trades_handles_futures_headered_and_spot_headerless_us(tmp_path: Path) -> None:
     fut_csv = (
         "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
