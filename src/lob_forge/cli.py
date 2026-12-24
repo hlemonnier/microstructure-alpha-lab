@@ -577,6 +577,8 @@ def _cmd_l2_study(args: argparse.Namespace) -> int:
         horizons_ms=tuple(args.horizons_ms),
         latency_ms=args.latency_ms,
         grid_ms=args.grid_ms,
+        price_scale=args.price_scale,
+        size_scale=args.size_scale,
         include_hgb=not args.no_hgb,
         max_events_per_archive=args.max_events,
     )
@@ -1042,6 +1044,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_l2_study.add_argument("--horizons-ms", type=_parse_int_list, default=[100, 500, 1000, 5000])
     p_l2_study.add_argument("--latency-ms", type=int, default=25)
     p_l2_study.add_argument("--grid-ms", type=int, default=1000)
+    p_l2_study.add_argument("--price-scale", type=int, default=10_000, help="Integer ticks per unit of price.")
+    p_l2_study.add_argument("--size-scale", type=int, default=10_000, help="Integer ticks per unit of size.")
     p_l2_study.add_argument("--raw-root", type=Path, default=Path("data/raw"))
     p_l2_study.add_argument("--processed-root", type=Path, default=Path("data/processed/l2"))
     p_l2_study.add_argument("--max-events", type=int, default=None, help="Optional event cap per archive.")

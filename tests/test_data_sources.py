@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import csv
 import gzip
+import time
 from pathlib import Path
+
+import pytest
 
 from lob_forge.data_sources import (
     get_source,
@@ -138,3 +141,16 @@ def test_validate_l2_csv_accepts_coinbase_live_l2_rows(tmp_path: Path) -> None:
     result = validate_l2_csv(path, source_id="coinbase")
     assert result.ok
     assert result.rows_checked == 1
+
+
+def test_timestamps_without_a_zone_are_utc(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = {"type": "delta", "side": "buy", "price": "100", "size": "1"}
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        time.tzset()
+        naive = normalize_l2_row({**row, "timestamp": "2024-03-25 00:00:00.123"})
+        zoned = normalize_l2_row({**row, "timestamp": "2024-03-25T00:00:00.123Z"})
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert naive.exchange_timestamp == zoned.exchange_timestamp == 1_711_324_800_123

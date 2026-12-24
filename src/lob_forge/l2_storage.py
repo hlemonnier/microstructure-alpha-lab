@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Iterable
-from dataclasses import asdict
 from datetime import date
+from operator import attrgetter
 from pathlib import Path
 
 from lob_forge.data_sources import NormalizedL2Row
@@ -53,10 +53,9 @@ def write_normalized_l2_csv(rows: Iterable[NormalizedL2Row], path: Path | str) -
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=NORMALIZED_L2_COLUMNS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({column: asdict(row).get(column) for column in NORMALIZED_L2_COLUMNS})
+        writer = csv.writer(handle)
+        writer.writerow(NORMALIZED_L2_COLUMNS)
+        writer.writerows(map(attrgetter(*NORMALIZED_L2_COLUMNS), rows))
     return path
 
 
@@ -74,7 +73,7 @@ def write_normalized_l2_parquet(rows: Iterable[NormalizedL2Row], path: Path | st
         raise RuntimeError("pyarrow is required for Parquet storage; install the research extras") from exc
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = [{column: asdict(row).get(column) for column in NORMALIZED_L2_COLUMNS} for row in rows]
+    payload = [{column: getattr(row, column) for column in NORMALIZED_L2_COLUMNS} for row in rows]
     table = pa.Table.from_pylist(payload, schema=_parquet_schema(pa))
     pq.write_table(table, path)
     return path

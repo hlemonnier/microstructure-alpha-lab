@@ -481,6 +481,11 @@ def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
     assert l2_study_res["pooled_summary"]["telemetry"]["all_parity_passed"] is True
     assert out_l2_study.is_file()
 
+    # The archives quote four size decimals, so a coarser size scale must be refused, not rounded.
+    study_args = ["l2-study", "--symbols", "BTCUSDT", "--raw-root", str(raw_root), "--processed-root", str(proc_root)]
+    with pytest.raises(ValueError, match="size_scale=100"):
+        main([*study_args, "--no-download", "--allow-python-fallback", "--size-scale", "100"])
+
     out_bench = tmp_path / "bench.json"
     buf = io.StringIO()
     with redirect_stdout(buf):
