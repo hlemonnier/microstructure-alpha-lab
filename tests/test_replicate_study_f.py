@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import yaml
+from test_market_study import _populate_synthetic_binance_vision_cache
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def replication(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    for name in ("replicate_study_f", "run_market_study"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    import replicate_study_f
+
+    return replicate_study_f
+
+
+def test_windows_hold_out_each_day_once_and_contain_the_published_ones(replication: ModuleType) -> None:
+    windows = replication.make_windows()
+    holdouts = [day for window in windows for day in window[replication.DEV_DAYS :]]
+    assert len(windows) == 104
+    assert len(holdouts) == len(set(holdouts)) == 312
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    for regime in cfg["regimes"].values():
+        assert regime["full"]["dev_dates"] + regime["full"]["holdout_dates"] in windows
+
+
+def test_cached_window_matches_the_study_on_the_same_archives(
+    replication: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window = replication.make_windows()[0]
+    source, processed, work = tmp_path / "source", tmp_path / "processed", tmp_path / "work"
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    cfg["study_f_dislocation_alpha"]["candidate_thresholds_bps"] = [0.05, 0.1]
+    symbols = cfg["universe"]["symbols"]
+    _populate_synthetic_binance_vision_cache(source, window, symbols)
+
+    def _fetch(key: str, root: Path) -> tuple[Path, bool]:
+        (root / key).parent.mkdir(parents=True, exist_ok=True)
+        return Path(shutil.copy(source / key, root / key)), True
+
+    monkeypatch.setattr(replication, "download_key_with_status", _fetch)
+    replication.study.build_or_load_daily_caches(cfg, dates=window, raw_root=source, processed_root=processed)
+    regimes = {"window": {"label": "", "dev_dates": window[:7], "holdout_dates": window[7:]}}
+    expected = replication.study.run_study_f_dislocation_alpha(
+        cfg, raw_root=source, processed_root=processed, regimes=regimes
+    )["regimes"]["window"]
+
+    for day in window:
+        for symbol in symbols:
+            replication.prepare_symbol_day(cfg, symbol, day, work)
+    assert not any((work / "raw").iterdir())  # archives are dropped once parsed
+    result = replication.evaluate_window(cfg, window, work)
+
+    assert result["selected_threshold_bps"] == expected["selected_threshold_bps"]
+    port, reference = (r["holdout_modes"]["timed_hybrid"]["taker_1.0_maker_+0.0"] for r in (result, expected))
+    assert port["total_trades"] > 0
+    assert port["hourly_pnl_bps"] == reference["hourly_pnl_bps"]
+    assert port["hourly_hac"] == reference["hourly_hac"]
+
+
+def test_report_keeps_published_days_out_of_the_replication(replication: ModuleType) -> None:
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+
+    def _window(first: str, pnl: float) -> dict[str, object]:
+        days = next(w for w in replication.make_windows() if w[0] == first)[replication.DEV_DAYS :]
+        port = {
+            "hourly_pnl_bps": [pnl, 0.0, 2.0 * pnl, 0.0],
+            "daily_pnl_bps": {days[0]: 3.0 * pnl},
+            "per_symbol": {"BTCUSDT": {"n_trades": 2, "total_net_bps": 9.0 * pnl, "total_gross_bps": 10.0 * pnl}},
+        }
+        return {
+            "holdout_dates": days,
+            "selected_threshold_bps": 3.0,
+            "holdout_modes": {"timed_hybrid": {"taker_1.0_maker_+0.0": port}},
+        }
+
+    results = [_window("2023-08-03", 100.0), _window("2023-06-01", -1.0), _window("2023-10-02", -2.0)]
+    report = json.loads(json.dumps(replication.build_report(cfg, results)))
+    primary = report["replication"][report["primary_cell"]]
+    assert primary["net_bps"] == -9.0
+    assert primary["trades"] == 4
+    assert report["primary_net_bps_by_month"] == {"2023-06": -3.0, "2023-10": -6.0}
+    assert report["published_holdout_check"][report["primary_cell"]]["net_bps"] == 300.0

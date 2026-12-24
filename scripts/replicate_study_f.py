@@ -51,6 +51,7 @@ from lob_forge.data_pipeline import (  # noqa: E402
     read_agg_trades,
     read_book_ticker,
 )
+from lob_forge.dislocation_strategy import FAST_TIMING_FEATURE_COLS, SLOW_BASE_FEATURE_COLS  # noqa: E402
 from lob_forge.econometrics import benjamini_hochberg, newey_west_hac, stationary_bootstrap_ci  # noqa: E402
 
 FIRST_WINDOW = "2023-05-17"  # Aligns the 3-day steps with both published windows.
@@ -144,7 +145,8 @@ def prepare_symbol_day(cfg: Mapping[str, Any], symbol: str, day: str, work: Path
 def _load_ticks(work: Path, path: Path, prefix: str, fields: Sequence[str]) -> dict[str, NDArray[Any]]:
     symbol, _, day = path.stem.split("-", 2)
     folder = _tick_dir(work, symbol, day)
-    return {name: np.load(folder / f"{prefix}_{name}.npy", mmap_mode="r") for name in fields}
+    # A plain array over the mapping: single elements read much faster than through np.memmap.
+    return {name: np.asarray(np.load(folder / f"{prefix}_{name}.npy", mmap_mode="r")) for name in fields}
 
 
 def evaluate_window(cfg: Mapping[str, Any], window: Sequence[str], work: Path) -> dict[str, Any]:
@@ -156,8 +158,17 @@ def evaluate_window(cfg: Mapping[str, Any], window: Sequence[str], work: Path) -
     def load_trades(path: Path) -> TradeTickStream:
         return TradeTickStream(**_load_ticks(work, path, "t", TRADE_FIELDS))
 
+    def load_frames(processed_root: Path, symbol: str, dates: Sequence[str]) -> tuple[pl.DataFrame, pl.DataFrame]:
+        columns = ["decision_time_ms", "source_date", *dict.fromkeys(FAST_TIMING_FEATURE_COLS + SLOW_BASE_FEATURE_COLS)]
+        features = [pl.read_parquet(processed_root / f"{symbol}_{d}_features.parquet", columns=columns) for d in dates]
+        targets = [pl.read_parquet(processed_root / f"{symbol}_{d}_targets.parquet") for d in dates]
+        return pl.concat(features), pl.concat(targets)
+
     study.read_book_ticker = load_quotes  # type: ignore[assignment]
     study.read_agg_trades = load_trades  # type: ignore[assignment]
+    study._load_symbol_frames = load_frames  # type: ignore[assignment]
+    # Inference uses the pooled hourly PnL of all windows, so each window needs no bootstrap of its own.
+    cfg = {**cfg, "inference": {**cfg["inference"], "bootstrap_samples": 10}}
     dev, holdout = list(window[:DEV_DAYS]), list(window[DEV_DAYS:])
     result = study.run_study_f_dislocation_alpha(
         cfg,
