@@ -1,16 +1,19 @@
 name: ci
 
 # Pull requests are tested once, by their own event. Pushes are tested only on main.
+# macOS is checked locally with `make check`, because GitHub is often short of macOS runners.
+# To run it here instead: gh workflow run ci.yml --ref BRANCH
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -21,13 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            python: "3.11"
-          - os: ubuntu-latest
-            python: "3.12"
-          - os: macos-latest
-            python: "3.12"
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os": "macos-latest", "python": "3.12"}]'
+          || '[{"os": "ubuntu-latest", "python": "3.11"}, {"os": "ubuntu-latest", "python": "3.12"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

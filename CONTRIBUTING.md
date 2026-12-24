@@ -28,6 +28,8 @@ make check
 3. **Strict type checking (`mypy` with `follow_imports=normal`, `check_untyped_defs=true`)**: `.venv/bin/python -m mypy src/lob_forge`
 4. **Full test suite (zero skipped tests)**: `.venv/bin/python -m pytest -q`
 
+CI runs these gates on Linux. macOS is covered by running `make check` on a Mac. If you have none, run it on GitHub with `gh workflow run ci.yml --ref BRANCH`.
+
 ## Hygiene & Research Discipline
 
 - **No tracked data or binaries**: never commit files under `data/raw/`, `data/processed/`, compiled `.so`/`.dylib`/`.dll` libraries, or generated `artifacts/`.

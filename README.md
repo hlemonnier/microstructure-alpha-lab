@@ -1,6 +1,6 @@
 # Microstructure Alpha Lab
 
-[![CI](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml)
+[![CI](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml/badge.svg?event=push)](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Empirical crypto market microstructure research platform investigating six concrete quantitative trading questions on real exchange tick data: **why fixed-5s order-flow taker alpha fails across regimes (`0/48`), how two-horizon dislocation alpha + sub-second timing + FIFO passive unwind overcomes the taker fee wall (`12/16` BH-FDR survivors up to `2.0 bps` taker fees), when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, and how portfolio beta-skewing compares against BTC-perp delta hedging.**
