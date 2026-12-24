@@ -611,6 +611,7 @@ class _AssetState:
     it: int = 0
     isig: int = 0
     next_q_ts: int = _INF_TS
+    restored_raw_idx: int = -1  # dropped quote put back into the stream because an order is waiting to fill on it
     next_t_ts: int = _INF_TS
     next_s_ts: int = _INF_TS
 
@@ -2410,14 +2411,25 @@ def _simulate_portfolio_with_buffers(
                         had_fill = True
         elif best_kind == 2:
             iq = st.iq
-            new_bid = st.q_bid_list[iq]
-            new_ask = st.q_ask_list[iq]
-            new_bq = st.q_bq_list[iq]
-            new_aq = st.q_aq_list[iq]
-            is_gap = st.q_is_gap_list[iq]
-            raw_idx = st.q_kept_list[iq]
-            iq += 1
-            st.iq = iq
+            if st.restored_raw_idx >= 0:
+                raw_idx = st.restored_raw_idx
+                st.restored_raw_idx = -1
+                new_bid = st.cur_bid
+                new_ask = st.cur_ask
+                new_bq = float(st.raw_bq_arr[raw_idx])
+                new_aq = float(st.raw_aq_arr[raw_idx])
+                is_gap = True
+                same_ms = st.raw_q_ts[raw_idx : st.q_kept_list[iq]]
+                timer_post_raw_idx = raw_idx + int(same_ms.searchsorted(ev_ts, "right")) - 1
+            else:
+                new_bid = st.q_bid_list[iq]
+                new_ask = st.q_ask_list[iq]
+                new_bq = st.q_bq_list[iq]
+                new_aq = st.q_aq_list[iq]
+                is_gap = st.q_is_gap_list[iq]
+                raw_idx = st.q_kept_list[iq]
+                iq += 1
+                st.iq = iq
             nq = st.q_ts_list[iq] if iq < st.n_q else _INF_TS
             st.next_q_ts = nq
             ns = st.next_s_ts
@@ -2700,6 +2712,28 @@ def _simulate_portfolio_with_buffers(
                 max_port_beta_delta=max_port_beta,
                 improve_touch_on_port_skew=improve_port,
             )
+
+        # A zero-latency order can be crossed by a later quote in its own millisecond. It fills on the next quote
+        # after that millisecond, even one that repeats the price, so put that quote back if it was dropped.
+        if (
+            best_kind == 2
+            and st.config.order_latency_ms == 0
+            and st.iq < st.n_q
+            and st.q_is_gap_list[st.iq]
+            and (
+                (st.bid_active and st.cur_ask <= st.bid_price + 1e-12)
+                or (st.ask_active and st.cur_bid >= st.ask_price - 1e-12)
+            )
+        ):
+            next_kept = st.q_kept_list[st.iq]
+            lo = st.cur_raw_idx + 1
+            first_later = lo + int(st.raw_q_ts[lo:next_kept].searchsorted(ev_ts, "right"))
+            if first_later < next_kept:
+                st.restored_raw_idx = first_later
+                st.next_q_ts = int(st.raw_q_ts[first_later])
+                if st.next_q_ts < a_ext_ts[best_asset]:
+                    a_ext_ts[best_asset] = st.next_q_ts
+                    a_ext_kind[best_asset] = 2
 
         # Update pre-computed next candidate timestamp/kind for `best_asset`
         e_ts_cur = a_ext_ts[best_asset]

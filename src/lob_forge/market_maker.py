@@ -861,6 +861,7 @@ def _simulate_with_buffers(
     next_q_ts = q_ts_list[0] if n_q > 0 else inf_ts
     next_t_ts = t_ts_list[0] if n_t > 0 else inf_ts
     next_s_ts = s_ts_list[0] if n_s > 0 else inf_ts
+    restored_raw_idx = -1  # dropped quote put back into the stream because an order is waiting to fill on it
 
     while iq < n_q or it < n_t or isig < n_s:
         # Compute earliest external event timestamp & kind.
@@ -1181,13 +1182,24 @@ def _simulate_with_buffers(
                         seg_drawdown = 0.0
                         run_decision = True
         elif ev_kind == 2:
-            new_bid = q_bid_list[iq]
-            new_ask = q_ask_list[iq]
-            new_bq = q_bq_list[iq]
-            new_aq = q_aq_list[iq]
-            is_gap = q_is_gap_list[iq]
-            raw_idx = q_kept_list[iq]
-            iq += 1
+            if restored_raw_idx >= 0:
+                new_bid = cur_bid
+                new_ask = cur_ask
+                new_bq = raw_bq_item(restored_raw_idx)
+                new_aq = raw_aq_item(restored_raw_idx)
+                is_gap = True
+                raw_idx = restored_raw_idx
+                restored_raw_idx = -1
+                same_ms = raw_q_ts[raw_idx : q_kept_list[iq]]
+                timer_post_raw_idx = raw_idx + int(np.searchsorted(same_ms, ev_ts, side="right")) - 1
+            else:
+                new_bid = q_bid_list[iq]
+                new_ask = q_ask_list[iq]
+                new_bq = q_bq_list[iq]
+                new_aq = q_aq_list[iq]
+                is_gap = q_is_gap_list[iq]
+                raw_idx = q_kept_list[iq]
+                iq += 1
             next_q_ts = q_ts_list[iq] if iq < n_q else inf_ts
 
             # Several unchanged-price quotes can share this millisecond at the end of a coalesced gap. An
@@ -1764,6 +1776,22 @@ def _simulate_with_buffers(
                         )
                 ask_last_raw_idx = timer_post_raw_idx
                 ask_last_lqty = cur_aq
+
+        # A zero-latency order can be crossed by a later quote in its own millisecond. It fills on the next quote
+        # after that millisecond, even one that repeats the price, so put that quote back if it was dropped.
+        if (
+            ev_kind == 2
+            and order_lat == 0
+            and iq < n_q
+            and q_is_gap_list[iq]
+            and ((bid_active and cur_ask <= bid_price + 1e-12) or (ask_active and cur_bid >= ask_price - 1e-12))
+        ):
+            next_kept = q_kept_list[iq]
+            lo = cur_raw_idx + 1
+            first_later = lo + int(np.searchsorted(raw_q_ts[lo:next_kept], ev_ts, side="right"))
+            if first_later < next_kept:
+                restored_raw_idx = first_later
+                next_q_ts = int(raw_q_ts[first_later])
 
     # --- Post-loop Accounting & Exact Microstructure Attribution ---
     final_ts = prev_ts

@@ -1641,3 +1641,26 @@ def test_maker_fee_repricing_matches_full_resimulation(return_fills: bool) -> No
     _assert_same(reprice_with_maker_fee(aggregate_market_maker_sessions(base), -3.0), total)
     # Repricing twice ends at the same place as repricing once.
     _assert_same(reprice_with_maker_fee(reprice_with_maker_fee(base[0], 2.0), -3.0), target[0])
+
+
+@pytest.mark.parametrize("side", ["bid", "ask"])
+@pytest.mark.parametrize("last_quote", [(46, 0.0), (5, 0.0), (5, 0.3), (5, -0.3)])
+def test_coalescing_keeps_the_fill_of_an_order_crossed_in_its_own_millisecond(
+    side: str, last_quote: tuple[int, float]
+) -> None:
+    # The second quote crosses an order decided in the same millisecond. Raw replay fills it at 5 ms, on a quote
+    # that repeats the price and is therefore coalesced away. The cancel would only arrive at 25 ms.
+    step = -0.1 if side == "bid" else 0.1
+    prices = [(0, 0.0), (0, step), (5, step), (last_quote[0], step + last_quote[1]), (90, step + last_quote[1])]
+    stream = _make_stream([(ts, 99.7 + dx, 99.8 + dx, 1.0 + i, 4.0 - i / 2) for i, (ts, dx) in enumerate(prices)])
+    cfg = MarketMakerConfig(
+        strategy="naive_mm", quote_notional=200.0, max_inventory_notional=1_000.0, order_latency_ms=0, cancel_latency_ms=25
+    )
+    raw = simulate_market_maker(stream, replace(cfg, coalesce_same_price=False), return_fills=True)
+    coalesced = simulate_market_maker(stream, cfg, return_fills=True)
+    assert raw.fill_records is not None and coalesced.fill_records is not None
+    assert raw.fill_records.fill_ts_ms[0] == 5
+    for name in ("fill_ts_ms", "fill_side", "fill_price", "fill_qty", "fill_mid", "fill_during_cancel_flight"):
+        assert np.array_equal(getattr(coalesced.fill_records, name), getattr(raw.fill_records, name)), name
+    assert coalesced.net_flattened_pnl_usd == pytest.approx(raw.net_flattened_pnl_usd, abs=1e-9)
+    assert coalesced.cancels_sent == raw.cancels_sent and coalesced.quotes_submitted == raw.quotes_submitted

@@ -1213,3 +1213,32 @@ def test_portfolio_maker_fee_repricing_matches_full_resimulation() -> None:
         total = aggregate_portfolio_mm_sessions(target)
         _assert_same(aggregate_portfolio_mm_sessions(repriced), total)
         _assert_same(reprice_portfolio_with_maker_fee(aggregate_portfolio_mm_sessions(base), -2.0), total)
+
+
+@pytest.mark.parametrize("mode", ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"])
+def test_portfolio_coalescing_keeps_the_fill_of_an_order_crossed_in_its_own_millisecond(mode: str) -> None:
+    def _stream(step: float, size: float) -> RawTickStream:
+        prices = [(0, 0.0), (0, step), (5, step), (46, step), (90, step)]
+        return _make_stream([(ts, 99.7 + dx, 99.8 + dx, size + i, size - i / 4) for i, (ts, dx) in enumerate(prices)])
+
+    streams = {"BTCUSDT": _stream(-0.1, 2.0), "ETHUSDT": _stream(0.1, 3.0)}
+    base = MarketMakerConfig(
+        strategy="inventory_mm", quote_notional=200.0, max_inventory_notional=1_000.0, order_latency_ms=0, cancel_latency_ms=25
+    )
+
+    def _run(coalesce: bool) -> PortfolioMMResult:
+        cfg = PortfolioMMConfig(
+            mode=mode,
+            hedge_symbol="BTCUSDT",
+            base_config=base,
+            betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
+            coalesce_same_price=coalesce,
+        )
+        return simulate_portfolio_market_maker(streams, cfg, return_fills=True)
+
+    raw, coalesced = _run(False), _run(True)
+    for sym in streams:
+        want, got = raw.asset_results[sym].fill_records, coalesced.asset_results[sym].fill_records
+        assert want is not None and got is not None and want.fill_ts_ms[0] == 5
+        assert np.array_equal(got.fill_ts_ms, want.fill_ts_ms) and np.array_equal(got.fill_price, want.fill_price)
+    assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)
