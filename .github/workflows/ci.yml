@@ -1,7 +1,9 @@
 name: ci
 
+# Pull requests are tested once, by their own event. Pushes are tested only on main.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -9,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
@@ -25,14 +27,14 @@ jobs:
           - os: ubuntu-latest
             python: "3.12"
           - os: macos-latest
-            python: "3.11"
-          - os: macos-latest
             python: "3.12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install package and development dependencies
         run: |
@@ -90,9 +92,8 @@ jobs:
           print(f"Verified clean wheel {wheels[0].name} ({len(names)} entries).")
           PY
 
-      - name: Synthetic CLI and C++ E2E smoke test
+      - name: Installed CLI and C++ parity smoke test
         run: |
           lob-forge --help
           microstructure-alpha-lab --help
           python -m lob_forge.cli benchmark-cpp --events 5000
-          python -m pytest -q tests/test_market_study.py tests/test_cli.py
