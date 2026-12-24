@@ -496,6 +496,7 @@ def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path,
     def _download(url: str, destination: Path, **_: object) -> None:
         destination.write_bytes((source / url.removeprefix(binance_vision.PUBLIC_BASE_URL + "/")).read_bytes())
 
+    monkeypatch.delenv(binance_vision.BASE_URL_ENV, raising=False)
     monkeypatch.setattr(binance_vision, "_download_url", _download)
     monkeypatch.setattr(
         binance_vision,

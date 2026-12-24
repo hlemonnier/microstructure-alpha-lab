@@ -10,6 +10,8 @@ The empirical studies use official historical archives from Binance Vision (`htt
 - **USD-M Futures Aggregated Trades (`futures/um/daily/aggTrades`)**: signed aggressive trade flow (`is_buyer_maker`) with exact execution price and quantity.
 - **Spot Aggregated Trades (`spot/daily/aggTrades`)**: spot-market trade flow used for causal spot-to-perpetual basis and lead-lag attribution.
 
+If `data.binance.vision` is not reachable, set `LOB_FORGE_BINANCE_BASE_URL` to another host that serves the same bucket, for example `https://s3-ap-northeast-1.amazonaws.com/data.binance.vision`. Archives and their `.CHECKSUM` files then come from that host, with the same SHA-256 verification.
+
 ## Reproducing Datasets Locally
 
 Run the study entry points from the repository root (see [README.md](../README.md) and `configs/study.yaml` for pinned dates and symbols):

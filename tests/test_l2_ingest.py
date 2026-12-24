@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import json
+import urllib.request
 import zipfile
 from pathlib import Path
+
+import pytest
 
 from lob_forge.data_sources import (
     iter_bybit_orderbook_data_zip,
@@ -17,6 +21,7 @@ from lob_forge.l2_ingest import (
     bybit_orderbook_archive_path,
     bybit_orderbook_archive_url,
     download_historical_l2_manifest,
+    download_tardis_incremental_book_archive,
     import_historical_l2_file,
     import_historical_l2_manifest,
     read_historical_l2_manifest,
@@ -284,3 +289,23 @@ def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def test_cut_l2_download_is_not_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A truncated `.csv.gz` still has a readable header, so only the announced length reveals the cut."""
+    body = gzip.compress(b"exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n" * 50)
+
+    class CutResponse(io.BytesIO):
+        headers = {"Content-Length": str(len(body) + 1)}
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: CutResponse(body))
+    with pytest.raises(ConnectionError, match="Incomplete download"):
+        download_tardis_incremental_book_archive("binance-futures", "BTCUSDT", "2024-03-01", raw_root=tmp_path)
+
+    manifest = write_historical_l2_manifest(
+        build_historical_l2_manifest(source_id="tardis", symbols=["BTCUSDT"], start="2024-03-01", end="2024-03-01"),
+        tmp_path / "manifest.csv",
+    )
+    with pytest.raises(ConnectionError, match="Incomplete download"):
+        download_historical_l2_manifest(manifest, raw_root=tmp_path)
+    assert [path.name for path in tmp_path.rglob("*") if path.is_file()] == ["manifest.csv"]

@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 
-from lob_forge.binance_vision import iter_dates, sha256_file
+from lob_forge.binance_vision import iter_dates, iter_response_chunks, sha256_file
 from lob_forge.data_sources import (
     L2FileValidation,
     NormalizedL2Row,
@@ -566,10 +566,7 @@ def _stream_download_with_sha256(
     request = urllib.request.Request(url, headers={"User-Agent": "microstructure-alpha-lab/0.1"})
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response, temp_path.open("wb") as handle:
-            while True:
-                chunk = response.read(1 << 20)
-                if not chunk:
-                    break
+            for chunk in iter_response_chunks(response):
                 handle.write(chunk)
                 digest.update(chunk)
                 total_bytes += len(chunk)
@@ -590,7 +587,7 @@ def _download_or_copy(url: str, output_path: Path) -> None:
         else:
             request = urllib.request.Request(url, headers={"User-Agent": "microstructure-alpha-lab/0.1"})
             with urllib.request.urlopen(request, timeout=180.0) as response, temp_path.open("wb") as handle:
-                shutil.copyfileobj(response, handle)
+                handle.writelines(iter_response_chunks(response))
         temp_path.replace(output_path)
     finally:
         temp_path.unlink(missing_ok=True)
