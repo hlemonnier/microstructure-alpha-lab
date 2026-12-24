@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -571,14 +572,13 @@ class _AssetState:
     n_s: int
 
     # Raw arrays & exact cancel-decay prefix arrays
-    raw_q_ts: NDArray[np.int64]
-    raw_bq_arr: NDArray[np.float64]
-    raw_aq_arr: NDArray[np.float64]
-    has_gaps: bool
-    bid_zero_prefix: NDArray[np.int32]
-    ask_zero_prefix: NDArray[np.int32]
-    bid_log_prefix: NDArray[np.float64]
-    ask_log_prefix: NDArray[np.float64]
+    raw_q_ts: memoryview  # memoryviews return plain Python numbers, much faster than NumPy scalar access
+    raw_bq: memoryview
+    raw_aq: memoryview
+    bid_zero_prefix: memoryview
+    ask_zero_prefix: memoryview
+    bid_log_prefix: memoryview
+    ask_log_prefix: memoryview
 
     # Hoisted config parameters
     strategy_code: int
@@ -668,6 +668,10 @@ class _AssetState:
     ask_ref_wake_ts: int = _INF_TS
     ask_trd_vol: float = 0.0
 
+    # Outcome of the last quoting decision
+    timer_ts: int = _INF_TS  # earliest cancel arrival, order arrival or refresh wakeup
+    decided_beta_delta: float = 0.0  # portfolio net beta delta it was based on
+
     # Per-asset passive MM accounting & telemetry
     cash_delta: float = 0.0
     inv_qty: float = 0.0
@@ -703,7 +707,6 @@ class _AssetState:
     day_start_turnover: float = 0.0
     daily_pnl_by_id: dict[int, float] = field(default_factory=dict)
     daily_fees_by_id: dict[int, tuple[float, float]] = field(default_factory=dict)
-    cur_hour_id: int = 0
     next_hour_ts: int = 0
     hour_start_equity: float = 0.0
     hour_start_fees: float = 0.0
@@ -743,7 +746,6 @@ class _AssetBuffers:
     raw_q_ts: NDArray[np.int64]
     raw_bq_arr: NDArray[np.float64]
     raw_aq_arr: NDArray[np.float64]
-    has_gaps: bool
     cancel_frac: float
     bid_zero_prefix: NDArray[np.int32]
     ask_zero_prefix: NDArray[np.int32]
@@ -805,7 +807,6 @@ def _build_asset_buffers(
         raw_q_ts=raw_q_ts,
         raw_bq_arr=raw_bq_arr,
         raw_aq_arr=raw_aq_arr,
-        has_gaps=has_gaps,
         cancel_frac=cancel_frac,
         bid_zero_prefix=bid_zero_prefix,
         ask_zero_prefix=ask_zero_prefix,
@@ -863,14 +864,13 @@ def _init_asset_state(
         s_alpha_list=buf.s_alpha_list,
         s_vol_list=buf.s_vol_list,
         n_s=n_s,
-        raw_q_ts=buf.raw_q_ts,
-        raw_bq_arr=buf.raw_bq_arr,
-        raw_aq_arr=buf.raw_aq_arr,
-        has_gaps=buf.has_gaps,
-        bid_zero_prefix=buf.bid_zero_prefix,
-        ask_zero_prefix=buf.ask_zero_prefix,
-        bid_log_prefix=buf.bid_log_prefix,
-        ask_log_prefix=buf.ask_log_prefix,
+        raw_q_ts=memoryview(buf.raw_q_ts),
+        raw_bq=memoryview(buf.raw_bq_arr),
+        raw_aq=memoryview(buf.raw_aq_arr),
+        bid_zero_prefix=memoryview(buf.bid_zero_prefix),
+        ask_zero_prefix=memoryview(buf.ask_zero_prefix),
+        bid_log_prefix=memoryview(buf.bid_log_prefix),
+        ask_log_prefix=memoryview(buf.ask_log_prefix),
         strategy_code=strategy_code,
         quote_notional=config.quote_notional,
         max_inv_notional=config.max_inventory_notional,
@@ -905,73 +905,155 @@ def _init_asset_state(
         cur_day_id=first_ts // 86_400_000,
         next_day_ts=(first_ts // 86_400_000 + 1) * 86_400_000,
         day_start_equity=init_cap,
-        cur_hour_id=first_ts // 3_600_000,
         next_hour_ts=(first_ts // 3_600_000 + 1) * 3_600_000,
         hour_start_equity=init_cap,
     )
     return st
 
 
-def _asset_next_ext(st: _AssetState) -> tuple[int, int]:
-    """Return earliest external (timestamp_ms, event_kind) for asset `st`."""
-    ns = st.next_s_ts
-    nt = st.next_t_ts
-    nq = st.next_q_ts
-    if ns <= nt and ns <= nq:
-        return ns, 0
-    if nt <= nq:
-        return nt, 1
-    return nq, 2
+def _advance_queues(st: _AssetState, raw_idx: int, is_gap: bool) -> None:
+    """Shrink the queues ahead of our resting orders to match the quote at `raw_idx`, now the current book."""
+    ht = st.half_tick
+    if st.bid_active and raw_idx > st.bid_last_raw_idx:
+        diff_b = st.cur_bid - st.bid_price
+        if diff_b < -ht:
+            st.bid_queue = 0.0
+            st.bid_last_lqty = 0.0
+            st.bid_last_raw_idx = raw_idx
+        elif diff_b <= ht:
+            cur_bq = st.cur_bq
+            last_lqty = st.bid_last_lqty
+            if is_gap:
+                if st.cancel_frac > 0.0:
+                    last_b = st.bid_last_raw_idx
+                    if st.bid_zero_prefix[raw_idx] > st.bid_zero_prefix[last_b]:
+                        st.bid_queue = 0.0
+                    else:
+                        st.bid_queue *= math.exp(st.bid_log_prefix[raw_idx] - st.bid_log_prefix[last_b])
+            elif last_lqty > 1e-12:
+                non_trd_drop = (last_lqty - cur_bq) - st.bid_trd_vol
+                if non_trd_drop > 0.0:
+                    dr = non_trd_drop / last_lqty
+                    if dr > 1.0:
+                        dr = 1.0
+                    st.bid_queue *= 1.0 - st.cancel_frac * dr
+            elif last_lqty < 0.0:
+                cap_q = cur_bq * st.q_scale
+                if st.bid_queue > cap_q:
+                    st.bid_queue = cap_q
+            st.bid_last_lqty = cur_bq
+            st.bid_last_raw_idx = raw_idx
+    if st.ask_active and raw_idx > st.ask_last_raw_idx:
+        diff_a = st.cur_ask - st.ask_price
+        if diff_a > ht:
+            st.ask_queue = 0.0
+            st.ask_last_lqty = 0.0
+            st.ask_last_raw_idx = raw_idx
+        elif diff_a >= -ht:
+            cur_aq = st.cur_aq
+            last_lqty = st.ask_last_lqty
+            if is_gap:
+                if st.cancel_frac > 0.0:
+                    last_a = st.ask_last_raw_idx
+                    if st.ask_zero_prefix[raw_idx] > st.ask_zero_prefix[last_a]:
+                        st.ask_queue = 0.0
+                    else:
+                        st.ask_queue *= math.exp(st.ask_log_prefix[raw_idx] - st.ask_log_prefix[last_a])
+            elif last_lqty > 1e-12:
+                non_trd_drop = (last_lqty - cur_aq) - st.ask_trd_vol
+                if non_trd_drop > 0.0:
+                    dr = non_trd_drop / last_lqty
+                    if dr > 1.0:
+                        dr = 1.0
+                    st.ask_queue *= 1.0 - st.cancel_frac * dr
+            elif last_lqty < 0.0:
+                cap_q = cur_aq * st.q_scale
+                if st.ask_queue > cap_q:
+                    st.ask_queue = cap_q
+            st.ask_last_lqty = cur_aq
+            st.ask_last_raw_idx = raw_idx
 
 
 def _apply_raw_idx_decay(st: _AssetState, target_raw_idx: int) -> None:
     """Advance displayed size and exact multiplicative cancel decay to `target_raw_idx`."""
     if target_raw_idx <= st.cur_raw_idx:
         return
-    cur_bq = float(st.raw_bq_arr[target_raw_idx])
-    cur_aq = float(st.raw_aq_arr[target_raw_idx])
-    st.cur_bq = cur_bq
-    st.cur_aq = cur_aq
+    st.cur_bq = st.raw_bq[target_raw_idx]
+    st.cur_aq = st.raw_aq[target_raw_idx]
     st.cur_raw_idx = target_raw_idx
-    ht = st.half_tick
-    if st.bid_active and target_raw_idx > st.bid_last_raw_idx:
-        diff_b = st.cur_bid - st.bid_price
-        if -ht <= diff_b <= ht:
-            if st.cancel_frac > 0.0:
-                last_b = st.bid_last_raw_idx
-                if int(st.bid_zero_prefix[target_raw_idx]) > int(st.bid_zero_prefix[last_b]):
-                    st.bid_queue = 0.0
-                else:
-                    st.bid_queue *= math.exp(float(st.bid_log_prefix[target_raw_idx]) - float(st.bid_log_prefix[last_b]))
-            st.bid_last_raw_idx = target_raw_idx
-            st.bid_last_lqty = cur_bq
-    if st.ask_active and target_raw_idx > st.ask_last_raw_idx:
-        diff_a = st.cur_ask - st.ask_price
-        if -ht <= diff_a <= ht:
-            if st.cancel_frac > 0.0:
-                last_a = st.ask_last_raw_idx
-                if int(st.ask_zero_prefix[target_raw_idx]) > int(st.ask_zero_prefix[last_a]):
-                    st.ask_queue = 0.0
-                else:
-                    st.ask_queue *= math.exp(float(st.ask_log_prefix[target_raw_idx]) - float(st.ask_log_prefix[last_a]))
-            st.ask_last_raw_idx = target_raw_idx
-            st.ask_last_lqty = cur_aq
+    _advance_queues(st, target_raw_idx, True)
+
+
+def _replay_quiet_event(st: _AssetState, ev_ts: int, ev_kind: int, decision_holds: bool) -> bool:
+    """Replay a trade or quote that fills nothing, changes no price and needs no decision, so only moves the queues.
+
+    Returns False without touching `st` for any other event. `decision_holds` tells that a repeat of the last
+    decision would change nothing, which only matters when a side has no order.
+    """
+    if ev_kind == 1:
+        it = st.it
+        t_px = st.t_px_list[it]
+        t_qty = st.t_qty_list[it]
+        t_sell = st.t_sell_list[it]
+        ht = st.half_tick
+        hits_bid = False
+        hits_ask = False
+        if st.bid_active:
+            bp = st.bid_price
+            hits_bid = t_sell and t_px - bp <= ht
+            if t_px < bp - 1e-12 or (hits_bid and t_qty > st.bid_queue):
+                return False
+        if st.ask_active:
+            ap = st.ask_price
+            hits_ask = not t_sell and t_px - ap >= -ht
+            if t_px > ap + 1e-12 or (hits_ask and t_qty > st.ask_queue):
+                return False
+        if hits_bid:
+            st.bid_queue -= t_qty
+            st.bid_trd_vol += t_qty
+        elif hits_ask:
+            st.ask_queue -= t_qty
+            st.ask_trd_vol += t_qty
+        it += 1
+        st.it = it
+        st.next_t_ts = st.t_ts_list[it] if it < st.n_t else _INF_TS
+        return True
+
+    iq = st.iq
+    if st.q_bid_list[iq] != st.cur_bid or st.q_ask_list[iq] != st.cur_ask:
+        return False
+    if not decision_holds and not (
+        (st.bid_active or st.bid_pend_new) and (st.ask_active or st.ask_pend_new)
+    ):
+        return False
+    raw_idx = st.q_kept_list[iq]
+    is_gap = st.q_is_gap_list[iq]
+    if is_gap and raw_idx > st.cur_raw_idx + 1 and st.raw_q_ts[raw_idx - 1] == ev_ts:
+        # Same two steps as the full replay, which decides between the first and last quote of a millisecond.
+        _apply_raw_idx_decay(st, bisect_left(st.raw_q_ts, ev_ts, st.cur_raw_idx + 1, raw_idx))
+    st.cur_bq = st.q_bq_list[iq]
+    st.cur_aq = st.q_aq_list[iq]
+    st.cur_raw_idx = raw_idx
+    _advance_queues(st, raw_idx, is_gap)
+    st.bid_trd_vol = 0.0
+    st.ask_trd_vol = 0.0
+    iq += 1
+    st.iq = iq
+    st.next_q_ts = st.q_ts_list[iq] if iq < st.n_q else _INF_TS
+    return True
 
 
 def _sync_gap_for_timer(st: _AssetState, ev_ts: int) -> int:
     """Sync intra-gap raw depth for a timer wakeup at `ev_ts`; returns post-decision `r_right` index or -1."""
     timer_post_raw_idx = -1
-    if st.has_gaps and st.iq < st.n_q and st.q_is_gap_list[st.iq]:
+    if st.iq < st.n_q and st.q_is_gap_list[st.iq]:
         lo = st.cur_raw_idx
         hi = st.q_kept_list[st.iq]
         if hi > lo + 1:
             raw_q_ts = st.raw_q_ts
-            window = raw_q_ts[lo:hi]
-            r_right = lo + int(window.searchsorted(ev_ts, "right")) - 1
-            if r_right >= hi:
-                r_right = hi - 1
-            if r_right >= lo and int(raw_q_ts[r_right]) == ev_ts:
-                r_left = lo + int(window.searchsorted(ev_ts, "left"))
+            r_right = bisect_right(raw_q_ts, ev_ts, lo, hi) - 1
+            if r_right >= lo and raw_q_ts[r_right] == ev_ts:
+                r_left = bisect_left(raw_q_ts, ev_ts, lo, r_right)
                 target_raw_idx = r_left
                 if r_right > r_left:
                     timer_post_raw_idx = r_right
@@ -984,18 +1066,13 @@ def _sync_gap_for_timer(st: _AssetState, ev_ts: int) -> int:
 
 def _sync_gap_for_cross_asset(st: _AssetState, ev_ts: int, *, inclusive: bool) -> None:
     """Sync intra-gap raw depth for a cross-asset wakeup strictly respecting `(ts, asset_idx)` ordering."""
-    if not (st.has_quote and st.has_gaps and st.iq < st.n_q and st.q_is_gap_list[st.iq]):
+    if not (st.has_quote and st.iq < st.n_q and st.q_is_gap_list[st.iq]):
         return
     lo = st.cur_raw_idx
     hi = st.q_kept_list[st.iq]
-    if hi <= lo + 1:
-        return
-    window = st.raw_q_ts[lo:hi]
-    target = lo + int(window.searchsorted(ev_ts, "right" if inclusive else "left")) - 1
-    if target >= hi:
-        target = hi - 1
-    if target > lo:
-        _apply_raw_idx_decay(st, target)
+    if hi > lo + 1:
+        bisect = bisect_right if inclusive else bisect_left
+        _apply_raw_idx_decay(st, bisect(st.raw_q_ts, ev_ts, lo, hi) - 1)
 
 
 def _activate_bid(st: _AssetState, ev_ts: int, raw_idx: int) -> bool:
@@ -1411,6 +1488,20 @@ def _decide_asset_quotes(
         else:
             st.ask_ref_wake_ts = st.ask_last_ref_ts + refresh_ms
 
+    st.decided_beta_delta = net_beta_delta_usd
+    timer_ts = st.bid_cxl_ts
+    if st.ask_cxl_ts < timer_ts:
+        timer_ts = st.ask_cxl_ts
+    if st.bid_pend_act_ts < timer_ts:
+        timer_ts = st.bid_pend_act_ts
+    if st.ask_pend_act_ts < timer_ts:
+        timer_ts = st.ask_pend_act_ts
+    if st.bid_ref_wake_ts < timer_ts:
+        timer_ts = st.bid_ref_wake_ts
+    if st.ask_ref_wake_ts < timer_ts:
+        timer_ts = st.ask_ref_wake_ts
+    st.timer_ts = timer_ts
+
 
 def _compute_markout_curves_local(
     *,
@@ -1789,16 +1880,27 @@ def _simulate_portfolio_with_buffers(
     sample_step_ms = config.equity_sample_interval_ms
 
     # Flat pre-computed candidate schedule arrays: updated ONLY when an asset steps or wakes.
-    a_ext_ts: list[int] = [0] * n_assets
-    a_ext_kind: list[int] = [2] * n_assets
     a_cand_ts: list[int] = [0] * n_assets
     a_cand_kind: list[int] = [2] * n_assets
-    for i, st in enumerate(assets):
-        ets, ekind = _asset_next_ext(st)
-        a_ext_ts[i] = ets
-        a_ext_kind[i] = ekind
-        a_cand_ts[i] = ets
-        a_cand_kind[i] = ekind
+
+    def _reschedule(st: _AssetState) -> None:
+        """Refresh the next event of `st` after its stream cursors or timers moved."""
+        ts = st.next_q_ts
+        kind = 2
+        if st.next_t_ts <= ts:
+            ts = st.next_t_ts
+            kind = 1
+        if st.next_s_ts <= ts:
+            ts = st.next_s_ts
+            kind = 0
+        if st.timer_ts < ts < _INF_TS:
+            ts = st.timer_ts
+            kind = 3
+        a_cand_ts[st.idx] = ts
+        a_cand_kind[st.idx] = kind
+
+    for st in assets:
+        _reschedule(st)
 
     # Hedge overlay state
     hedge_inv_qty = 0.0
@@ -1844,8 +1946,7 @@ def _simulate_portfolio_with_buffers(
     port_day_start_booked = (0.0, 0.0)
     port_daily_pnl_by_id: dict[int, float] = {}
     port_daily_fees_by_id: dict[int, tuple[float, float]] = {}
-    port_cur_hour_id = port_first_ts // 3_600_000
-    port_next_hour_ts = (port_cur_hour_id + 1) * 3_600_000
+    port_next_hour_ts = (port_first_ts // 3_600_000 + 1) * 3_600_000
     port_hour_start_equity = port_init_cap
     port_hour_start_booked = (0.0, 0.0)
     port_hourly_pnl: list[float] = []
@@ -2022,27 +2123,7 @@ def _simulate_portfolio_with_buffers(
                 max_port_beta_delta=max_port_beta,
                 improve_touch_on_port_skew=improve_port,
             )
-            e_ts_o = a_ext_ts[oi]
-            if e_ts_o < _INF_TS:
-                t_o = other.bid_cxl_ts
-                if other.ask_cxl_ts < t_o:
-                    t_o = other.ask_cxl_ts
-                if other.bid_pend_act_ts < t_o:
-                    t_o = other.bid_pend_act_ts
-                if other.ask_pend_act_ts < t_o:
-                    t_o = other.ask_pend_act_ts
-                if other.bid_ref_wake_ts < t_o:
-                    t_o = other.bid_ref_wake_ts
-                if other.ask_ref_wake_ts < t_o:
-                    t_o = other.ask_ref_wake_ts
-                if t_o < e_ts_o:
-                    a_cand_ts[oi] = t_o
-                    a_cand_kind[oi] = 3
-                else:
-                    a_cand_ts[oi] = e_ts_o
-                    a_cand_kind[oi] = a_ext_kind[oi]
-
-    _exp = math.exp
+            _reschedule(other)
 
     # --- Main Chronological Multi-Asset Event Loop ---
     while True:
@@ -2108,8 +2189,8 @@ def _simulate_portfolio_with_buffers(
                     sampled_fees.append(_maker_booked())
                     next_sample_ts += sample_step_ms
 
-            if ev_ts >= port_next_day_ts:
-                p_day = ev_ts // 86_400_000
+            # An hour or day without events still gets its own zero bucket, as it would in uncoalesced replay.
+            while ev_ts >= port_next_day_ts:
                 port_daily_pnl_by_id[port_cur_day_id] = port_daily_pnl_by_id.get(port_cur_day_id, 0.0) + (
                     port_equity - port_day_start_equity
                 )
@@ -2120,18 +2201,16 @@ def _simulate_portfolio_with_buffers(
                 )
                 port_day_start_booked = booked
                 port_day_start_equity = port_equity
-                port_cur_day_id = p_day
-                port_next_day_ts = (p_day + 1) * 86_400_000
+                port_cur_day_id += 1
+                port_next_day_ts += 86_400_000
 
-            if ev_ts >= port_next_hour_ts:
-                p_hour = ev_ts // 3_600_000
+            while ev_ts >= port_next_hour_ts:
                 port_hourly_pnl.append(port_equity - port_hour_start_equity)
                 booked = _maker_booked()
                 port_hourly_fees.append((booked[0] - port_hour_start_booked[0], booked[1] - port_hour_start_booked[1]))
                 port_hour_start_booked = booked
                 port_hour_start_equity = port_equity
-                port_cur_hour_id = p_hour
-                port_next_hour_ts = (p_hour + 1) * 3_600_000
+                port_next_hour_ts += 3_600_000
 
             port_prev_ts = ev_ts
 
@@ -2156,25 +2235,7 @@ def _simulate_portfolio_with_buffers(
                     max_port_beta_delta=max_port_beta,
                     improve_touch_on_port_skew=improve_port,
                 )
-                e_ts_h = a_ext_ts[hedge_idx]
-                if e_ts_h < _INF_TS:
-                    t_h = hedge_st.bid_cxl_ts
-                    if hedge_st.ask_cxl_ts < t_h:
-                        t_h = hedge_st.ask_cxl_ts
-                    if hedge_st.bid_pend_act_ts < t_h:
-                        t_h = hedge_st.bid_pend_act_ts
-                    if hedge_st.ask_pend_act_ts < t_h:
-                        t_h = hedge_st.ask_pend_act_ts
-                    if hedge_st.bid_ref_wake_ts < t_h:
-                        t_h = hedge_st.bid_ref_wake_ts
-                    if hedge_st.ask_ref_wake_ts < t_h:
-                        t_h = hedge_st.ask_ref_wake_ts
-                    if t_h < e_ts_h:
-                        a_cand_ts[hedge_idx] = t_h
-                        a_cand_kind[hedge_idx] = 3
-                    else:
-                        a_cand_ts[hedge_idx] = e_ts_h
-                        a_cand_kind[hedge_idx] = a_ext_kind[hedge_idx]
+                _reschedule(hedge_st)
                 _wake_all_assets(ev_ts, hedge_idx)
             if timer_post_h > hedge_st.cur_raw_idx:
                 _apply_raw_idx_decay(hedge_st, timer_post_h)
@@ -2193,8 +2254,7 @@ def _simulate_portfolio_with_buffers(
                 st.peak_abs_inv_notional = abs_inv_now
             st.prev_ts = ev_ts
 
-            if ev_ts >= st.next_day_ts:
-                day_id = ev_ts // 86_400_000
+            while ev_ts >= st.next_day_ts:
                 eq_now = st.init_cap + st.cash_delta + inv_n_now
                 st.daily_pnl_by_id[st.cur_day_id] = st.daily_pnl_by_id.get(st.cur_day_id, 0.0) + (
                     eq_now - st.day_start_equity
@@ -2206,18 +2266,30 @@ def _simulate_portfolio_with_buffers(
                 st.day_start_equity = eq_now
                 st.day_start_fees = st.total_fees
                 st.day_start_turnover = st.turnover
-                st.cur_day_id = day_id
-                st.next_day_ts = (day_id + 1) * 86_400_000
-            if ev_ts >= st.next_hour_ts:
-                hour_id = ev_ts // 3_600_000
+                st.cur_day_id += 1
+                st.next_day_ts += 86_400_000
+            while ev_ts >= st.next_hour_ts:
                 eq_now = st.init_cap + st.cash_delta + inv_n_now
                 st.hourly_pnl.append(eq_now - st.hour_start_equity)
                 st.hourly_fees.append((st.total_fees - st.hour_start_fees, st.turnover - st.hour_start_turnover))
                 st.hour_start_equity = eq_now
                 st.hour_start_fees = st.total_fees
                 st.hour_start_turnover = st.turnover
-                st.cur_hour_id = hour_id
-                st.next_hour_ts = (hour_id + 1) * 3_600_000
+                st.next_hour_ts += 3_600_000
+
+        # Most quotes and trades only move the queues, so replay those without the full step below.
+        if (
+            (best_kind == 1 or best_kind == 2)
+            and st.has_quote
+            and ev_ts < st.timer_ts
+            and st.order_lat > 0
+            and (best_asset != hedge_idx or (ev_ts < hedge_pend_act_ts and ev_ts < hedge_cooldown_wake_ts))
+            and _replay_quiet_event(
+                st, ev_ts, best_kind, not portfolio_aware or net_beta_delta == st.decided_beta_delta
+            )
+        ):
+            _reschedule(st)
+            continue
 
         if best_kind == 3:
             timer_post_raw_idx = _sync_gap_for_timer(st, ev_ts)
@@ -2270,19 +2342,7 @@ def _simulate_portfolio_with_buffers(
                 st.cur_vol = st.s_vol_list[isig]
             isig += 1
             st.isig = isig
-            ns = st.s_ts_list[isig] if isig < st.n_s else _INF_TS
-            st.next_s_ts = ns
-            nt = st.next_t_ts
-            nq = st.next_q_ts
-            if ns <= nt and ns <= nq:
-                a_ext_ts[best_asset] = ns
-                a_ext_kind[best_asset] = 0
-            elif nt <= nq:
-                a_ext_ts[best_asset] = nt
-                a_ext_kind[best_asset] = 1
-            else:
-                a_ext_ts[best_asset] = nq
-                a_ext_kind[best_asset] = 2
+            st.next_s_ts = st.s_ts_list[isig] if isig < st.n_s else _INF_TS
             run_decision = st.has_quote
         elif best_kind == 1:
             it = st.it
@@ -2291,19 +2351,7 @@ def _simulate_portfolio_with_buffers(
             t_sell = st.t_sell_list[it]
             it += 1
             st.it = it
-            nt = st.t_ts_list[it] if it < st.n_t else _INF_TS
-            st.next_t_ts = nt
-            ns = st.next_s_ts
-            nq = st.next_q_ts
-            if ns <= nt and ns <= nq:
-                a_ext_ts[best_asset] = ns
-                a_ext_kind[best_asset] = 0
-            elif nt <= nq:
-                a_ext_ts[best_asset] = nt
-                a_ext_kind[best_asset] = 1
-            else:
-                a_ext_ts[best_asset] = nq
-                a_ext_kind[best_asset] = 2
+            st.next_t_ts = st.t_ts_list[it] if it < st.n_t else _INF_TS
 
             if st.has_quote and t_qty > 0.0:
                 ht = st.half_tick
@@ -2419,11 +2467,10 @@ def _simulate_portfolio_with_buffers(
                 st.restored_raw_idx = -1
                 new_bid = st.cur_bid
                 new_ask = st.cur_ask
-                new_bq = float(st.raw_bq_arr[raw_idx])
-                new_aq = float(st.raw_aq_arr[raw_idx])
+                new_bq: float = st.raw_bq[raw_idx]
+                new_aq: float = st.raw_aq[raw_idx]
                 is_gap = True
-                same_ms = st.raw_q_ts[raw_idx : st.q_kept_list[iq]]
-                timer_post_raw_idx = raw_idx + int(same_ms.searchsorted(ev_ts, "right")) - 1
+                timer_post_raw_idx = bisect_right(st.raw_q_ts, ev_ts, raw_idx, st.q_kept_list[iq]) - 1
             else:
                 new_bid = st.q_bid_list[iq]
                 new_ask = st.q_ask_list[iq]
@@ -2433,31 +2480,16 @@ def _simulate_portfolio_with_buffers(
                 raw_idx = st.q_kept_list[iq]
                 iq += 1
                 st.iq = iq
-            nq = st.q_ts_list[iq] if iq < st.n_q else _INF_TS
-            st.next_q_ts = nq
-            ns = st.next_s_ts
-            nt = st.next_t_ts
-            if ns <= nt and ns <= nq:
-                a_ext_ts[best_asset] = ns
-                a_ext_kind[best_asset] = 0
-            elif nt <= nq:
-                a_ext_ts[best_asset] = nt
-                a_ext_kind[best_asset] = 1
-            else:
-                a_ext_ts[best_asset] = nq
-                a_ext_kind[best_asset] = 2
+            st.next_q_ts = st.q_ts_list[iq] if iq < st.n_q else _INF_TS
 
             # If multiple unchanged-price raw quotes share exact timestamp ev_ts at the end of a coalesced gap,
             # process the first quote at ev_ts (r_left) before activations/hedges/decisions, then apply
             # remaining same-ms quotes through raw_idx via timer_post_raw_idx (exact uncoalesced parity).
-            if is_gap and raw_idx > st.cur_raw_idx + 1 and int(st.raw_q_ts[raw_idx - 1]) == ev_ts:
-                lo_g = st.cur_raw_idx + 1
-                r_left = lo_g + int(st.raw_q_ts[lo_g : raw_idx + 1].searchsorted(ev_ts, "left"))
-                if r_left < raw_idx:
-                    timer_post_raw_idx = raw_idx
-                    raw_idx = r_left
-                    new_bq = float(st.raw_bq_arr[r_left])
-                    new_aq = float(st.raw_aq_arr[r_left])
+            if is_gap and raw_idx > st.cur_raw_idx + 1 and st.raw_q_ts[raw_idx - 1] == ev_ts:
+                timer_post_raw_idx = raw_idx
+                raw_idx = bisect_left(st.raw_q_ts, ev_ts, st.cur_raw_idx + 1, raw_idx)
+                new_bq = st.raw_bq[raw_idx]
+                new_aq = st.raw_aq[raw_idx]
 
             old_mid = st.cur_mid
             was_has_quote = st.has_quote
@@ -2515,8 +2547,7 @@ def _simulate_portfolio_with_buffers(
                             crossed_port_cap = True
                         port_price_dirty = True
 
-            ht = st.half_tick
-            # Evolve resting bid queue & check opposite-touch cross
+            # Check opposite-touch crosses, then evolve the resting queues
             if st.bid_active:
                 bp = st.bid_price
                 if ev_ts > st.bid_decision_ts and new_ask <= bp + 1e-12:
@@ -2553,38 +2584,7 @@ def _simulate_portfolio_with_buffers(
                     eq_now = st.init_cap + st.cash_delta + inv_n
                     _start_equity_stretch(st, eq_now)
                     had_fill = True
-                elif raw_idx > st.bid_last_raw_idx:
-                    diff_b = new_bid - bp
-                    if diff_b < -ht:
-                        st.bid_queue = 0.0
-                        st.bid_last_lqty = 0.0
-                        st.bid_last_raw_idx = raw_idx
-                    elif diff_b <= ht:
-                        if is_gap:
-                            if st.cancel_frac > 0.0:
-                                last_b = st.bid_last_raw_idx
-                                if int(st.bid_zero_prefix[raw_idx]) > int(st.bid_zero_prefix[last_b]):
-                                    st.bid_queue = 0.0
-                                else:
-                                    st.bid_queue *= _exp(
-                                        float(st.bid_log_prefix[raw_idx]) - float(st.bid_log_prefix[last_b])
-                                    )
-                        elif st.bid_last_lqty > 1e-12:
-                            non_trd_drop = (st.bid_last_lqty - new_bq) - st.bid_trd_vol
-                            if non_trd_drop > 0.0:
-                                dr = non_trd_drop / st.bid_last_lqty
-                                if dr > 1.0:
-                                    dr = 1.0
-                                st.bid_queue *= 1.0 - st.cancel_frac * dr
-                        elif st.bid_last_lqty < 0.0:
-                            cap_q = new_bq * st.q_scale
-                            if st.bid_queue > cap_q:
-                                st.bid_queue = cap_q
-                        st.bid_last_lqty = new_bq
-                        st.bid_last_raw_idx = raw_idx
-            st.bid_trd_vol = 0.0
 
-            # Evolve resting ask queue & check opposite-touch cross
             if st.ask_active:
                 ap = st.ask_price
                 if ev_ts > st.ask_decision_ts and new_bid >= ap - 1e-12:
@@ -2621,35 +2621,8 @@ def _simulate_portfolio_with_buffers(
                     eq_now = st.init_cap + st.cash_delta + inv_n
                     _start_equity_stretch(st, eq_now)
                     had_fill = True
-                elif raw_idx > st.ask_last_raw_idx:
-                    diff_a = new_ask - ap
-                    if diff_a > ht:
-                        st.ask_queue = 0.0
-                        st.ask_last_lqty = 0.0
-                        st.ask_last_raw_idx = raw_idx
-                    elif diff_a >= -ht:
-                        if is_gap:
-                            if st.cancel_frac > 0.0:
-                                last_a = st.ask_last_raw_idx
-                                if int(st.ask_zero_prefix[raw_idx]) > int(st.ask_zero_prefix[last_a]):
-                                    st.ask_queue = 0.0
-                                else:
-                                    st.ask_queue *= _exp(
-                                        float(st.ask_log_prefix[raw_idx]) - float(st.ask_log_prefix[last_a])
-                                    )
-                        elif st.ask_last_lqty > 1e-12:
-                            non_trd_drop = (st.ask_last_lqty - new_aq) - st.ask_trd_vol
-                            if non_trd_drop > 0.0:
-                                dr = non_trd_drop / st.ask_last_lqty
-                                if dr > 1.0:
-                                    dr = 1.0
-                                st.ask_queue *= 1.0 - st.cancel_frac * dr
-                        elif st.ask_last_lqty < 0.0:
-                            cap_q = new_aq * st.q_scale
-                            if st.ask_queue > cap_q:
-                                st.ask_queue = cap_q
-                        st.ask_last_lqty = new_aq
-                        st.ask_last_raw_idx = raw_idx
+            _advance_queues(st, raw_idx, is_gap)
+            st.bid_trd_vol = 0.0
             st.ask_trd_vol = 0.0
 
             # Activate orders whose exact arrival timestamp equals this quote update
@@ -2729,41 +2702,12 @@ def _simulate_portfolio_with_buffers(
             )
         ):
             next_kept = st.q_kept_list[st.iq]
-            lo = st.cur_raw_idx + 1
-            first_later = lo + int(st.raw_q_ts[lo:next_kept].searchsorted(ev_ts, "right"))
+            first_later = bisect_right(st.raw_q_ts, ev_ts, st.cur_raw_idx + 1, next_kept)
             if first_later < next_kept:
                 st.restored_raw_idx = first_later
-                st.next_q_ts = int(st.raw_q_ts[first_later])
-                if st.next_q_ts < a_ext_ts[best_asset]:
-                    a_ext_ts[best_asset] = st.next_q_ts
-                    a_ext_kind[best_asset] = 2
+                st.next_q_ts = st.raw_q_ts[first_later]
 
-        # Update pre-computed next candidate timestamp/kind for `best_asset`
-        e_ts_cur = a_ext_ts[best_asset]
-        if e_ts_cur >= _INF_TS:
-            a_cand_ts[best_asset] = _INF_TS
-            a_cand_kind[best_asset] = 3
-        elif st.has_quote:
-            t_cur = st.bid_cxl_ts
-            if st.ask_cxl_ts < t_cur:
-                t_cur = st.ask_cxl_ts
-            if st.bid_pend_act_ts < t_cur:
-                t_cur = st.bid_pend_act_ts
-            if st.ask_pend_act_ts < t_cur:
-                t_cur = st.ask_pend_act_ts
-            if st.bid_ref_wake_ts < t_cur:
-                t_cur = st.bid_ref_wake_ts
-            if st.ask_ref_wake_ts < t_cur:
-                t_cur = st.ask_ref_wake_ts
-            if t_cur < e_ts_cur:
-                a_cand_ts[best_asset] = t_cur
-                a_cand_kind[best_asset] = 3
-            else:
-                a_cand_ts[best_asset] = e_ts_cur
-                a_cand_kind[best_asset] = a_ext_kind[best_asset]
-        else:
-            a_cand_ts[best_asset] = e_ts_cur
-            a_cand_kind[best_asset] = a_ext_kind[best_asset]
+        _reschedule(st)
 
         # Apply remaining dropped raw quotes sharing exact timestamp ev_ts.
         if timer_post_raw_idx > st.cur_raw_idx:

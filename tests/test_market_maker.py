@@ -1664,3 +1664,89 @@ def test_coalescing_keeps_the_fill_of_an_order_crossed_in_its_own_millisecond(
         assert np.array_equal(getattr(coalesced.fill_records, name), getattr(raw.fill_records, name)), name
     assert coalesced.net_flattened_pnl_usd == pytest.approx(raw.net_flattened_pnl_usd, abs=1e-9)
     assert coalesced.cancels_sent == raw.cancels_sent and coalesced.quotes_submitted == raw.quotes_submitted
+
+
+def _random_session(seed: int, n_quotes: int = 600) -> tuple[RawTickStream, AlphaSignalStream, AlphaSignalStream]:
+    """Bursty ticks across midnight, a sparse forecast, and that forecast repeated at the quiet quotes."""
+    rng = np.random.default_rng(seed)
+    # Ticks fall on whole seconds, so an order with an odd latency never arrives in the same millisecond as one.
+    q_ts = 1_711_584_000_000 - 600_000 + 1_000 * np.cumsum(rng.choice([0, 0, 1, 2, 9], n_quotes))
+    bid = 1_000 + np.cumsum(np.where(rng.random(n_quotes) < 0.06, rng.choice([-1, 1], n_quotes), 0))
+    ask = bid + np.where(rng.random(n_quotes) < 0.03, 2, 1)
+    at = np.sort(rng.integers(0, n_quotes, n_quotes // 4))
+    sell = rng.random(len(at)) < 0.5
+    stream = RawTickStream(
+        quote_ts_ms=q_ts,
+        bid=bid / 10.0,
+        ask=ask / 10.0,
+        bid_qty=rng.uniform(0.5, 6.0, n_quotes),
+        ask_qty=rng.uniform(0.5, 6.0, n_quotes),
+        trade_ts_ms=q_ts[at],
+        trade_price=np.where(sell, bid[at], ask[at]) / 10.0,
+        trade_qty=rng.uniform(0.05, 3.0, len(at)),
+        trade_is_sell=sell,
+    )
+    sparse_ts = np.arange(q_ts[0], q_ts[-1], 9_700, dtype=np.int64)
+    alpha = rng.normal(0.0, 1.0, len(sparse_ts))
+    vol = rng.uniform(0.0, 2.0, len(sparse_ts))
+    # Where every quote keeps the standing prices and nothing trades, the same forecast gives the same decision.
+    moved = np.flatnonzero((np.diff(bid, prepend=0) != 0) | (np.diff(ask, prepend=0) != 0))
+    quiet_ts = np.setdiff1d(q_ts, np.concatenate((q_ts[moved], q_ts[at])))
+    repeated_ts = np.union1d(sparse_ts, quiet_ts)
+    current = np.searchsorted(sparse_ts, repeated_ts, side="right") - 1
+    return (
+        stream,
+        AlphaSignalStream(sparse_ts, alpha, vol),
+        AlphaSignalStream(repeated_ts, alpha[current], vol[current]),
+    )
+
+
+@pytest.mark.parametrize("latency_ms", [1, 2_501])
+@pytest.mark.parametrize("strategy", ["naive_mm", "inventory_mm", "alpha_skew_mm", "queue_preserve_mm"])
+def test_repeating_the_current_forecast_changes_nothing(strategy: str, latency_ms: int) -> None:
+    # The repeated forecast forces a full decision where the replay otherwise only moves the queues.
+    fills = 0
+    for seed in range(6):
+        stream, sparse, repeated = _random_session(seed)
+        cfg = MarketMakerConfig(
+            strategy=strategy,
+            quote_notional=300.0,
+            max_inventory_notional=1_000.0,
+            order_latency_ms=latency_ms,
+            cancel_latency_ms=latency_ms,
+            quote_refresh_ms=3_000,
+            inventory_risk_aversion=1.0,
+            vol_spread_mult=0.5 * (seed % 2),
+        )
+        a = simulate_market_maker(stream, cfg, sparse, return_fills=True)
+        b = simulate_market_maker(stream, cfg, repeated, return_fills=True)
+
+        assert a.fill_records is not None and b.fill_records is not None
+        np.testing.assert_array_equal(a.fill_records.fill_ts_ms, b.fill_records.fill_ts_ms)
+        np.testing.assert_array_equal(a.fill_records.fill_price, b.fill_records.fill_price)
+        np.testing.assert_allclose(a.fill_records.fill_qty, b.fill_records.fill_qty, rtol=1e-9)
+        assert (a.quotes_submitted, a.cancels_sent, a.hysteresis_holds) == (
+            b.quotes_submitted,
+            b.cancels_sent,
+            b.hysteresis_holds,
+        )
+        assert a.hourly_pnl == pytest.approx(b.hourly_pnl)
+        assert a.mean_abs_inventory_notional == pytest.approx(b.mean_abs_inventory_notional)
+        fills += a.fills_total
+    assert fills > 100
+
+
+def test_quiet_hours_and_days_keep_their_own_pnl_buckets() -> None:
+    hour = 3_600_000
+    quotes = [(h * hour, 100.0, 100.1, 1.0, 1.0) for h in range(30)]
+    quotes += [(29 * hour + 1, 99.0, 99.1, 1.0, 1.0)]
+    stream = _make_stream(quotes, trades=[(10, 99.9, 5.0, True)])
+    cfg = MarketMakerConfig(strategy="naive_mm", order_latency_ms=1, cancel_latency_ms=1)
+
+    raw = simulate_market_maker(stream, replace(cfg, coalesce_same_price=False))
+    coalesced = simulate_market_maker(stream, cfg)
+    assert raw.fills_total > 0
+    assert len(raw.hourly_pnl) == len(coalesced.hourly_pnl) == 30
+    assert coalesced.hourly_pnl == pytest.approx(raw.hourly_pnl)
+    assert coalesced.daily_pnl == pytest.approx(raw.daily_pnl)
+    assert coalesced.hourly_sharpe == pytest.approx(raw.hourly_sharpe)

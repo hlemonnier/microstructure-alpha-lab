@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -549,13 +550,15 @@ def prepare_tick_stream(
     )
 
 
+_END_TS = 1 << 62  # later than any event, closes the timestamp lists
+
+
 @dataclass(frozen=True)
 class _SimBuffers:
     """Reusable pre-materialized buffers for repeated simulations on one PreparedTickStream."""
 
     prepared: PreparedTickStream
     cancel_ahead_fraction: float
-    has_gaps: bool
     raw_q_ts: NDArray[np.int64]
     raw_bq_arr: NDArray[np.float64]
     raw_aq_arr: NDArray[np.float64]
@@ -570,6 +573,9 @@ class _SimBuffers:
     q_aq_list: list[float]
     q_is_gap_list: list[bool]
     q_kept_list: list[int]
+    q_code_list: list[int]  # 0: same BBO prices, 1: same but other quotes of its millisecond were dropped, 2: new prices
+    q_bid_keep_list: list[float]  # share of the bid queue left by cancellations since the previous kept quote
+    q_ask_keep_list: list[float]
     t_ts_list: list[int]
     t_px_list: list[float]
     t_qty_list: list[float]
@@ -596,10 +602,28 @@ def _build_sim_buffers(prepared: PreparedTickStream, cancel_ahead_fraction: floa
         bid_log_prefix = np.zeros(n_raw_q, dtype=np.float64)
         ask_log_prefix = np.zeros(n_raw_q, dtype=np.float64)
 
+    kept = prepared.kept_indices
+    is_gap = prepared.is_coalesced_gap
+    q_code = np.zeros(len(kept), dtype=np.int64)
+    q_code[1:][is_gap[1:] & (raw_q_ts[kept[1:] - 1] == raw_q_ts[kept[1:]])] = 1
+    q_code[1:][(prepared.bid[1:] != prepared.bid[:-1]) | (prepared.ask[1:] != prepared.ask[:-1])] = 2
+    q_code[0] = 2
+
+    def _kept_queue_share(
+        drop_ratio: NDArray[np.float64], zero_prefix: NDArray[np.int32], log_prefix: NDArray[np.float64]
+    ) -> list[float]:
+        share: list[float] = (1.0 - cancel_ahead_fraction * drop_ratio[kept]).tolist()
+        if cancel_ahead_fraction > 0.0:
+            gaps = np.flatnonzero(is_gap)
+            emptied = zero_prefix[kept[gaps]] > zero_prefix[kept[gaps - 1]]
+            decay = log_prefix[kept[gaps]] - log_prefix[kept[gaps - 1]]
+            for i, zero, log_share in zip(gaps.tolist(), emptied.tolist(), decay.tolist(), strict=True):
+                share[i] = 0.0 if zero else math.exp(log_share)
+        return share
+
     return _SimBuffers(
         prepared=prepared,
         cancel_ahead_fraction=cancel_ahead_fraction,
-        has_gaps=has_gaps,
         raw_q_ts=raw_q_ts,
         raw_bq_arr=raw_bq_arr,
         raw_aq_arr=raw_aq_arr,
@@ -607,14 +631,17 @@ def _build_sim_buffers(prepared: PreparedTickStream, cancel_ahead_fraction: floa
         ask_zero_prefix=ask_zero_prefix,
         bid_log_prefix=bid_log_prefix,
         ask_log_prefix=ask_log_prefix,
-        q_ts_list=prepared.quote_ts_ms.tolist(),
+        q_ts_list=[*prepared.quote_ts_ms.tolist(), _END_TS],
         q_bid_list=prepared.bid.tolist(),
         q_ask_list=prepared.ask.tolist(),
         q_bq_list=prepared.bid_qty.tolist(),
         q_aq_list=prepared.ask_qty.tolist(),
-        q_is_gap_list=prepared.is_coalesced_gap.tolist(),
-        q_kept_list=prepared.kept_indices.tolist(),
-        t_ts_list=raw_stream.trade_ts_ms.tolist(),
+        q_is_gap_list=[*is_gap.tolist(), False],
+        q_kept_list=kept.tolist(),
+        q_code_list=q_code.tolist(),
+        q_bid_keep_list=_kept_queue_share(prepared.raw_bid_drop_ratio, bid_zero_prefix, bid_log_prefix),
+        q_ask_keep_list=_kept_queue_share(prepared.raw_ask_drop_ratio, ask_zero_prefix, ask_log_prefix),
+        t_ts_list=[*raw_stream.trade_ts_ms.tolist(), _END_TS],
         t_px_list=raw_stream.trade_price.tolist(),
         t_qty_list=raw_stream.trade_qty.tolist(),
         t_sell_list=raw_stream.trade_is_sell.tolist(),
@@ -670,14 +697,14 @@ def _simulate_with_buffers(
     if abs(cancel_frac - buffers.cancel_ahead_fraction) > 1e-12:
         buffers = _build_sim_buffers(prepared, cancel_frac)
 
-    raw_q_ts = buffers.raw_q_ts
-    raw_bq_item = buffers.raw_bq_arr.item
-    raw_aq_item = buffers.raw_aq_arr.item
-    has_gaps = buffers.has_gaps
-    bid_zero_item = buffers.bid_zero_prefix.item
-    ask_zero_item = buffers.ask_zero_prefix.item
-    bid_log_item = buffers.bid_log_prefix.item
-    ask_log_item = buffers.ask_log_prefix.item
+    # Memoryviews return plain Python numbers, much faster than NumPy scalar access.
+    raw_q_ts = memoryview(buffers.raw_q_ts)
+    raw_bq = memoryview(buffers.raw_bq_arr)
+    raw_aq = memoryview(buffers.raw_aq_arr)
+    bid_zero = memoryview(buffers.bid_zero_prefix)
+    ask_zero = memoryview(buffers.ask_zero_prefix)
+    bid_log = memoryview(buffers.bid_log_prefix)
+    ask_log = memoryview(buffers.ask_log_prefix)
 
     q_ts_list = buffers.q_ts_list
     q_bid_list = buffers.q_bid_list
@@ -686,24 +713,24 @@ def _simulate_with_buffers(
     q_aq_list = buffers.q_aq_list
     q_is_gap_list = buffers.q_is_gap_list
     q_kept_list = buffers.q_kept_list
-    n_q = len(q_ts_list)
+    q_code_list = buffers.q_code_list
+    q_bid_keep_list = buffers.q_bid_keep_list
+    q_ask_keep_list = buffers.q_ask_keep_list
+    n_q = len(q_kept_list)
 
     t_ts_list = buffers.t_ts_list
     t_px_list = buffers.t_px_list
     t_qty_list = buffers.t_qty_list
     t_sell_list = buffers.t_sell_list
-    n_t = len(t_ts_list)
 
     if signals is not None and len(signals.signal_ts_ms) > 0:
-        s_ts_list: list[int] = signals.signal_ts_ms.tolist()
+        s_ts_list: list[int] = [*signals.signal_ts_ms.tolist(), _END_TS]
         s_alpha_list: list[float] = signals.alpha_bps.tolist()
         s_vol_list: list[float] | None = signals.vol_bps.tolist() if signals.vol_bps is not None else None
-        n_s = len(s_ts_list)
     else:
-        s_ts_list = []
+        s_ts_list = [_END_TS]
         s_alpha_list = []
         s_vol_list = None
-        n_s = 0
 
     # Hoist all config parameters to local variables for hot-loop speed.
     if config.strategy == "naive_mm":
@@ -743,10 +770,9 @@ def _simulate_with_buffers(
     min_spread_bps = config.min_spread_bps
     chase_hyst_px = 2.0 * tick_size + half_tick
 
-    inf_ts = 1 << 62
+    inf_ts = _END_TS
 
     # Market state
-    has_quote = False
     cur_bid = 0.0
     cur_ask = 0.0
     cur_bq = 0.0
@@ -768,15 +794,13 @@ def _simulate_with_buffers(
     bid_decision_ts = -inf_ts
     bid_had_fill = False
     bid_cxl_flight = False
-    bid_cxl_ts = inf_ts
     bid_pend_new = False
     bid_pend_price = 0.0
     bid_pend_qty = 0.0
     bid_pend_dec_ts = -inf_ts
-    bid_pend_act_ts = inf_ts
     bid_pend_cxl_ts = inf_ts
     bid_last_ref_ts = -inf_ts
-    bid_ref_wake_ts = inf_ts
+    bid_timer_ts = inf_ts  # cancel arrival if one is in flight, else order arrival if pending, else refresh wakeup
     bid_trd_vol = 0.0
 
     # Ask quote state
@@ -791,15 +815,13 @@ def _simulate_with_buffers(
     ask_decision_ts = -inf_ts
     ask_had_fill = False
     ask_cxl_flight = False
-    ask_cxl_ts = inf_ts
     ask_pend_new = False
     ask_pend_price = 0.0
     ask_pend_qty = 0.0
     ask_pend_dec_ts = -inf_ts
-    ask_pend_act_ts = inf_ts
     ask_pend_cxl_ts = inf_ts
     ask_last_ref_ts = -inf_ts
-    ask_ref_wake_ts = inf_ts
+    ask_timer_ts = inf_ts  # cancel arrival if one is in flight, else order arrival if pending, else refresh wakeup
     ask_trd_vol = 0.0
 
     # Portfolio & microstructure counters
@@ -820,6 +842,7 @@ def _simulate_with_buffers(
     fills_during_cxl = 0
     hysteresis_holds = 0
 
+    abs_inv_now = 0.0  # abs(inv_qty * cur_mid), kept current on every fill and price change
     peak_abs_inv_notional = 0.0
     abs_inv_time_integral = 0.0
     first_ts = q_ts_list[0]
@@ -838,7 +861,7 @@ def _simulate_with_buffers(
     day_start_turnover = 0.0
     daily_pnl_by_id: dict[int, float] = {}
     daily_fees_by_id: dict[int, tuple[float, float]] = {}
-    cur_hour_id = first_ts // 3_600_000
+    next_hour_ts = (first_ts // 3_600_000 + 1) * 3_600_000
     hour_start_equity = init_cap
     hour_start_fees = 0.0
     hour_start_turnover = 0.0
@@ -853,17 +876,132 @@ def _simulate_with_buffers(
     f_mid: list[float] = []
     f_cxl_flag: list[bool] = []
 
+    # Signals and trades up to the first quote only set the starting forecast, as there is no market to quote yet.
     iq = 0
-    it = 0
-    isig = 0
-    events_processed = 0
+    it = bisect_right(t_ts_list, first_ts)
+    isig = bisect_right(s_ts_list, first_ts)
+    events_processed = it + isig
+    if isig > 0:
+        cur_alpha = s_alpha_list[isig - 1]
+        if s_vol_list is not None:
+            cur_vol = s_vol_list[isig - 1]
 
-    next_q_ts = q_ts_list[0] if n_q > 0 else inf_ts
-    next_t_ts = t_ts_list[0] if n_t > 0 else inf_ts
-    next_s_ts = s_ts_list[0] if n_s > 0 else inf_ts
+    next_q_ts = first_ts
+    next_t_ts = t_ts_list[it]
+    next_s_ts = s_ts_list[isig]
     restored_raw_idx = -1  # dropped quote put back into the stream because an order is waiting to fill on it
 
-    while iq < n_q or it < n_t or isig < n_s:
+    # Signals reach the quotes through the alpha skew, or through volatility when a risk weight uses it.
+    uses_signals = strategy_code >= 2 or (strategy_code == 1 and inv_gamma > 0.0) or vol_spread_mult > 0.0
+    settled = False  # the last decision left nothing to redo until its inputs change or a timer is due
+    while True:
+        # Check explicit internal exchange/refresh timers so latency & refresh physics
+        # execute at exact timestamps even inside coalesced same-price quote gaps.
+        next_timer_ts = bid_timer_ts if bid_timer_ts < ask_timer_ts else ask_timer_ts
+
+        # Fast lane. Until a timer, signal, price change, fill or new hour, the last decision still holds and events
+        # only move the two queues, so replay them here without the full step below.
+        stop_ts = next_timer_ts if next_timer_ts < next_s_ts else next_s_ts
+        if next_hour_ts < stop_ts:
+            stop_ts = next_hour_ts
+        market_ts = next_t_ts if next_t_ts < next_q_ts else next_q_ts
+        if market_ts < stop_ts and settled and restored_raw_idx < 0 and (
+            # A zero-latency order cannot fill in its own millisecond, and may be crossed by then.
+            order_lat > 0
+            or (
+                market_ts > prev_ts
+                and not (bid_active and cur_ask <= bid_price + 1e-12)
+                and not (ask_active and cur_bid >= ask_price - 1e-12)
+            )
+        ):
+            first_iq = iq
+            first_it = it
+            mid_gap_iq = iq if cur_raw_idx != q_kept_list[iq - 1] else -1
+            max_quote_code = 1 if (bid_active or bid_pend_new) and (ask_active or ask_pend_new) else 0
+            bid_at_touch = bid_active and abs(cur_bid - bid_price) <= half_tick
+            ask_at_touch = ask_active and abs(cur_ask - ask_price) <= half_tick
+            # Trades beyond these prices cannot reach our orders.
+            bid_reach = bid_price + 0.75 * tick_size if bid_active else 0.0
+            ask_reach = ask_price - 0.75 * tick_size if ask_active else math.inf
+            while True:
+                if next_t_ts <= next_q_ts:
+                    ev_ts = next_t_ts
+                    if ev_ts >= stop_ts:
+                        break
+                    t_px = t_px_list[it]
+                    if t_px <= bid_reach:
+                        if t_px < bid_price - 1e-12 or t_px >= ask_reach:
+                            break
+                        if t_sell_list[it]:
+                            t_qty = t_qty_list[it]
+                            if t_qty > bid_queue or abs(t_px - bid_price) > half_tick:
+                                break
+                            bid_queue -= t_qty
+                            bid_trd_vol += t_qty
+                    elif t_px >= ask_reach:
+                        if t_px > ask_price + 1e-12:
+                            break
+                        if not t_sell_list[it]:
+                            t_qty = t_qty_list[it]
+                            if t_qty > ask_queue or abs(t_px - ask_price) > half_tick:
+                                break
+                            ask_queue -= t_qty
+                            ask_trd_vol += t_qty
+                    it += 1
+                    next_t_ts = t_ts_list[it]
+                else:
+                    ev_ts = next_q_ts
+                    if ev_ts >= stop_ts or q_code_list[iq] > max_quote_code:
+                        break
+                    if bid_at_touch:
+                        if iq == mid_gap_iq:
+                            if cancel_frac > 0.0:
+                                if bid_zero[q_kept_list[iq]] > bid_zero[bid_last_raw_idx]:
+                                    bid_queue = 0.0
+                                else:
+                                    bid_queue *= math.exp(bid_log[q_kept_list[iq]] - bid_log[bid_last_raw_idx])
+                        elif bid_trd_vol > 0.0 and not q_is_gap_list[iq]:
+                            prev_lqty = q_bq_list[iq - 1]
+                            non_trd_drop = (prev_lqty - q_bq_list[iq]) - bid_trd_vol
+                            if non_trd_drop > 0.0 and prev_lqty > 1e-12:
+                                dr = non_trd_drop / prev_lqty
+                                bid_queue *= 1.0 - cancel_frac * (dr if dr < 1.0 else 1.0)
+                        else:
+                            bid_queue *= q_bid_keep_list[iq]
+                    if ask_at_touch:
+                        if iq == mid_gap_iq:
+                            if cancel_frac > 0.0:
+                                if ask_zero[q_kept_list[iq]] > ask_zero[ask_last_raw_idx]:
+                                    ask_queue = 0.0
+                                else:
+                                    ask_queue *= math.exp(ask_log[q_kept_list[iq]] - ask_log[ask_last_raw_idx])
+                        elif ask_trd_vol > 0.0 and not q_is_gap_list[iq]:
+                            prev_lqty = q_aq_list[iq - 1]
+                            non_trd_drop = (prev_lqty - q_aq_list[iq]) - ask_trd_vol
+                            if non_trd_drop > 0.0 and prev_lqty > 1e-12:
+                                dr = non_trd_drop / prev_lqty
+                                ask_queue *= 1.0 - cancel_frac * (dr if dr < 1.0 else 1.0)
+                        else:
+                            ask_queue *= q_ask_keep_list[iq]
+                    bid_trd_vol = 0.0
+                    ask_trd_vol = 0.0
+                    iq += 1
+                    next_q_ts = q_ts_list[iq]
+                if ev_ts > prev_ts:
+                    abs_inv_time_integral += abs_inv_now * (ev_ts - prev_ts)
+                    prev_ts = ev_ts
+            events_processed += (iq - first_iq) + (it - first_it)
+            if iq > first_iq:
+                cur_raw_idx = q_kept_list[iq - 1]
+                cur_bq = q_bq_list[iq - 1]
+                cur_aq = q_aq_list[iq - 1]
+                if bid_at_touch:
+                    bid_last_lqty = cur_bq
+                    bid_last_raw_idx = cur_raw_idx
+                if ask_at_touch:
+                    ask_last_lqty = cur_aq
+                    ask_last_raw_idx = cur_raw_idx
+
         # Compute earliest external event timestamp & kind.
         # Causal tie-break at identical timestamps: 0: Signal (< t) -> 1: Trade -> 2: Quote
         if next_s_ts <= next_t_ts and next_s_ts <= next_q_ts:
@@ -876,21 +1014,10 @@ def _simulate_with_buffers(
             ext_kind = 2
             ext_ts = next_q_ts
 
-        # Check explicit internal exchange/refresh timers so latency & refresh physics
-        # execute at exact timestamps even inside coalesced same-price quote gaps.
-        next_timer_ts = bid_cxl_ts
-        if ask_cxl_ts < next_timer_ts:
-            next_timer_ts = ask_cxl_ts
-        if bid_pend_act_ts < next_timer_ts:
-            next_timer_ts = bid_pend_act_ts
-        if ask_pend_act_ts < next_timer_ts:
-            next_timer_ts = ask_pend_act_ts
-        if bid_ref_wake_ts < next_timer_ts:
-            next_timer_ts = bid_ref_wake_ts
-        if ask_ref_wake_ts < next_timer_ts:
-            next_timer_ts = ask_ref_wake_ts
+        if ext_ts == inf_ts:
+            break
 
-        if has_quote and next_timer_ts < ext_ts:
+        if next_timer_ts < ext_ts:
             ev_kind = 3
             ev_ts = next_timer_ts
         else:
@@ -899,112 +1026,106 @@ def _simulate_with_buffers(
 
         events_processed += 1
 
-        if has_quote and ev_ts > prev_ts:
-            dt = ev_ts - prev_ts
-            abs_inv_now = abs(inv_qty * cur_mid)
-            abs_inv_time_integral += abs_inv_now * dt
-            if abs_inv_now > peak_abs_inv_notional:
-                peak_abs_inv_notional = abs_inv_now
+        if ev_ts > prev_ts:
+            abs_inv_time_integral += abs_inv_now * (ev_ts - prev_ts)
             prev_ts = ev_ts
 
-            day_id = ev_ts // 86_400_000
-            if day_id != cur_day_id:
+            # An hour without events still gets its own zero bucket, as it would in uncoalesced replay.
+            while ev_ts >= next_hour_ts:
                 eq_now = init_cap + cash_delta + inv_qty * cur_mid
-                daily_pnl_by_id[cur_day_id] = daily_pnl_by_id.get(cur_day_id, 0.0) + (eq_now - day_start_equity)
-                daily_fees_by_id[cur_day_id] = (total_fees - day_start_fees, turnover - day_start_turnover)
-                day_start_equity = eq_now
-                day_start_fees = total_fees
-                day_start_turnover = turnover
-                cur_day_id = day_id
-            hour_id = ev_ts // 3_600_000
-            if hour_id != cur_hour_id:
-                eq_now = init_cap + cash_delta + inv_qty * cur_mid
+                day_id = next_hour_ts // 86_400_000
+                if day_id != cur_day_id:
+                    daily_pnl_by_id[cur_day_id] = daily_pnl_by_id.get(cur_day_id, 0.0) + (eq_now - day_start_equity)
+                    daily_fees_by_id[cur_day_id] = (total_fees - day_start_fees, turnover - day_start_turnover)
+                    day_start_equity = eq_now
+                    day_start_fees = total_fees
+                    day_start_turnover = turnover
+                    cur_day_id = day_id
                 hourly_pnl.append(eq_now - hour_start_equity)
                 hourly_fees.append((total_fees - hour_start_fees, turnover - hour_start_turnover))
                 hour_start_equity = eq_now
                 hour_start_fees = total_fees
                 hour_start_turnover = turnover
-                cur_hour_id = hour_id
+                next_hour_ts += 3_600_000
 
         # If waking on an internal timer or unbracketed signal inside a coalesced
         # same-price quote gap, advance raw book depth and exact multiplicative
         # cancel decay to match uncoalesced quote ordering.
         timer_post_raw_idx = -1
-        if has_quote and (ev_kind == 3 or ev_kind == 0) and has_gaps and iq < n_q and q_is_gap_list[iq]:
+        if (ev_kind == 3 or ev_kind == 0) and q_is_gap_list[iq]:
             lo = cur_raw_idx
             hi = q_kept_list[iq]
             if hi > lo + 1:
-                window = raw_q_ts[lo:hi]
                 if ev_kind == 0:
                     # Causal tie-break: Signal (0) precedes Trade (1) and Quote (2) at
                     # identical timestamps, so advance strictly through quotes < ev_ts.
-                    target_raw_idx = lo + int(np.searchsorted(window, ev_ts, side="left")) - 1
+                    target_raw_idx = bisect_left(raw_q_ts, ev_ts, lo, hi) - 1
                 else:
-                    r_right = lo + int(np.searchsorted(window, ev_ts, side="right")) - 1
-                    if r_right >= hi:
-                        r_right = hi - 1
-                    r_left = lo + int(np.searchsorted(window, ev_ts, side="left"))
-                    if r_left <= r_right:
+                    r_right = bisect_right(raw_q_ts, ev_ts, lo, hi) - 1
+                    if r_right >= lo and raw_q_ts[r_right] == ev_ts:
                         # One or more dropped raw quotes share exact timestamp ev_ts:
                         # activate against the first quote at ev_ts (r_left), then
                         # apply any remaining same-timestamp quote updates through r_right.
+                        r_left = bisect_left(raw_q_ts, ev_ts, lo, r_right)
                         target_raw_idx = r_left
                         if r_right > r_left:
                             timer_post_raw_idx = r_right
                     else:
                         target_raw_idx = r_right
                 if target_raw_idx > cur_raw_idx:
-                    cur_bq = raw_bq_item(target_raw_idx)
-                    cur_aq = raw_aq_item(target_raw_idx)
+                    cur_bq = raw_bq[target_raw_idx]
+                    cur_aq = raw_aq[target_raw_idx]
                     cur_raw_idx = target_raw_idx
                     if bid_active and target_raw_idx > bid_last_raw_idx and abs(cur_bid - bid_price) <= half_tick:
                         if cancel_frac > 0.0:
-                            if bid_zero_item(target_raw_idx) > bid_zero_item(bid_last_raw_idx):
+                            if bid_zero[target_raw_idx] > bid_zero[bid_last_raw_idx]:
                                 bid_queue = 0.0
                             else:
                                 bid_queue *= math.exp(
-                                    bid_log_item(target_raw_idx) - bid_log_item(bid_last_raw_idx)
+                                    bid_log[target_raw_idx] - bid_log[bid_last_raw_idx]
                                 )
                         bid_last_raw_idx = target_raw_idx
                         bid_last_lqty = cur_bq
                     if ask_active and target_raw_idx > ask_last_raw_idx and abs(cur_ask - ask_price) <= half_tick:
                         if cancel_frac > 0.0:
-                            if ask_zero_item(target_raw_idx) > ask_zero_item(ask_last_raw_idx):
+                            if ask_zero[target_raw_idx] > ask_zero[ask_last_raw_idx]:
                                 ask_queue = 0.0
                             else:
                                 ask_queue *= math.exp(
-                                    ask_log_item(target_raw_idx) - ask_log_item(ask_last_raw_idx)
+                                    ask_log[target_raw_idx] - ask_log[ask_last_raw_idx]
                                 )
                         ask_last_raw_idx = target_raw_idx
                         ask_last_lqty = cur_aq
 
         # --- Step 1: Process due exchange-side cancels & new-order activations ---
-        run_decision = (ev_kind == 3) or (has_quote and (ev_ts >= bid_ref_wake_ts or ev_ts >= ask_ref_wake_ts))
-        if bid_active and bid_cxl_flight and ev_ts >= bid_cxl_ts:
+        # An order arriving with a quote update waits until after it, so the update that makes the order cross
+        # rejects the order instead of filling it.
+        bid_due = ev_ts >= bid_timer_ts
+        ask_due = ev_ts >= ask_timer_ts
+        bid_arrives = bid_due and bid_pend_new
+        ask_arrives = ask_due and ask_pend_new
+        if bid_due and bid_cxl_flight:
             bid_active = False
             bid_cxl_flight = False
-            bid_cxl_ts = inf_ts
+            bid_timer_ts = inf_ts
             bid_hyst_held = False
-            run_decision = has_quote
-        if ask_active and ask_cxl_flight and ev_ts >= ask_cxl_ts:
+        if ask_due and ask_cxl_flight:
             ask_active = False
             ask_cxl_flight = False
-            ask_cxl_ts = inf_ts
+            ask_timer_ts = inf_ts
             ask_hyst_held = False
-            run_decision = has_quote
 
         # When an order's activation timestamp equals a quote update's timestamp,
         # defer post-only check until after the quote update so it cannot fill
         # on the very quote that makes it cross.
-        if bid_pend_new and has_quote and (bid_pend_act_ts < ev_ts or (ev_kind != 2 and bid_pend_act_ts == ev_ts)):
+        if bid_arrives and ev_kind != 2:
             bid_pend_new = False
-            bid_pend_act_ts = inf_ts
-            run_decision = True
+            bid_timer_ts = bid_pend_cxl_ts
             if bid_pend_cxl_ts <= ev_ts:
-                bid_pend_cxl_ts = inf_ts
+                bid_pend_cxl_ts = bid_timer_ts = inf_ts
             elif bid_pend_price >= cur_ask - 1e-12:
                 post_only_rejections += 1
-                bid_pend_cxl_ts = inf_ts
+                bid_pend_cxl_ts = bid_timer_ts = inf_ts
             else:
                 bid_active = True
                 bid_price = bid_pend_price
@@ -1013,7 +1134,6 @@ def _simulate_with_buffers(
                 bid_had_fill = False
                 bid_hyst_held = False
                 bid_cxl_flight = bid_pend_cxl_ts < inf_ts
-                bid_cxl_ts = bid_pend_cxl_ts
                 bid_pend_cxl_ts = inf_ts
                 bid_trd_vol = 0.0
                 bid_last_raw_idx = cur_raw_idx
@@ -1029,15 +1149,14 @@ def _simulate_with_buffers(
                     bid_last_lqty = -1.0
                 bid_init_queue = bid_queue
 
-        if ask_pend_new and has_quote and (ask_pend_act_ts < ev_ts or (ev_kind != 2 and ask_pend_act_ts == ev_ts)):
+        if ask_arrives and ev_kind != 2:
             ask_pend_new = False
-            ask_pend_act_ts = inf_ts
-            run_decision = True
+            ask_timer_ts = ask_pend_cxl_ts
             if ask_pend_cxl_ts <= ev_ts:
-                ask_pend_cxl_ts = inf_ts
+                ask_pend_cxl_ts = ask_timer_ts = inf_ts
             elif ask_pend_price <= cur_bid + 1e-12:
                 post_only_rejections += 1
-                ask_pend_cxl_ts = inf_ts
+                ask_pend_cxl_ts = ask_timer_ts = inf_ts
             else:
                 ask_active = True
                 ask_price = ask_pend_price
@@ -1046,7 +1165,6 @@ def _simulate_with_buffers(
                 ask_had_fill = False
                 ask_hyst_held = False
                 ask_cxl_flight = ask_pend_cxl_ts < inf_ts
-                ask_cxl_ts = ask_pend_cxl_ts
                 ask_pend_cxl_ts = inf_ts
                 ask_trd_vol = 0.0
                 ask_last_raw_idx = cur_raw_idx
@@ -1063,21 +1181,22 @@ def _simulate_with_buffers(
                 ask_init_queue = ask_queue
 
         # --- Step 2: Process event by kind ---
+        inputs_changed = False
         if ev_kind == 0:
             cur_alpha = s_alpha_list[isig]
             if s_vol_list is not None:
                 cur_vol = s_vol_list[isig]
             isig += 1
-            next_s_ts = s_ts_list[isig] if isig < n_s else inf_ts
-            run_decision = has_quote
+            next_s_ts = s_ts_list[isig]
+            inputs_changed = uses_signals
         elif ev_kind == 1:
             t_px = t_px_list[it]
             t_qty = t_qty_list[it]
             t_sell = t_sell_list[it]
             it += 1
-            next_t_ts = t_ts_list[it] if it < n_t else inf_ts
+            next_t_ts = t_ts_list[it]
 
-            if has_quote and t_qty > 0.0:
+            if t_qty > 0.0:
                 if bid_active and ev_ts > bid_decision_ts:
                     fill_qty = 0.0
                     if t_px < bid_price - 1e-12:
@@ -1117,7 +1236,7 @@ def _simulate_with_buffers(
                         if bid_rem_qty <= 1e-12:
                             bid_active = False
                             bid_cxl_flight = False
-                            bid_cxl_ts = inf_ts
+                            bid_timer_ts = inf_ts
                             bid_hyst_held = False
                         abs_inv_now = abs(inv_qty * cur_mid)
                         if abs_inv_now > peak_abs_inv_notional:
@@ -1128,7 +1247,7 @@ def _simulate_with_buffers(
                         seg_turnover = turnover
                         seg_high = seg_low = eq_now
                         seg_drawdown = 0.0
-                        run_decision = True
+                        inputs_changed = True
 
                 if ask_active and ev_ts > ask_decision_ts:
                     fill_qty = 0.0
@@ -1169,7 +1288,7 @@ def _simulate_with_buffers(
                         if ask_rem_qty <= 1e-12:
                             ask_active = False
                             ask_cxl_flight = False
-                            ask_cxl_ts = inf_ts
+                            ask_timer_ts = inf_ts
                             ask_hyst_held = False
                         abs_inv_now = abs(inv_qty * cur_mid)
                         if abs_inv_now > peak_abs_inv_notional:
@@ -1180,18 +1299,17 @@ def _simulate_with_buffers(
                         seg_turnover = turnover
                         seg_high = seg_low = eq_now
                         seg_drawdown = 0.0
-                        run_decision = True
+                        inputs_changed = True
         elif ev_kind == 2:
             if restored_raw_idx >= 0:
                 new_bid = cur_bid
                 new_ask = cur_ask
-                new_bq = raw_bq_item(restored_raw_idx)
-                new_aq = raw_aq_item(restored_raw_idx)
+                new_bq: float = raw_bq[restored_raw_idx]
+                new_aq: float = raw_aq[restored_raw_idx]
                 is_gap = True
                 raw_idx = restored_raw_idx
                 restored_raw_idx = -1
-                same_ms = raw_q_ts[raw_idx : q_kept_list[iq]]
-                timer_post_raw_idx = raw_idx + int(np.searchsorted(same_ms, ev_ts, side="right")) - 1
+                timer_post_raw_idx = bisect_right(raw_q_ts, ev_ts, raw_idx, q_kept_list[iq]) - 1
             else:
                 new_bid = q_bid_list[iq]
                 new_ask = q_ask_list[iq]
@@ -1200,7 +1318,7 @@ def _simulate_with_buffers(
                 is_gap = q_is_gap_list[iq]
                 raw_idx = q_kept_list[iq]
                 iq += 1
-            next_q_ts = q_ts_list[iq] if iq < n_q else inf_ts
+            next_q_ts = q_ts_list[iq]
 
             # Several unchanged-price quotes can share this millisecond at the end of a coalesced gap. An
             # order activating or decided now must see the first of them, as in uncoalesced replay. The rest
@@ -1210,29 +1328,27 @@ def _simulate_with_buffers(
                 and raw_idx > cur_raw_idx + 1
                 and raw_q_ts[raw_idx - 1] == ev_ts
                 and (
-                    run_decision
-                    or bid_pend_act_ts == ev_ts
-                    or ask_pend_act_ts == ev_ts
+                    bid_due
+                    or ask_due
                     or (not bid_active and not bid_pend_new)
                     or (not ask_active and not ask_pend_new)
                 )
             ):
-                lo = cur_raw_idx + 1
-                first_raw_idx = lo + int(np.searchsorted(raw_q_ts[lo : raw_idx + 1], ev_ts, side="left"))
+                first_raw_idx = bisect_left(raw_q_ts, ev_ts, cur_raw_idx + 1, raw_idx + 1)
                 if first_raw_idx < raw_idx:
                     timer_post_raw_idx = raw_idx
                     raw_idx = first_raw_idx
-                    new_bq = raw_bq_item(first_raw_idx)
-                    new_aq = raw_aq_item(first_raw_idx)
+                    new_bq = raw_bq[first_raw_idx]
+                    new_aq = raw_aq[first_raw_idx]
 
-            price_changed = (not has_quote) or (new_bid != cur_bid) or (new_ask != cur_ask)
+            price_changed = new_bid != cur_bid or new_ask != cur_ask
             cur_bid = new_bid
             cur_ask = new_ask
             cur_bq = new_bq
             cur_aq = new_aq
             cur_mid = 0.5 * (new_bid + new_ask)
             cur_raw_idx = raw_idx
-            has_quote = True
+            inputs_changed = price_changed
 
             if inv_qty != 0.0 and price_changed:
                 abs_inv_now = abs(inv_qty * cur_mid)
@@ -1273,9 +1389,10 @@ def _simulate_with_buffers(
                     f_qty.append(fill_qty)
                     f_mid.append(cur_mid)
                     f_cxl_flag.append(bid_cxl_flight)
+                    inputs_changed = True
                     bid_active = False
                     bid_cxl_flight = False
-                    bid_cxl_ts = inf_ts
+                    bid_timer_ts = inf_ts
                     bid_hyst_held = False
                     abs_inv_now = abs(inv_qty * cur_mid)
                     if abs_inv_now > peak_abs_inv_notional:
@@ -1294,11 +1411,11 @@ def _simulate_with_buffers(
                     elif abs(cur_bid - bid_price) <= half_tick:
                         if is_gap:
                             if cancel_frac > 0.0:
-                                if bid_zero_item(raw_idx) > bid_zero_item(bid_last_raw_idx):
+                                if bid_zero[raw_idx] > bid_zero[bid_last_raw_idx]:
                                     bid_queue = 0.0
                                 else:
                                     bid_queue *= math.exp(
-                                        bid_log_item(raw_idx) - bid_log_item(bid_last_raw_idx)
+                                        bid_log[raw_idx] - bid_log[bid_last_raw_idx]
                                     )
                         elif bid_last_lqty > 1e-12:
                             non_trd_drop = (bid_last_lqty - cur_bq) - bid_trd_vol
@@ -1341,9 +1458,10 @@ def _simulate_with_buffers(
                     f_qty.append(fill_qty)
                     f_mid.append(cur_mid)
                     f_cxl_flag.append(ask_cxl_flight)
+                    inputs_changed = True
                     ask_active = False
                     ask_cxl_flight = False
-                    ask_cxl_ts = inf_ts
+                    ask_timer_ts = inf_ts
                     ask_hyst_held = False
                     abs_inv_now = abs(inv_qty * cur_mid)
                     if abs_inv_now > peak_abs_inv_notional:
@@ -1362,11 +1480,11 @@ def _simulate_with_buffers(
                     elif abs(cur_ask - ask_price) <= half_tick:
                         if is_gap:
                             if cancel_frac > 0.0:
-                                if ask_zero_item(raw_idx) > ask_zero_item(ask_last_raw_idx):
+                                if ask_zero[raw_idx] > ask_zero[ask_last_raw_idx]:
                                     ask_queue = 0.0
                                 else:
                                     ask_queue *= math.exp(
-                                        ask_log_item(raw_idx) - ask_log_item(ask_last_raw_idx)
+                                        ask_log[raw_idx] - ask_log[ask_last_raw_idx]
                                     )
                         elif ask_last_lqty > 1e-12:
                             non_trd_drop = (ask_last_lqty - cur_aq) - ask_trd_vol
@@ -1385,15 +1503,14 @@ def _simulate_with_buffers(
 
             # Activate orders whose exact arrival timestamp equals this quote update
             # using the freshly updated BBO (strict post-only check).
-            if bid_pend_new and bid_pend_act_ts == ev_ts:
+            if bid_arrives:
                 bid_pend_new = False
-                bid_pend_act_ts = inf_ts
-                run_decision = True
+                bid_timer_ts = bid_pend_cxl_ts
                 if bid_pend_cxl_ts <= ev_ts:
-                    bid_pend_cxl_ts = inf_ts
+                    bid_pend_cxl_ts = bid_timer_ts = inf_ts
                 elif bid_pend_price >= cur_ask - 1e-12:
                     post_only_rejections += 1
-                    bid_pend_cxl_ts = inf_ts
+                    bid_pend_cxl_ts = bid_timer_ts = inf_ts
                 else:
                     bid_active = True
                     bid_price = bid_pend_price
@@ -1402,7 +1519,6 @@ def _simulate_with_buffers(
                     bid_had_fill = False
                     bid_hyst_held = False
                     bid_cxl_flight = bid_pend_cxl_ts < inf_ts
-                    bid_cxl_ts = bid_pend_cxl_ts
                     bid_pend_cxl_ts = inf_ts
                     bid_trd_vol = 0.0
                     bid_last_raw_idx = raw_idx
@@ -1418,15 +1534,14 @@ def _simulate_with_buffers(
                         bid_last_lqty = -1.0
                     bid_init_queue = bid_queue
 
-            if ask_pend_new and ask_pend_act_ts == ev_ts:
+            if ask_arrives:
                 ask_pend_new = False
-                ask_pend_act_ts = inf_ts
-                run_decision = True
+                ask_timer_ts = ask_pend_cxl_ts
                 if ask_pend_cxl_ts <= ev_ts:
-                    ask_pend_cxl_ts = inf_ts
+                    ask_pend_cxl_ts = ask_timer_ts = inf_ts
                 elif ask_pend_price <= cur_bid + 1e-12:
                     post_only_rejections += 1
-                    ask_pend_cxl_ts = inf_ts
+                    ask_pend_cxl_ts = ask_timer_ts = inf_ts
                 else:
                     ask_active = True
                     ask_price = ask_pend_price
@@ -1435,7 +1550,6 @@ def _simulate_with_buffers(
                     ask_had_fill = False
                     ask_hyst_held = False
                     ask_cxl_flight = ask_pend_cxl_ts < inf_ts
-                    ask_cxl_ts = ask_pend_cxl_ts
                     ask_pend_cxl_ts = inf_ts
                     ask_trd_vol = 0.0
                     ask_last_raw_idx = raw_idx
@@ -1451,328 +1565,335 @@ def _simulate_with_buffers(
                         ask_last_lqty = -1.0
                     ask_init_queue = ask_queue
 
-            if price_changed or (not bid_active and not bid_pend_new) or (not ask_active and not ask_pend_new):
-                run_decision = True
-
         # --- Step 3: Strategy Quoting & Adverse-Selection Cancel/Replace Decision ---
-        if not run_decision:
+        # A decision depends only on price, inventory and signals, so repeating it with the same inputs changes nothing.
+        # Without new inputs, only the side whose timer is due needs one.
+        if inputs_changed or (not settled and (bid_due or ask_due or ev_kind != 1)):
+            bid_due = ask_due = settled = True
+            inv_notional = inv_qty * cur_mid
+            adverse_bid = False
+            adverse_ask = False
+
+            if strategy_code == 0:
+                shift_bps = 0.0
+            elif strategy_code == 1:
+                q_frac = inv_notional / max_inv_notional
+                if q_frac > 1.0:
+                    q_frac = 1.0
+                elif q_frac < -1.0:
+                    q_frac = -1.0
+                shift_bps = -(inv_skew_bps + inv_gamma * cur_vol) * q_frac
+            else:
+                q_frac = inv_notional / max_inv_notional
+                if q_frac > 1.0:
+                    q_frac = 1.0
+                elif q_frac < -1.0:
+                    q_frac = -1.0
+                shift_bps = -(inv_skew_bps + inv_gamma * cur_vol) * q_frac + alpha_weight * cur_alpha
+                if cur_alpha >= alpha_thresh:
+                    adverse_ask = True
+                elif cur_alpha <= -alpha_thresh:
+                    adverse_bid = True
+
+            # Dynamic Avellaneda-Stoikov volatility-scaled half-spread buffer.
+            eff_half_spread_bps = base_half_spread_bps
+            if vol_spread_mult > 0.0:
+                vol_buf = vol_spread_mult * cur_vol
+                if vol_buf > eff_half_spread_bps:
+                    eff_half_spread_bps = vol_buf
+
+            # Optional regime spread gate: quote when market spread or favorable side edge clears threshold
+            # (always permitting inventory-reducing quotes so positions never get trapped).
+            bid_spread_ok = True
+            ask_spread_ok = True
+            if min_spread_bps > 0.0:
+                mkt_spread_bps = 10_000.0 * (cur_ask - cur_bid) / cur_mid if cur_mid > 0.0 else 0.0
+                if mkt_spread_bps < min_spread_bps:
+                    side_alpha = cur_alpha if strategy_code >= 2 else 0.0
+                    bid_spread_ok = (0.5 * mkt_spread_bps + side_alpha >= min_spread_bps) or (inv_notional < -1e-9)
+                    ask_spread_ok = (0.5 * mkt_spread_bps - side_alpha >= min_spread_bps) or (inv_notional > 1e-9)
+        elif not (bid_due or ask_due) and (
+            ev_kind != 2 or ((bid_active or bid_pend_new) and (ask_active or ask_pend_new))
+        ):
             continue
 
-        inv_notional = inv_qty * cur_mid
-        adverse_bid = False
-        adverse_ask = False
+        # A side whose cancel is on its way has nothing to decide until it arrives.
+        if bid_due and not bid_cxl_flight and bid_pend_cxl_ts == inf_ts:
+            # Desired passive bid price (None = pull/suppress bid)
+            desired_bid: float | None
+            if inv_notional >= max_inv_notional or (adverse_bid and pull_adverse) or not bid_spread_ok:
+                desired_bid = None
+            else:
+                bid_backoff_bps = eff_half_spread_bps + (-shift_bps if shift_bps < 0.0 else 0.0)
+                raw_bid = cur_bid * (1.0 - bid_backoff_bps * 1e-4) - passive_offset_px
+                if adverse_bid and not pull_adverse and raw_bid > cur_bid - alpha_backoff_px:
+                    raw_bid = cur_bid - alpha_backoff_px
+                if (
+                    improve_touch
+                    and strategy_code >= 2
+                    and passive_offset_px == 0.0
+                    and adverse_ask
+                    and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
+                ):
+                    raw_bid = cur_bid + tick_size
+                snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) * tick_size
+                if snapped_bid >= cur_ask - 1e-12:
+                    snapped_bid = math.floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
-        if strategy_code == 0:
-            shift_bps = 0.0
-        elif strategy_code == 1:
-            q_frac = inv_notional / max_inv_notional
-            if q_frac > 1.0:
-                q_frac = 1.0
-            elif q_frac < -1.0:
-                q_frac = -1.0
-            shift_bps = -(inv_skew_bps + inv_gamma * cur_vol) * q_frac
-        else:
-            q_frac = inv_notional / max_inv_notional
-            if q_frac > 1.0:
-                q_frac = 1.0
-            elif q_frac < -1.0:
-                q_frac = -1.0
-            shift_bps = -(inv_skew_bps + inv_gamma * cur_vol) * q_frac + alpha_weight * cur_alpha
-            if cur_alpha >= alpha_thresh:
-                adverse_ask = True
-            elif cur_alpha <= -alpha_thresh:
-                adverse_bid = True
-
-        # Dynamic Avellaneda-Stoikov volatility-scaled half-spread buffer.
-        eff_half_spread_bps = base_half_spread_bps
-        if vol_spread_mult > 0.0:
-            vol_buf = vol_spread_mult * cur_vol
-            if vol_buf > eff_half_spread_bps:
-                eff_half_spread_bps = vol_buf
-
-        # Optional regime spread gate: quote when market spread or favorable side edge clears threshold
-        # (always permitting inventory-reducing quotes so positions never get trapped).
-        bid_spread_ok = True
-        ask_spread_ok = True
-        if min_spread_bps > 0.0:
-            mkt_spread_bps = 10_000.0 * (cur_ask - cur_bid) / cur_mid if cur_mid > 0.0 else 0.0
-            if mkt_spread_bps < min_spread_bps:
-                side_alpha = cur_alpha if strategy_code >= 2 else 0.0
-                bid_spread_ok = (0.5 * mkt_spread_bps + side_alpha >= min_spread_bps) or (inv_notional < -1e-9)
-                ask_spread_ok = (0.5 * mkt_spread_bps - side_alpha >= min_spread_bps) or (inv_notional > 1e-9)
-
-        # Desired passive bid price (None = pull/suppress bid)
-        desired_bid: float | None
-        if inv_notional >= max_inv_notional or (adverse_bid and pull_adverse) or not bid_spread_ok:
-            desired_bid = None
-        else:
-            bid_backoff_bps = eff_half_spread_bps + (-shift_bps if shift_bps < 0.0 else 0.0)
-            raw_bid = cur_bid * (1.0 - bid_backoff_bps * 1e-4) - passive_offset_px
-            if adverse_bid and not pull_adverse and raw_bid > cur_bid - alpha_backoff_px:
-                raw_bid = cur_bid - alpha_backoff_px
-            if (
-                improve_touch
-                and strategy_code >= 2
-                and passive_offset_px == 0.0
-                and adverse_ask
-                and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
-            ):
-                raw_bid = cur_bid + tick_size
-            snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) * tick_size
-            if snapped_bid >= cur_ask - 1e-12:
-                snapped_bid = math.floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
-            desired_bid = snapped_bid if snapped_bid > 0.0 else None
-
-        # Desired passive ask price (None = pull/suppress ask)
-        desired_ask: float | None
-        if inv_notional <= -max_inv_notional or (adverse_ask and pull_adverse) or not ask_spread_ok:
-            desired_ask = None
-        else:
-            ask_backoff_bps = eff_half_spread_bps + (shift_bps if shift_bps > 0.0 else 0.0)
-            raw_ask = cur_ask * (1.0 + ask_backoff_bps * 1e-4) + passive_offset_px
-            if adverse_ask and not pull_adverse and raw_ask < cur_ask + alpha_backoff_px:
-                raw_ask = cur_ask + alpha_backoff_px
-            if (
-                improve_touch
-                and strategy_code >= 2
-                and passive_offset_px == 0.0
-                and adverse_bid
-                and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
-            ):
-                raw_ask = cur_ask - tick_size
-            snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) * tick_size
-            if snapped_ask <= cur_bid + 1e-12:
-                snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
-            desired_ask = snapped_ask
-
-        # Reconcile BID side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
-        bid_ref_wake_ts = inf_ts
-        if bid_active and not bid_cxl_flight:
-            bid_front_protected = (
-                strategy_code == 3
-                and q_preserve_frac > 0.0
-                and (bid_queue <= q_preserve_frac * bid_init_queue + 1e-12)
-            )
-            if desired_bid is None or bid_price > desired_bid + half_tick:
-                bid_severe_adverse = (-cur_alpha) >= hyst_override_bps
-                bid_must_cancel = (
-                    (not bid_front_protected)
-                    or (inv_notional >= max_inv_notional)
-                    or bid_severe_adverse
-                    or (bid_price > cur_bid + half_tick)
+            # Reconcile BID side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
+            if not bid_pend_new:
+                bid_timer_ts = inf_ts
+            if bid_active and not bid_cxl_flight:
+                bid_front_protected = (
+                    strategy_code == 3
+                    and q_preserve_frac > 0.0
+                    and (bid_queue <= q_preserve_frac * bid_init_queue + 1e-12)
                 )
-                if bid_must_cancel:
-                    cancels_sent += 1
-                    bid_hyst_held = False
-                    if adverse_bid or (strategy_code == 3 and bid_severe_adverse):
-                        adverse_cancels_sent += 1
-                    if cancel_lat == 0:
-                        bid_active = False
-                    else:
-                        bid_cxl_flight = True
-                        bid_cxl_ts = ev_ts + cancel_lat
-                elif not bid_hyst_held:
-                    hysteresis_holds += 1
-                    bid_hyst_held = True
-            elif bid_price < desired_bid - half_tick:
-                if ev_ts - bid_last_ref_ts >= quote_refresh_ms:
-                    if bid_front_protected and (desired_bid - bid_price) <= chase_hyst_px:
-                        if not bid_hyst_held:
-                            hysteresis_holds += 1
-                            bid_hyst_held = True
-                    else:
+                if desired_bid is None or bid_price > desired_bid + half_tick:
+                    bid_severe_adverse = (-cur_alpha) >= hyst_override_bps
+                    bid_must_cancel = (
+                        (not bid_front_protected)
+                        or (inv_notional >= max_inv_notional)
+                        or bid_severe_adverse
+                        or (bid_price > cur_bid + half_tick)
+                    )
+                    if bid_must_cancel:
                         cancels_sent += 1
                         bid_hyst_held = False
+                        if adverse_bid or (strategy_code == 3 and bid_severe_adverse):
+                            adverse_cancels_sent += 1
                         if cancel_lat == 0:
                             bid_active = False
                         else:
                             bid_cxl_flight = True
-                            bid_cxl_ts = ev_ts + cancel_lat
-                else:
-                    bid_ref_wake_ts = bid_last_ref_ts + quote_refresh_ms
-            else:
-                bid_hyst_held = False
-
-        if bid_pend_new and (desired_bid is None or bid_pend_price > desired_bid + half_tick):
-            cxl_arrival = ev_ts + cancel_lat
-            if cxl_arrival < bid_pend_cxl_ts:
-                bid_pend_cxl_ts = cxl_arrival
-                cancels_sent += 1
-                if adverse_bid:
-                    adverse_cancels_sent += 1
-
-        if desired_bid is not None and not bid_active and not bid_pend_new:
-            if ev_ts - bid_last_ref_ts >= quote_refresh_ms:
-                bid_room = max_inv_notional - inv_notional
-                bid_order_notional = quote_notional if quote_notional < bid_room else bid_room
-                qty = (
-                    math.floor((bid_order_notional / desired_bid) * lot_inv + 1e-12) * lot_size
-                    if bid_order_notional > 0.0
-                    else 0.0
-                )
-                if qty > 0.0:
-                    quotes_submitted += 1
-                    bid_last_ref_ts = ev_ts
-                    if order_lat == 0:
-                        if desired_bid >= cur_ask - 1e-12:
-                            post_only_rejections += 1
+                            bid_timer_ts = ev_ts + cancel_lat
+                    elif not bid_hyst_held:
+                        hysteresis_holds += 1
+                        bid_hyst_held = True
+                elif bid_price < desired_bid - half_tick:
+                    if ev_ts - bid_last_ref_ts >= quote_refresh_ms:
+                        if bid_front_protected and (desired_bid - bid_price) <= chase_hyst_px:
+                            if not bid_hyst_held:
+                                hysteresis_holds += 1
+                                bid_hyst_held = True
                         else:
-                            bid_active = True
-                            bid_price = desired_bid
-                            bid_rem_qty = qty
-                            bid_decision_ts = ev_ts
-                            bid_had_fill = False
+                            cancels_sent += 1
                             bid_hyst_held = False
-                            bid_cxl_flight = False
-                            bid_cxl_ts = inf_ts
-                            bid_trd_vol = 0.0
-                            bid_last_raw_idx = cur_raw_idx
-                            quotes_activated += 1
-                            if abs(bid_price - cur_bid) <= half_tick:
-                                bid_queue = cur_bq * q_scale
-                                bid_last_lqty = cur_bq
-                            elif bid_price > cur_bid + half_tick:
-                                bid_queue = 0.0
-                                bid_last_lqty = 0.0
+                            if cancel_lat == 0:
+                                bid_active = False
                             else:
-                                bid_queue = cur_bq * q_scale
-                                bid_last_lqty = -1.0
-                            bid_init_queue = bid_queue
+                                bid_cxl_flight = True
+                                bid_timer_ts = ev_ts + cancel_lat
                     else:
-                        bid_pend_new = True
-                        bid_pend_price = desired_bid
-                        bid_pend_qty = qty
-                        bid_pend_dec_ts = ev_ts
-                        bid_pend_act_ts = ev_ts + order_lat
-                        bid_pend_cxl_ts = inf_ts
-            else:
-                bid_ref_wake_ts = bid_last_ref_ts + quote_refresh_ms
+                        bid_timer_ts = bid_last_ref_ts + quote_refresh_ms
+                else:
+                    bid_hyst_held = False
 
-        # Reconcile ASK side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
-        ask_ref_wake_ts = inf_ts
-        if ask_active and not ask_cxl_flight:
-            ask_front_protected = (
-                strategy_code == 3
-                and q_preserve_frac > 0.0
-                and (ask_queue <= q_preserve_frac * ask_init_queue + 1e-12)
-            )
-            if desired_ask is None or ask_price < desired_ask - half_tick:
-                ask_severe_adverse = cur_alpha >= hyst_override_bps
-                ask_must_cancel = (
-                    (not ask_front_protected)
-                    or (inv_notional <= -max_inv_notional)
-                    or ask_severe_adverse
-                    or (ask_price < cur_ask - half_tick)
-                )
-                if ask_must_cancel:
+            if bid_pend_new and (desired_bid is None or bid_pend_price > desired_bid + half_tick):
+                cxl_arrival = ev_ts + cancel_lat
+                if cxl_arrival < bid_pend_cxl_ts:
+                    bid_pend_cxl_ts = cxl_arrival
                     cancels_sent += 1
-                    ask_hyst_held = False
-                    if adverse_ask or (strategy_code == 3 and ask_severe_adverse):
+                    if adverse_bid:
                         adverse_cancels_sent += 1
-                    if cancel_lat == 0:
-                        ask_active = False
-                    else:
-                        ask_cxl_flight = True
-                        ask_cxl_ts = ev_ts + cancel_lat
-                elif not ask_hyst_held:
-                    hysteresis_holds += 1
-                    ask_hyst_held = True
-            elif ask_price > desired_ask + half_tick:
-                if ev_ts - ask_last_ref_ts >= quote_refresh_ms:
-                    if ask_front_protected and (ask_price - desired_ask) <= chase_hyst_px:
-                        if not ask_hyst_held:
-                            hysteresis_holds += 1
-                            ask_hyst_held = True
-                    else:
+
+            if desired_bid is not None and not bid_active and not bid_pend_new:
+                if ev_ts - bid_last_ref_ts >= quote_refresh_ms:
+                    bid_room = max_inv_notional - inv_notional
+                    bid_order_notional = quote_notional if quote_notional < bid_room else bid_room
+                    qty = (
+                        math.floor((bid_order_notional / desired_bid) * lot_inv + 1e-12) * lot_size
+                        if bid_order_notional > 0.0
+                        else 0.0
+                    )
+                    if qty > 0.0:
+                        quotes_submitted += 1
+                        bid_last_ref_ts = ev_ts
+                        if order_lat == 0:
+                            if desired_bid >= cur_ask - 1e-12:
+                                post_only_rejections += 1
+                                settled = False
+                            else:
+                                bid_active = True
+                                bid_price = desired_bid
+                                bid_rem_qty = qty
+                                bid_decision_ts = ev_ts
+                                bid_had_fill = False
+                                bid_hyst_held = False
+                                bid_cxl_flight = False
+                                bid_trd_vol = 0.0
+                                bid_last_raw_idx = cur_raw_idx
+                                quotes_activated += 1
+                                if abs(bid_price - cur_bid) <= half_tick:
+                                    bid_queue = cur_bq * q_scale
+                                    bid_last_lqty = cur_bq
+                                elif bid_price > cur_bid + half_tick:
+                                    bid_queue = 0.0
+                                    bid_last_lqty = 0.0
+                                else:
+                                    bid_queue = cur_bq * q_scale
+                                    bid_last_lqty = -1.0
+                                bid_init_queue = bid_queue
+                        else:
+                            bid_pend_new = True
+                            bid_pend_price = desired_bid
+                            bid_pend_qty = qty
+                            bid_pend_dec_ts = ev_ts
+                            bid_timer_ts = ev_ts + order_lat
+                            bid_pend_cxl_ts = inf_ts
+                else:
+                    bid_timer_ts = bid_last_ref_ts + quote_refresh_ms
+
+        if ask_due and not ask_cxl_flight and ask_pend_cxl_ts == inf_ts:
+            # Desired passive ask price (None = pull/suppress ask)
+            desired_ask: float | None
+            if inv_notional <= -max_inv_notional or (adverse_ask and pull_adverse) or not ask_spread_ok:
+                desired_ask = None
+            else:
+                ask_backoff_bps = eff_half_spread_bps + (shift_bps if shift_bps > 0.0 else 0.0)
+                raw_ask = cur_ask * (1.0 + ask_backoff_bps * 1e-4) + passive_offset_px
+                if adverse_ask and not pull_adverse and raw_ask < cur_ask + alpha_backoff_px:
+                    raw_ask = cur_ask + alpha_backoff_px
+                if (
+                    improve_touch
+                    and strategy_code >= 2
+                    and passive_offset_px == 0.0
+                    and adverse_bid
+                    and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
+                ):
+                    raw_ask = cur_ask - tick_size
+                snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) * tick_size
+                if snapped_ask <= cur_bid + 1e-12:
+                    snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                desired_ask = snapped_ask
+
+            # Reconcile ASK side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
+            if not ask_pend_new:
+                ask_timer_ts = inf_ts
+            if ask_active and not ask_cxl_flight:
+                ask_front_protected = (
+                    strategy_code == 3
+                    and q_preserve_frac > 0.0
+                    and (ask_queue <= q_preserve_frac * ask_init_queue + 1e-12)
+                )
+                if desired_ask is None or ask_price < desired_ask - half_tick:
+                    ask_severe_adverse = cur_alpha >= hyst_override_bps
+                    ask_must_cancel = (
+                        (not ask_front_protected)
+                        or (inv_notional <= -max_inv_notional)
+                        or ask_severe_adverse
+                        or (ask_price < cur_ask - half_tick)
+                    )
+                    if ask_must_cancel:
                         cancels_sent += 1
                         ask_hyst_held = False
+                        if adverse_ask or (strategy_code == 3 and ask_severe_adverse):
+                            adverse_cancels_sent += 1
                         if cancel_lat == 0:
                             ask_active = False
                         else:
                             ask_cxl_flight = True
-                            ask_cxl_ts = ev_ts + cancel_lat
-                else:
-                    ask_ref_wake_ts = ask_last_ref_ts + quote_refresh_ms
-            else:
-                ask_hyst_held = False
-
-        if ask_pend_new and (desired_ask is None or ask_pend_price < desired_ask - half_tick):
-            cxl_arrival = ev_ts + cancel_lat
-            if cxl_arrival < ask_pend_cxl_ts:
-                ask_pend_cxl_ts = cxl_arrival
-                cancels_sent += 1
-                if adverse_ask:
-                    adverse_cancels_sent += 1
-
-        if desired_ask is not None and not ask_active and not ask_pend_new:
-            if ev_ts - ask_last_ref_ts >= quote_refresh_ms:
-                ask_room = max_inv_notional + inv_notional
-                ask_order_notional = quote_notional if quote_notional < ask_room else ask_room
-                qty = (
-                    math.floor((ask_order_notional / desired_ask) * lot_inv + 1e-12) * lot_size
-                    if ask_order_notional > 0.0
-                    else 0.0
-                )
-                if qty > 0.0:
-                    quotes_submitted += 1
-                    ask_last_ref_ts = ev_ts
-                    if order_lat == 0:
-                        if desired_ask <= cur_bid + 1e-12:
-                            post_only_rejections += 1
+                            ask_timer_ts = ev_ts + cancel_lat
+                    elif not ask_hyst_held:
+                        hysteresis_holds += 1
+                        ask_hyst_held = True
+                elif ask_price > desired_ask + half_tick:
+                    if ev_ts - ask_last_ref_ts >= quote_refresh_ms:
+                        if ask_front_protected and (ask_price - desired_ask) <= chase_hyst_px:
+                            if not ask_hyst_held:
+                                hysteresis_holds += 1
+                                ask_hyst_held = True
                         else:
-                            ask_active = True
-                            ask_price = desired_ask
-                            ask_rem_qty = qty
-                            ask_decision_ts = ev_ts
-                            ask_had_fill = False
+                            cancels_sent += 1
                             ask_hyst_held = False
-                            ask_cxl_flight = False
-                            ask_cxl_ts = inf_ts
-                            ask_trd_vol = 0.0
-                            ask_last_raw_idx = cur_raw_idx
-                            quotes_activated += 1
-                            if abs(ask_price - cur_ask) <= half_tick:
-                                ask_queue = cur_aq * q_scale
-                                ask_last_lqty = cur_aq
-                            elif ask_price < cur_ask - half_tick:
-                                ask_queue = 0.0
-                                ask_last_lqty = 0.0
+                            if cancel_lat == 0:
+                                ask_active = False
                             else:
-                                ask_queue = cur_aq * q_scale
-                                ask_last_lqty = -1.0
-                            ask_init_queue = ask_queue
+                                ask_cxl_flight = True
+                                ask_timer_ts = ev_ts + cancel_lat
                     else:
-                        ask_pend_new = True
-                        ask_pend_price = desired_ask
-                        ask_pend_qty = qty
-                        ask_pend_dec_ts = ev_ts
-                        ask_pend_act_ts = ev_ts + order_lat
-                        ask_pend_cxl_ts = inf_ts
-            else:
-                ask_ref_wake_ts = ask_last_ref_ts + quote_refresh_ms
+                        ask_timer_ts = ask_last_ref_ts + quote_refresh_ms
+                else:
+                    ask_hyst_held = False
+
+            if ask_pend_new and (desired_ask is None or ask_pend_price < desired_ask - half_tick):
+                cxl_arrival = ev_ts + cancel_lat
+                if cxl_arrival < ask_pend_cxl_ts:
+                    ask_pend_cxl_ts = cxl_arrival
+                    cancels_sent += 1
+                    if adverse_ask:
+                        adverse_cancels_sent += 1
+
+            if desired_ask is not None and not ask_active and not ask_pend_new:
+                if ev_ts - ask_last_ref_ts >= quote_refresh_ms:
+                    ask_room = max_inv_notional + inv_notional
+                    ask_order_notional = quote_notional if quote_notional < ask_room else ask_room
+                    qty = (
+                        math.floor((ask_order_notional / desired_ask) * lot_inv + 1e-12) * lot_size
+                        if ask_order_notional > 0.0
+                        else 0.0
+                    )
+                    if qty > 0.0:
+                        quotes_submitted += 1
+                        ask_last_ref_ts = ev_ts
+                        if order_lat == 0:
+                            if desired_ask <= cur_bid + 1e-12:
+                                post_only_rejections += 1
+                                settled = False
+                            else:
+                                ask_active = True
+                                ask_price = desired_ask
+                                ask_rem_qty = qty
+                                ask_decision_ts = ev_ts
+                                ask_had_fill = False
+                                ask_hyst_held = False
+                                ask_cxl_flight = False
+                                ask_trd_vol = 0.0
+                                ask_last_raw_idx = cur_raw_idx
+                                quotes_activated += 1
+                                if abs(ask_price - cur_ask) <= half_tick:
+                                    ask_queue = cur_aq * q_scale
+                                    ask_last_lqty = cur_aq
+                                elif ask_price < cur_ask - half_tick:
+                                    ask_queue = 0.0
+                                    ask_last_lqty = 0.0
+                                else:
+                                    ask_queue = cur_aq * q_scale
+                                    ask_last_lqty = -1.0
+                                ask_init_queue = ask_queue
+                        else:
+                            ask_pend_new = True
+                            ask_pend_price = desired_ask
+                            ask_pend_qty = qty
+                            ask_pend_dec_ts = ev_ts
+                            ask_timer_ts = ev_ts + order_lat
+                            ask_pend_cxl_ts = inf_ts
+                else:
+                    ask_timer_ts = ask_last_ref_ts + quote_refresh_ms
 
         # Apply any remaining dropped raw quotes sharing the exact same timestamp ev_ts.
         if timer_post_raw_idx > cur_raw_idx:
-            cur_bq = raw_bq_item(timer_post_raw_idx)
-            cur_aq = raw_aq_item(timer_post_raw_idx)
+            cur_bq = raw_bq[timer_post_raw_idx]
+            cur_aq = raw_aq[timer_post_raw_idx]
             cur_raw_idx = timer_post_raw_idx
             if bid_active and timer_post_raw_idx > bid_last_raw_idx and abs(cur_bid - bid_price) <= half_tick:
                 if cancel_frac > 0.0:
-                    if bid_zero_item(timer_post_raw_idx) > bid_zero_item(bid_last_raw_idx):
+                    if bid_zero[timer_post_raw_idx] > bid_zero[bid_last_raw_idx]:
                         bid_queue = 0.0
                     else:
                         bid_queue *= math.exp(
-                            bid_log_item(timer_post_raw_idx) - bid_log_item(bid_last_raw_idx)
+                            bid_log[timer_post_raw_idx] - bid_log[bid_last_raw_idx]
                         )
                 bid_last_raw_idx = timer_post_raw_idx
                 bid_last_lqty = cur_bq
             if ask_active and timer_post_raw_idx > ask_last_raw_idx and abs(cur_ask - ask_price) <= half_tick:
                 if cancel_frac > 0.0:
-                    if ask_zero_item(timer_post_raw_idx) > ask_zero_item(ask_last_raw_idx):
+                    if ask_zero[timer_post_raw_idx] > ask_zero[ask_last_raw_idx]:
                         ask_queue = 0.0
                     else:
                         ask_queue *= math.exp(
-                            ask_log_item(timer_post_raw_idx) - ask_log_item(ask_last_raw_idx)
+                            ask_log[timer_post_raw_idx] - ask_log[ask_last_raw_idx]
                         )
                 ask_last_raw_idx = timer_post_raw_idx
                 ask_last_lqty = cur_aq
@@ -1780,18 +1901,17 @@ def _simulate_with_buffers(
         # A zero-latency order can be crossed by a later quote in its own millisecond. It fills on the next quote
         # after that millisecond, even one that repeats the price, so put that quote back if it was dropped.
         if (
-            ev_kind == 2
-            and order_lat == 0
+            order_lat == 0
+            and ev_kind == 2
             and iq < n_q
             and q_is_gap_list[iq]
             and ((bid_active and cur_ask <= bid_price + 1e-12) or (ask_active and cur_bid >= ask_price - 1e-12))
         ):
             next_kept = q_kept_list[iq]
-            lo = cur_raw_idx + 1
-            first_later = lo + int(np.searchsorted(raw_q_ts[lo:next_kept], ev_ts, side="right"))
+            first_later = bisect_right(raw_q_ts, ev_ts, cur_raw_idx + 1, next_kept)
             if first_later < next_kept:
                 restored_raw_idx = first_later
-                next_q_ts = int(raw_q_ts[first_later])
+                next_q_ts = raw_q_ts[first_later]
 
     # --- Post-loop Accounting & Exact Microstructure Attribution ---
     final_ts = prev_ts
