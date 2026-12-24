@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -9,6 +10,7 @@ from lob_forge.market_maker import (
     EVENT_ALPHA_FEATURE_NAMES,
     AlphaSignalStream,
     MarketMakerConfig,
+    MarketMakerResult,
     RawTickStream,
     _estimate_breakeven_latency,
     aggregate_market_maker_sessions,
@@ -1592,3 +1594,50 @@ def test_coalescing_and_portfolio_replay_match_raw_replay_when_quotes_share_a_mi
             assert getattr(coalesced, name) == pytest.approx(getattr(raw, name), abs=1e-7), name
             assert getattr(portfolio, name) == pytest.approx(getattr(raw, name), abs=1e-7), name
     assert fills > 100
+
+
+@pytest.mark.parametrize("return_fills", [True, False])
+def test_maker_fee_repricing_matches_full_resimulation(return_fills: bool) -> None:
+    start = 1_711_000_000_000
+
+    def _session(day: int) -> tuple[RawTickStream, AlphaSignalStream]:
+        # Stretch four minutes of flow to about 26 hours so fills span several hours and a UTC midnight.
+        stream, signals = _generate_toxic_flow_synthetic_stream(seed=day, start_ts_ms=start)
+
+        def _stretch(ts: np.ndarray) -> np.ndarray:
+            return start + day * 172_800_000 + (ts - start) * 400
+
+        return (
+            replace(stream, quote_ts_ms=_stretch(stream.quote_ts_ms), trade_ts_ms=_stretch(stream.trade_ts_ms)),
+            replace(signals, signal_ts_ms=_stretch(signals.signal_ts_ms)),
+        )
+
+    def _run(fee: float) -> list[MarketMakerResult]:
+        cfg = MarketMakerConfig(
+            strategy="inventory_mm", quote_notional=1_000.0, max_inventory_notional=5_000.0, maker_fee_bps=fee
+        )
+        return [
+            simulate_market_maker(stream, cfg, signals, return_fills=return_fills)
+            for stream, signals in (_session(0), _session(1))
+        ]
+
+    def _assert_same(repriced: MarketMakerResult, resimulated: MarketMakerResult) -> None:
+        assert resimulated.fills_total > 50 and len(resimulated.hourly_pnl) > 20 and len(resimulated.daily_pnl) > 1
+        assert repriced.hourly_pnl == pytest.approx(resimulated.hourly_pnl, abs=1e-7)
+        assert repriced.daily_pnl == pytest.approx(resimulated.daily_pnl, abs=1e-7)
+        assert repriced.hourly_sharpe == pytest.approx(resimulated.hourly_sharpe, rel=1e-7)
+        assert repriced.daily_sharpe == pytest.approx(resimulated.daily_sharpe, rel=1e-7)
+        assert repriced.max_drawdown_usd == pytest.approx(resimulated.max_drawdown_usd, abs=1e-7)
+        assert repriced.max_drawdown_bps_on_capital == pytest.approx(resimulated.max_drawdown_bps_on_capital, abs=1e-7)
+
+    base, target = _run(0.5), _run(-3.0)
+    # The rebate must matter to the drawdown, or the comparison proves nothing.
+    assert abs(base[0].max_drawdown_usd - target[0].max_drawdown_usd) > 0.5
+    repriced = [reprice_with_maker_fee(res, -3.0) for res in base]
+    for got, want in zip(repriced, target, strict=True):
+        _assert_same(got, want)
+    total = aggregate_market_maker_sessions(target)
+    _assert_same(aggregate_market_maker_sessions(repriced), total)
+    _assert_same(reprice_with_maker_fee(aggregate_market_maker_sessions(base), -3.0), total)
+    # Repricing twice ends at the same place as repricing once.
+    _assert_same(reprice_with_maker_fee(reprice_with_maker_fee(base[0], 2.0), -3.0), target[0])

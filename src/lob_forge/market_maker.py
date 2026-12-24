@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -185,6 +185,84 @@ class MarketMakerFillArrays:
 
 
 @dataclass(frozen=True)
+class MakerFeePath:
+    """Maker fees along the equity path, enough to restate PnL and drawdown exactly at another maker fee.
+
+    `hourly`, `daily` and `sampled` hold (fees paid, maker turnover). `sessions` has one array per session and one row
+    per stretch between fills: fees so far, turnover so far, highest equity, lowest equity, drawdown inside the stretch.
+    """
+
+    hourly: NDArray[np.float64]
+    daily: dict[str, tuple[float, float]]
+    sessions: tuple[NDArray[np.float64], ...]
+    sampled: NDArray[np.float64]
+
+    def repriced(self, maker_fee_bps: float) -> MakerFeePath:
+        rate = maker_fee_bps / 10_000.0
+
+        def _rows(rows: NDArray[np.float64]) -> NDArray[np.float64]:
+            out = rows.copy()
+            out[:, 0] = rows[:, 1] * rate
+            out[:, 2:4] += (rows[:, 0] - out[:, 0])[:, None]
+            return out
+
+        return MakerFeePath(
+            hourly=_rows(self.hourly),
+            daily={day: (turnover * rate, turnover) for day, (_, turnover) in self.daily.items()},
+            sessions=tuple(_rows(rows) for rows in self.sessions),
+            sampled=_rows(self.sampled),
+        )
+
+    def session_drawdown(self) -> float:
+        """Largest peak-to-trough equity loss within any one session."""
+        worst = 0.0
+        for rows in self.sessions:
+            worst = max(worst, float(rows[:, 4].max()))
+            if len(rows) > 1:
+                worst = max(worst, float((np.maximum.accumulate(rows[:, 2])[:-1] - rows[1:, 3]).max()))
+        return worst
+
+
+def _fee_rows(rows: Sequence[tuple[float, ...]], width: int = 2) -> NDArray[np.float64]:
+    return np.asarray(rows, dtype=np.float64).reshape(-1, width)
+
+
+def _join_fee_paths(paths: Sequence[MakerFeePath | None]) -> MakerFeePath | None:
+    """Join consecutive sessions; `sampled` stays cumulative across them."""
+    kept = [path for path in paths if path is not None]
+    if len(kept) != len(paths):
+        return None
+    daily: dict[str, tuple[float, float]] = {}
+    sampled: list[NDArray[np.float64]] = []
+    offset = np.zeros(2, dtype=np.float64)
+    for path in kept:
+        for day, (fees, turnover) in path.daily.items():
+            old = daily.get(day, (0.0, 0.0))
+            daily[day] = (old[0] + fees, old[1] + turnover)
+        sampled.append(path.sampled + offset)
+        offset = offset + path.hourly.sum(axis=0)
+    return MakerFeePath(
+        hourly=np.concatenate([path.hourly for path in kept]),
+        daily=dict(sorted(daily.items())),
+        sessions=tuple(rows for path in kept for rows in path.sessions),
+        sampled=np.concatenate(sampled),
+    )
+
+
+def _drawdown_across_hours(session_drawdown: float, hourly_pnl: Sequence[float]) -> float:
+    """Extend the worst single-session drawdown with losses that build up across sessions."""
+    cum = 0.0
+    peak = 0.0
+    for pnl in hourly_pnl:
+        cum += pnl
+        if cum > peak:
+            peak = cum
+        elif peak - cum > session_drawdown:
+            session_drawdown = peak - cum
+    return session_drawdown
+
+
+@dataclass(frozen=True)
 class MarketMakerResult:
     strategy: str
     fills_total: int
@@ -229,6 +307,7 @@ class MarketMakerResult:
     session_duration_ms: int = 0
     fill_records: MarketMakerFillArrays | None = None
     hysteresis_holds: int = 0
+    fee_path: MakerFeePath | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -746,15 +825,25 @@ def _simulate_with_buffers(
     first_ts = q_ts_list[0]
     prev_ts = first_ts
 
-    # Intraday equity / drawdown / bucket PnL tracking
-    peak_equity = init_cap
-    max_drawdown = 0.0
+    # Equity extremes since the last fill (maker fees are constant in between) and bucket PnL tracking
+    seg_fees = 0.0
+    seg_turnover = 0.0
+    seg_high = init_cap
+    seg_low = init_cap
+    seg_drawdown = 0.0
+    seg_rows: list[tuple[float, float, float, float, float]] = []
     cur_day_id = first_ts // 86_400_000
     day_start_equity = init_cap
+    day_start_fees = 0.0
+    day_start_turnover = 0.0
     daily_pnl_by_id: dict[int, float] = {}
+    daily_fees_by_id: dict[int, tuple[float, float]] = {}
     cur_hour_id = first_ts // 3_600_000
     hour_start_equity = init_cap
+    hour_start_fees = 0.0
+    hour_start_turnover = 0.0
     hourly_pnl: list[float] = []
+    hourly_fees: list[tuple[float, float]] = []
 
     # Compact per-fill parallel lists for vectorized markout computation
     f_ts: list[int] = []
@@ -821,13 +910,19 @@ def _simulate_with_buffers(
             if day_id != cur_day_id:
                 eq_now = init_cap + cash_delta + inv_qty * cur_mid
                 daily_pnl_by_id[cur_day_id] = daily_pnl_by_id.get(cur_day_id, 0.0) + (eq_now - day_start_equity)
+                daily_fees_by_id[cur_day_id] = (total_fees - day_start_fees, turnover - day_start_turnover)
                 day_start_equity = eq_now
+                day_start_fees = total_fees
+                day_start_turnover = turnover
                 cur_day_id = day_id
             hour_id = ev_ts // 3_600_000
             if hour_id != cur_hour_id:
                 eq_now = init_cap + cash_delta + inv_qty * cur_mid
                 hourly_pnl.append(eq_now - hour_start_equity)
+                hourly_fees.append((total_fees - hour_start_fees, turnover - hour_start_turnover))
                 hour_start_equity = eq_now
+                hour_start_fees = total_fees
+                hour_start_turnover = turnover
                 cur_hour_id = hour_id
 
         # If waking on an internal timer or unbracketed signal inside a coalesced
@@ -1027,10 +1122,11 @@ def _simulate_with_buffers(
                         if abs_inv_now > peak_abs_inv_notional:
                             peak_abs_inv_notional = abs_inv_now
                         eq_now = init_cap + cash_delta + inv_qty * cur_mid
-                        if eq_now > peak_equity:
-                            peak_equity = eq_now
-                        elif peak_equity - eq_now > max_drawdown:
-                            max_drawdown = peak_equity - eq_now
+                        seg_rows.append((seg_fees, seg_turnover, seg_high, seg_low, seg_drawdown))
+                        seg_fees = total_fees
+                        seg_turnover = turnover
+                        seg_high = seg_low = eq_now
+                        seg_drawdown = 0.0
                         run_decision = True
 
                 if ask_active and ev_ts > ask_decision_ts:
@@ -1078,10 +1174,11 @@ def _simulate_with_buffers(
                         if abs_inv_now > peak_abs_inv_notional:
                             peak_abs_inv_notional = abs_inv_now
                         eq_now = init_cap + cash_delta + inv_qty * cur_mid
-                        if eq_now > peak_equity:
-                            peak_equity = eq_now
-                        elif peak_equity - eq_now > max_drawdown:
-                            max_drawdown = peak_equity - eq_now
+                        seg_rows.append((seg_fees, seg_turnover, seg_high, seg_low, seg_drawdown))
+                        seg_fees = total_fees
+                        seg_turnover = turnover
+                        seg_high = seg_low = eq_now
+                        seg_drawdown = 0.0
                         run_decision = True
         elif ev_kind == 2:
             new_bid = q_bid_list[iq]
@@ -1130,10 +1227,13 @@ def _simulate_with_buffers(
                 if abs_inv_now > peak_abs_inv_notional:
                     peak_abs_inv_notional = abs_inv_now
                 eq_now = init_cap + cash_delta + inv_qty * cur_mid
-                if eq_now > peak_equity:
-                    peak_equity = eq_now
-                elif peak_equity - eq_now > max_drawdown:
-                    max_drawdown = peak_equity - eq_now
+                if eq_now > seg_high:
+                    seg_high = eq_now
+                else:
+                    if seg_high - eq_now > seg_drawdown:
+                        seg_drawdown = seg_high - eq_now
+                    if eq_now < seg_low:
+                        seg_low = eq_now
 
             # Evolve resting bid queue & check opposite-touch cross
             if bid_active:
@@ -1169,10 +1269,11 @@ def _simulate_with_buffers(
                     if abs_inv_now > peak_abs_inv_notional:
                         peak_abs_inv_notional = abs_inv_now
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
-                    if eq_now > peak_equity:
-                        peak_equity = eq_now
-                    elif peak_equity - eq_now > max_drawdown:
-                        max_drawdown = peak_equity - eq_now
+                    seg_rows.append((seg_fees, seg_turnover, seg_high, seg_low, seg_drawdown))
+                    seg_fees = total_fees
+                    seg_turnover = turnover
+                    seg_high = seg_low = eq_now
+                    seg_drawdown = 0.0
                 elif raw_idx > bid_last_raw_idx:
                     if cur_bid < bid_price - half_tick:
                         bid_queue = 0.0
@@ -1236,10 +1337,11 @@ def _simulate_with_buffers(
                     if abs_inv_now > peak_abs_inv_notional:
                         peak_abs_inv_notional = abs_inv_now
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
-                    if eq_now > peak_equity:
-                        peak_equity = eq_now
-                    elif peak_equity - eq_now > max_drawdown:
-                        max_drawdown = peak_equity - eq_now
+                    seg_rows.append((seg_fees, seg_turnover, seg_high, seg_low, seg_drawdown))
+                    seg_fees = total_fees
+                    seg_turnover = turnover
+                    seg_high = seg_low = eq_now
+                    seg_drawdown = 0.0
                 elif raw_idx > ask_last_raw_idx:
                     if cur_ask > ask_price + half_tick:
                         ask_queue = 0.0
@@ -1683,13 +1785,23 @@ def _simulate_with_buffers(
 
     # Close out final day & hour buckets (booking end-of-session flatten cost to the final bucket).
     final_equity = init_cap + net_flattened_pnl
-    if final_equity > peak_equity:
-        peak_equity = final_equity
-    elif peak_equity - final_equity > max_drawdown:
-        max_drawdown = peak_equity - final_equity
+    seg_drawdown = max(seg_drawdown, seg_high - final_equity)
+    seg_rows.append((seg_fees, seg_turnover, max(seg_high, final_equity), min(seg_low, final_equity), seg_drawdown))
 
     daily_pnl_by_id[cur_day_id] = daily_pnl_by_id.get(cur_day_id, 0.0) + (final_equity - day_start_equity)
     hourly_pnl.append(final_equity - hour_start_equity)
+    daily_fees_by_id[cur_day_id] = (total_fees - day_start_fees, turnover - day_start_turnover)
+    hourly_fees.append((total_fees - hour_start_fees, turnover - hour_start_turnover))
+    fee_path = MakerFeePath(
+        hourly=_fee_rows(hourly_fees),
+        daily={
+            datetime.fromtimestamp(day_id * 86_400, tz=timezone.utc).date().isoformat(): booked
+            for day_id, booked in sorted(daily_fees_by_id.items())
+        },
+        sessions=(_fee_rows(seg_rows, 5),),
+        sampled=_fee_rows([]),
+    )
+    max_drawdown = fee_path.session_drawdown()
     daily_pnl = {
         datetime.fromtimestamp(day_id * 86_400, tz=timezone.utc).date().isoformat(): pnl
         for day_id, pnl in sorted(daily_pnl_by_id.items())
@@ -1790,6 +1902,7 @@ def _simulate_with_buffers(
         session_duration_ms=session_duration_ms,
         fill_records=fill_records,
         hysteresis_holds=hysteresis_holds,
+        fee_path=fee_path,
     )
 
 
@@ -1854,15 +1967,16 @@ def reprice_with_maker_fee(
 ) -> MarketMakerResult:
     """Exact post-hoc maker fee tier repricing (quoting/fills are invariant to fee rebates).
 
-    When `result.fill_records` is available, daily PnL buckets are adjusted by
-    exact per-day fill turnover; otherwise the total fee delta is distributed
-    proportionally across days.
+    Every hour, day and drawdown is restated from the fees and turnover booked in it, so the result equals a full
+    re-simulation at `maker_fee_bps`.
     """
     if not math.isfinite(maker_fee_bps):
         raise ValueError("maker_fee_bps must be finite")
-    delta_fee_bps = maker_fee_bps - result.maker_fee_bps
+    old_path = result.fee_path
+    if old_path is None:
+        raise ValueError("result has no fee_path; reprice results returned by the simulators")
+    fee_path = old_path.repriced(maker_fee_bps)
     new_total_fees = result.turnover_notional * maker_fee_bps / 10_000.0
-    fee_delta_usd = new_total_fees - result.total_fees_usd
 
     new_net_mtm = result.gross_mtm_pnl_usd - new_total_fees
     new_net_flattened = new_net_mtm - result.flatten_cost_usd
@@ -1872,23 +1986,11 @@ def reprice_with_maker_fee(
         for h, val in result.realized_spread_bps.items()
     }
 
-    new_daily = dict(result.daily_pnl)
-    if result.fill_records is not None and len(result.fill_records.fill_ts_ms) > 0:
-        day_ids = result.fill_records.fill_ts_ms // 86_400_000
-        notionals = result.fill_records.fill_qty * result.fill_records.fill_price
-        for day_id in np.unique(day_ids):
-            day_str = datetime.fromtimestamp(int(day_id) * 86_400, tz=timezone.utc).date().isoformat()
-            day_notional = float(np.sum(notionals[day_ids == day_id]))
-            new_daily[day_str] = new_daily.get(day_str, 0.0) - day_notional * delta_fee_bps / 10_000.0
-    elif new_daily and fee_delta_usd != 0.0:
-        per_day_delta = fee_delta_usd / len(new_daily)
-        for day_str in new_daily:
-            new_daily[day_str] -= per_day_delta
-
-    new_hourly = list(result.hourly_pnl)
-    if new_hourly and fee_delta_usd != 0.0:
-        per_hour_delta = fee_delta_usd / len(new_hourly)
-        new_hourly = [val - per_hour_delta for val in new_hourly]
+    new_daily = {day: pnl + old_path.daily[day][0] - fee_path.daily[day][0] for day, pnl in result.daily_pnl.items()}
+    new_hourly = (np.asarray(result.hourly_pnl) + old_path.hourly[:, 0] - fee_path.hourly[:, 0]).tolist()
+    drawdown = fee_path.session_drawdown()
+    if len(fee_path.sessions) > 1:
+        drawdown = _drawdown_across_hours(drawdown, new_hourly)
 
     init_cap = result.initial_capital
     daily_returns = [pnl / init_cap for pnl in new_daily.values()]
@@ -1921,8 +2023,8 @@ def reprice_with_maker_fee(
         final_inventory_notional=result.final_inventory_notional,
         peak_abs_inventory_notional=result.peak_abs_inventory_notional,
         mean_abs_inventory_notional=result.mean_abs_inventory_notional,
-        max_drawdown_usd=result.max_drawdown_usd,
-        max_drawdown_bps_on_capital=result.max_drawdown_bps_on_capital,
+        max_drawdown_usd=drawdown,
+        max_drawdown_bps_on_capital=drawdown / init_cap * 10_000.0,
         daily_pnl=new_daily,
         hourly_pnl=new_hourly,
         daily_sharpe=_sharpe(daily_returns, periods_per_year=periods_per_year),
@@ -1938,6 +2040,7 @@ def reprice_with_maker_fee(
         session_duration_ms=result.session_duration_ms,
         fill_records=result.fill_records,
         hysteresis_holds=result.hysteresis_holds,
+        fee_path=fee_path,
     )
 
 
@@ -1986,15 +2089,7 @@ def aggregate_market_maker_sessions(
         hourly_pnl.extend(s.hourly_pnl)
     daily_pnl = dict(sorted(daily_pnl.items()))
 
-    cum = 0.0
-    peak = 0.0
-    dd = max(s.max_drawdown_usd for s in sessions)
-    for hpnl in hourly_pnl:
-        cum += hpnl
-        if cum > peak:
-            peak = cum
-        elif peak - cum > dd:
-            dd = peak - cum
+    dd = _drawdown_across_hours(max(s.max_drawdown_usd for s in sessions), hourly_pnl)
 
     total_dur = sum(s.session_duration_ms for s in sessions)
     mean_abs_inv = (
@@ -2086,6 +2181,7 @@ def aggregate_market_maker_sessions(
         session_duration_ms=total_dur,
         fill_records=None,
         hysteresis_holds=sum(s.hysteresis_holds for s in sessions),
+        fee_path=_join_fee_paths([s.fee_path for s in sessions]),
     )
 
 
