@@ -4185,7 +4185,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             ax3.set_title(f"C. Passive MM Breakeven ({pick_sym}, {reg_short})", fontsize=10.5)
 
         fig.suptitle(
-            "Study F: Two-Horizon Dislocation Alpha on 6 Holdout Days (Not Replicated on Later Data) & MM Queue Boundary\n"
+            "Study F: Two-Horizon Dislocation Alpha on 6 Holdout Days (Not Replicated on 292 Other Days) & MM Queue Boundary\n"
             "Dev-Calibrated Thresholds | Exact L=25ms Raw Ticks | Untouched Holdout Across Volatile (Mar 2024) + Calm (Aug 2023)",
             fontsize=11.4,
             fontweight="bold",

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import copy
+import hashlib
 import json
 import multiprocessing
 import os
@@ -329,7 +330,7 @@ def plot_report(report: Mapping[str, Any], published_windows: Sequence[Sequence[
         ax.axvspan(np.datetime64(window[0]), np.datetime64(window[-1]), color=study.PALETTE["light_gray"], zorder=0)
         ax.text(
             np.datetime64(window[0]) + np.timedelta64(5, "D"),
-            0.6,
+            0.86,
             "Published\nwindow",
             transform=ax.get_xaxis_transform(),
             ha="center",
@@ -415,6 +416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run(copy.deepcopy(cfg), windows, args.work_dir, results_dir, args.workers)
     results = [json.loads((results_dir / f"{w[0]}.json").read_text(encoding="utf-8")) for w in windows]
     report = build_report(cfg, results)
+    report["config_sha256"] = hashlib.sha256(args.config.read_bytes()).hexdigest()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     published = [[*r["full"]["dev_dates"], *r["full"]["holdout_dates"]] for r in cfg["regimes"].values()]

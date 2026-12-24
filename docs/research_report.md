@@ -25,7 +25,7 @@ Eight empirical findings anchor the study:
 5. **Cross-asset Spot-Perp and BTC lead-lag add significant OOS lift in both regimes (Study C).** Under strict `25 ms` cross-feed delay, Spot + BTC features raise 1s OOS $R^2$ by `+17.2 / +19.5 / +14.1 bps` in March 2024 (`HAC t = +6.35 / +4.56 / +3.37`) and `+11.8 / +59.2 / +6.7 bps` in August 2023 (`t = +1.26 / +3.03 / +3.30`), peaking in high-volatility bursts.
 6. **Real 500-level exchange L2 depth adds statistically significant OOS lift over L1-only, driven by price-distance-normalized book slope rather than raw L2..L5 level counts (Study D).** Replaying `3,455,112` real Bybit 500-level atomic events (`281,852,244` level updates) directly through our C++17 engine runs at **`17.28M` level updates/sec (`57.9 ns/level`)** with **`0` parity mismatches** vs Python on `2,000` sampled events per archive (`29.5x` real-exchange speedup), `0` sequence gaps, and `0` crossed books. On purged cross-day OOS (`2024-03-25 -> 2024-03-26`, `L = 25 ms`), adding multi-level `L2..L10` features improves 1s OOS $R^2$ by **`+37.59 bps` (`HAC t = +7.25`)** on `BTCUSDT` (`HGB +55.55 bps`, `t = +8.09`) and **`+48.83 bps` (`HAC t = +9.46`)** on `ETHUSDT` (`HGB +37.64 bps`, `t = +5.61`). On tight-tick BTC, unweighted `L2..L5` OFI alone adds noise (`-2.51 bps`), whereas `book_slope_imbalance` and `ofi_l6_l10_1s` deliver the full gain.
 7. **Synchronized portfolio beta-aware skewing cuts correlated peak net delta by 64–66% and hourly PnL variance by 25% at zero taker cost, outperforming explicit `2 bps` BTC taker hedging (Study E).** Across synchronized `BTCUSDT + ETHUSDT + SOLUSDT` holdout replay with strictly causal dev-estimated betas, `portfolio_beta_skew_mm` cuts peak net BTC-equivalent delta by **`64.3%`** in March 2024 (`$159.0k -> $56.8k`) and **`65.9%`** in August 2023 (`$156.2k -> $53.2k`), reduces max drawdown by **`10.9%`** (`+$26.8k`, `HAC t = +8.36`) and **`11.3%`** (`+$5.0k`, `t = +4.49`), and cuts hourly PnL variance by **`24.8%`** and **`24.7%`** with `$0` hedge cost. Adding thresholded `2 bps`-fee BTC taker hedges (`portfolio_btc_hedge_mm`) maintains near-identical `64.4%–66.0%` peak delta compression but incurs `$14,448` (volatile) and `$3,147` (calm) in explicit spread+fee drag, trailing passive beta-skewing (`-$10.9k`, `t = -7.79` volatile; `-$2.6k`, `t = -4.62` calm).
-8. **Two-horizon dislocation alpha + sub-second timing + back-of-queue FIFO passive unwind overcomes the taker fee wall across BOTH untouched holdout regimes (Study F).** Combining a compact 16-feature `60s` dislocation forecaster (Spot-Perp leverage basis deviation, exhaustion, and causal cross-asset relative-value) with Study A's `1s` timing gate (`sign(p_1s) == sign(p_60s)`), stateful hysteresis, and `$10k`-clip back-of-queue FIFO passive unwind (`92.7%` passive exit fills at `L = 25 ms`, thresholds selected strictly on dev) yields **12/16 BH-FDR positive-fee survivors** on the pooled 6-day untouched holdout (`8/8` for `timed_hybrid` from `0.5` through `2.0 bps` taker fees, `q <= 0.0295`): **`+125.03 bps`** (`6/6` positive days, `HAC t = +2.75`, `boot p = 0.0030`, `q = 0.0107`) at `1.0 bps` taker / `0.0 bps` zero-rebate maker (`+77.08 bps` volatile, `+47.95 bps` calm) and **`+92.12 bps`** (`5/6` days, `t = +2.07`, `q = 0.0295`; `+97.81 bps`, `t = +2.19` with `-0.2 bps` maker rebate) even at full `2.0 bps` taker fees. Complementarily, the passive MM queue-rebate frontier shows continuous `L = 25 ms` touch MM flips net positive at front-of-queue (`q = 0.00`) on calm BTC (`+0.194 bps` at `-0.2` rebate, BE `-0.006 bps`), calm ETH (`+0.040 bps`), and volatile BTC (`+0.035 bps`), while back-of-queue (`q = 1.00`) calm BTC requires `-0.342 bps` DMM rebates (`+0.058 bps` at `-0.4`).
+8. **The two-horizon dislocation alpha of Study F cleared the taker fee wall on 6 holdout days and does not hold on 292 days it had never seen.** On the published holdout, `timed_hybrid` earns `+125.86 bps` (`HAC t = +2.88`, `77` trades) at `1.0 bps` taker and `0.0 bps` maker fees, and `13/16` pooled cells survive BH-FDR. A replication whose test was fixed in advance then rolled the same protocol through every other archived day (`2023-05-24..2024-03-20`): the same cell returns **`-2,774 bps`** (`HAC t = -1.16`, `16,145` trades, `160/292` positive days) and `0/16` cells pass. Section 7.3 has the details. Complementarily, the passive MM queue-rebate frontier shows continuous `L = 25 ms` touch MM flips net positive at front-of-queue (`q = 0.00`) on calm BTC (`+0.194 bps` at `-0.2` rebate, BE `-0.006 bps`), calm ETH (`+0.040 bps`), and volatile BTC (`+0.035 bps`), while back-of-queue (`q = 1.00`) calm BTC requires `-0.342 bps` DMM rebates (`+0.058 bps` at `-0.4`).
 
 ---
 
@@ -268,7 +268,9 @@ Untouched 3-day holdout comparison (`max_portfolio_beta_delta = $35k`, BTC hedge
 
 ---
 
-## 7. Study F: Overcoming the Taker Fee Wall — Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Profitability Boundary
+## 7. Study F: Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Profitability Boundary
+
+> Section 7.3 tests this strategy on every other archived day. No cell passes there, so do not read the 6-day results of section 7.1 as an edge.
 
 ![Study F: Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Breakeven Map](figures/dislocation_alpha_hybrid.png)
 
@@ -284,24 +286,24 @@ Thresholds (`candidate_thresholds = {2.5, 3.0, 3.5, 4.0, 4.5 bps}`) are selected
 
 | Strategy Stage | Taker / Maker Fee (bps) | Trades | Passive Exit % | Gross (bps) | **Net (bps)** | Max DD (bps) | Ann. Sharpe | DSR (`M=60`) | **HAC `t` (`p_1`)** | Boot `p_1` | BH-FDR `q` | Pos. Days |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `hysteresis_taker` | `0.5 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | **+135.40** | 25.9 | +17.98 | 0.484 | **+2.35** (0.0100) | 0.0125 | **0.0199 ✓** | 5 / 6 |
-| `hysteresis_taker` | `1.0 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | **+101.73** | 27.4 | +13.66 | 0.278 | **+1.80** (0.0367) | 0.0330 | **0.0489 ✓** | 5 / 6 |
-| `hysteresis_taker` | `2.0 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | +34.40 | 37.0 | +4.63 | 0.043 | +0.62 (0.2680) | 0.2674 | 0.2680 | 4 / 6 |
-| `timed_taker` | `0.5 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | **+135.90** | **20.6** | +21.48 | 0.702 | **+3.07** (0.0013) | 0.0015 | **0.0069 ✓** | **6 / 6** |
-| `timed_taker` | `1.0 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | **+105.24** | 23.6 | +17.02 | 0.424 | **+2.46** (0.0076) | 0.0085 | **0.0199 ✓** | **6 / 6** |
-| `timed_taker` | `2.0 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | +43.91 | 30.1 | +7.27 | 0.072 | +1.06 (0.1458) | 0.1374 | 0.1666 | 4 / 6 |
-| **`timed_hybrid`** | **`0.5 / 0.0`** (Zero Reb.) | 92 | **92.7%** | +157.94 | **+141.49** | 22.9 | +21.99 | **0.721** | **+3.07** (0.0013) | 0.0015 | **0.0069 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`0.5 / -0.2`** (VIP9 Reb.) | 92 | **92.7%** | +157.94 | **+147.17** | 22.3 | **+22.74** | **0.764** | **+3.17** (0.0009) | 0.0015 | **0.0069 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`1.0 / 0.0`** (Zero Reb.) | 92 | **92.7%** | +157.94 | **+125.03** | 24.5 | +19.66 | 0.582 | **+2.75** (0.0033) | 0.0030 | **0.0107 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`1.0 / -0.2`** (VIP9 Reb.) | 92 | **92.7%** | +157.94 | **+130.72** | 24.0 | +20.45 | 0.629 | **+2.86** (0.0024) | 0.0015 | **0.0097 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`1.7 / 0.0`** (VIP9 Tak.) | 92 | **92.7%** | +157.94 | **+102.00** | 26.9 | +16.24 | 0.385 | **+2.28** (0.0121) | 0.0120 | **0.0215 ✓** | 5 / 6 |
-| **`timed_hybrid`** | **`2.0 / 0.0`** (Full Tak.) | 92 | **92.7%** | +157.94 | **+92.12** | 27.9 | +14.72 | 0.310 | **+2.07** (0.0203) | 0.0190 | **0.0295 ✓** | 5 / 6 |
-| **`timed_hybrid`** | **`2.0 / -0.2`** (Full+Reb.) | 92 | **92.7%** | +157.94 | **+97.81** | 27.3 | +15.57 | 0.351 | **+2.19** (0.0152) | 0.0155 | **0.0243 ✓** | 5 / 6 |
+| `hysteresis_taker` | `0.5 / 0.0` (2c RT) | 89 | 0.0% | +164.05 | **+134.39** | 19.3 | +20.31 | 0.609 | **+2.58** (0.0054) | 0.0095 | **0.0110 ✓** | 5 / 6 |
+| `hysteresis_taker` | `1.0 / 0.0` (2c RT) | 89 | 0.0% | +164.05 | **+104.72** | 20.5 | +16.05 | 0.383 | **+2.06** (0.0205) | 0.0220 | **0.0273 ✓** | 5 / 6 |
+| `hysteresis_taker` | `2.0 / 0.0` (2c RT) | 89 | 0.0% | +164.05 | +45.39 | 26.8 | +7.00 | 0.076 | +0.92 (0.1806) | 0.1779 | 0.1806 | 4 / 6 |
+| `timed_taker` | `0.5 / 0.0` (2c RT) | 77 | 0.0% | +160.26 | **+134.60** | 19.7 | +23.05 | 0.768 | **+3.23** (0.0008) | 0.0015 | **0.0051 ✓** | 6 / 6 |
+| `timed_taker` | `1.0 / 0.0` (2c RT) | 77 | 0.0% | +160.26 | **+108.94** | 22.7 | +19.04 | 0.542 | **+2.69** (0.0040) | 0.0040 | **0.0107 ✓** | 6 / 6 |
+| `timed_taker` | `2.0 / 0.0` (2c RT) | 77 | 0.0% | +160.26 | +57.61 | 29.2 | +10.24 | 0.149 | +1.46 (0.0738) | 0.0680 | 0.0843 | 5 / 6 |
+| `timed_hybrid` | `0.5 / 0.0` (Zero Reb.) | 77 | 93.9% | +153.10 | **+139.48** | 21.9 | +23.00 | 0.758 | **+3.16** (0.0010) | 0.0015 | **0.0051 ✓** | 6 / 6 |
+| `timed_hybrid` | `0.5 / -0.2` (VIP9 Reb.) | 77 | 93.9% | +153.10 | **+144.30** | 21.4 | +23.67 | 0.791 | **+3.25** (0.0007) | 0.0010 | **0.0051 ✓** | 6 / 6 |
+| `timed_hybrid` | `1.0 / 0.0` (Zero Reb.) | 77 | 93.9% | +153.10 | **+125.86** | 23.6 | +20.93 | 0.646 | **+2.88** (0.0023) | 0.0025 | **0.0072 ✓** | 6 / 6 |
+| `timed_hybrid` | `1.0 / -0.2` (VIP9 Reb.) | 77 | 93.9% | +153.10 | **+130.67** | 23.1 | +21.62 | 0.684 | **+2.98** (0.0017) | 0.0020 | **0.0068 ✓** | 6 / 6 |
+| `timed_hybrid` | `1.7 / 0.0` (VIP9 Tak.) | 77 | 93.9% | +153.10 | **+106.79** | 25.9 | +17.90 | 0.479 | **+2.47** (0.0073) | 0.0060 | **0.0129 ✓** | 6 / 6 |
+| `timed_hybrid` | `2.0 / 0.0` (Full Tak.) | 77 | 93.9% | +153.10 | **+98.62** | 26.9 | +16.56 | 0.409 | **+2.29** (0.0117) | 0.0100 | **0.0171 ✓** | 5 / 6 |
+| `timed_hybrid` | `2.0 / -0.2` (Full+Reb.) | 77 | 93.9% | +153.10 | **+103.43** | 26.4 | +17.30 | 0.447 | **+2.39** (0.0090) | 0.0070 | **0.0144 ✓** | 6 / 6 |
 
-- **Per-regime untouched holdout consistency (`timed_hybrid`, zero maker rebate):**
-  - **Volatile March 2024 (`dev_thr = 4.5 bps`, `55` trades, `94.6%` passive exits):** **`+77.08 bps`** (`HAC t = +2.01`, `p = 0.0242`; `BTC +6.5`, `ETH +34.5`, `SOL +190.2`) at `1.0 bps` taker and **`+57.75 bps`** (`t = +1.49`; `BTC +5.5`, `ETH +29.5`, `SOL +138.2`) at `2.0 bps` taker.
-  - **Calm August 2023 (`dev_thr = 3.0 bps`, `37` trades, `89.9%` passive exits):** **`+47.95 bps`** (`HAC t = +1.89`, `p = 0.0315`; `BTC 0` trades, `ETH +12.2`, `SOL +131.7`) at `1.0 bps` taker and **`+34.38 bps`** (`t = +1.50`; `ETH +11.2`, `SOL +92.0`) at `2.0 bps` taker.
-- **Honest scope & sample-power caveats:** Every active asset-regime cell (`5/5`) is net positive at all fee tiers up to `2.0 bps`, and **12/16 pooled positive-fee cells** survive BH-FDR (`8/8` for `timed_hybrid`). However, activity concentrates heavily in higher-dislocation `SOLUSDT` (`85/92` holdout trades vs `6` ETH and `1` BTC, since BTC's Spot-Perp basis rarely exceeds `3.0–4.5 bps`), and on 3-day single-regime slices (`72` hours each) statistical power is bounded (`0/32` per-regime BH-FDR vs `12/16` pooled 6-day BH-FDR; pooled `DSR = 0.310–0.764` under `M = 60` trials). Scaling this architecture into a live multi-week portfolio naturally expands across mid-cap perpetuals where leverage dislocations occur more frequently.
+- **Per-regime holdouts (`timed_hybrid`, zero maker rebate):**
+  - Volatile March 2024: `dev_thr = 4.5 bps`, `55` trades: **`+80.46 bps`** (`HAC t = +2.10`; `BTC +6.5`, `ETH +34.5`, `SOL +200.4`) at `1.0 bps` taker and `+61.13 bps` (`t = +1.58`) at `2.0 bps`.
+  - Calm August 2023: `dev_thr = 3.5 bps`, `22` trades: **`+45.39 bps`** (`HAC t = +2.17`; `BTC +0.0`, `ETH +3.3`, `SOL +132.8`) at `1.0 bps` taker and `+37.48 bps` (`t = +1.97`) at `2.0 bps`.
+- **Sample power:** `70/77` trades are on `SOLUSDT`, `18/32` single-regime cells survive BH-FDR, and the pooled deflated Sharpe ratio of `timed_hybrid` is at most `0.79`. Section 7.3 shows that six days were too few.
 
 ### 7.2 Passive MM Queue-Priority vs. Maker-Rebate Profitability Boundary (`L = 25 ms`, Holdout)
 
@@ -316,7 +318,30 @@ To quantify the exact desk economics required for continuous two-sided passive m
 | **Volatile (Mar 24)** | `ETHUSDT` | -0.484 bps (-0.284 / -0.084) | -0.809 bps (-0.609 / -0.409) | -0.880 bps (-0.680 / -0.480) | -0.937 bps (-0.737 / -0.537) |
 | **Volatile (Mar 24)** | `SOLUSDT` | -0.775 bps (-0.575 / -0.375) | -0.862 bps (-0.662 / -0.462) | -0.891 bps (-0.691 / -0.491) | -0.915 bps (-0.715 / -0.515) |
 
-This closes the economic loop cleanly across the two execution paradigms: **continuous touch passive MM** turns net-positive on liquid low-adverse-selection majors (`BTCUSDT`, calm `ETHUSDT`) once colocated queue priority (`q -> 0`) or DMM maker rebates (`-0.35 to -0.40 bps`) are available, whereas higher-volatility alts (`SOLUSDT`) suffer `~0.8–0.9 bps` passive pick-off and are instead monetized profitably through **Study F's event-selective dislocation + FIFO passive-unwind strategy**.
+This closes the economic loop cleanly across the two execution paradigms: **continuous touch passive MM** turns net-positive on liquid low-adverse-selection majors (`BTCUSDT`, calm `ETHUSDT`) once colocated queue priority (`q -> 0`) or DMM maker rebates (`-0.35 to -0.40 bps`) are available, whereas higher-volatility alts (`SOLUSDT`) suffer `~0.8–0.9 bps` passive pick-off.
+
+### 7.3 Replication on 292 Unused Days
+
+![Study F replication: cumulative net PnL on 292 unused days](figures/study_f_replication.png)
+
+`scripts/replicate_study_f.py` rolls the Study F protocol through the whole Binance `bookTicker` archive: 7 development days, then 3 holdout days, in steps of 3 days (`104` windows). Models, purging, threshold selection, latency, queue and fees are those of section 7.1. The primary cell and test were written down before any new day was evaluated: `timed_hybrid` at `1.0 / 0.0 bps`, one-sided HAC `p < 0.05` on hourly net PnL. The 20 published days are left out of the sample.
+
+| Mode | Taker / Maker Fee (bps) | Trades | Net (bps) | Net per Trade (bps) | HAC `t` | One-sided `p` | Pos. Days |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `hysteresis_taker` | `0.5 / 0.0` | 18,627 | -375 | -0.06 | -0.16 | 0.564 | 176 / 292 |
+| `hysteresis_taker` | `1.0 / 0.0` | 18,627 | -6,584 | -1.06 | -2.38 | 0.991 | 157 / 292 |
+| `timed_taker` | `0.5 / 0.0` | 16,526 | +1,645 | +0.30 | +0.78 | 0.216 | 179 / 292 |
+| `timed_taker` | `1.0 / 0.0` | 16,526 | -3,864 | -0.70 | -1.61 | 0.946 | 162 / 292 |
+| `timed_hybrid` | `0.5 / 0.0` | 16,145 | +90 | +0.02 | +0.04 | 0.484 | 175 / 292 |
+| `timed_hybrid` | `1.0 / 0.0` | 16,145 | -2,774 | -0.52 | -1.16 | 0.877 | 160 / 292 |
+| `timed_hybrid` | `1.7 / 0.0` | 16,145 | -6,783 | -1.26 | -2.58 | 0.995 | 151 / 292 |
+| `timed_hybrid` | `2.0 / 0.0` | 16,145 | -8,502 | -1.58 | -3.11 | 0.999 | 148 / 292 |
+
+- **Result:** the primary test fails, and `0/16` cells pass BH-FDR. 3 of 16 cells have a positive net return, the best with `HAC t = +0.78`.
+- **Gross edge:** without fees the primary cell would earn about `0.55 bps` per trade, less than the `1.06 bps` it pays. Net returns by symbol are BTC +985, ETH -1,117, SOL -8,189 bps on 2,093 BTC, 2,075 ETH, 11,977 SOL trades.
+- **One crash is a large part of the loss:** `2023-06-10` alone costs `-2,174 bps`. The other `291` days sum to `-600 bps` (daily `t = -0.35`), so there is no significant edge without that day either.
+- **By month (primary cell, bps):** `2023-05 -28`, `2023-06 -3,193`, `2023-07 +177`, `2023-08 -909`, `2023-09 -78`, `2023-10 +193`, `2023-11 +115`, `2023-12 -66`, `2024-01 +125`, `2024-02 +654`, `2024-03 +238`.
+- **Entry size:** entries assume the full `$10,000` clip fills at the displayed touch. On `2024-03-28` the median SOL ask holds about `$7,700`, so real entries would do worse.
 
 ---
 
@@ -341,9 +366,10 @@ Depth scaling (`25,000` events/depth): `depth = 5` (`11.63M/s`, `86.0 ns/ev`, **
 ## 9. Limitations & Reproducibility
 
 1. **L1-only historical depth on Binance Vision:** Studies B, B2, E, and F's passive FIFO unwind use Binance Vision L1 `bookTicker` + `aggTrades` queues (top-of-book FIFO depth), whereas Study D establishes multi-level `L2..L10` predictive lift on Bybit 500-level L2 archives. Combining full 500-level L2 queue-position tracking with multi-asset passive MM and dislocation unwinds is a natural next production step.
-2. **Sample length & symbol concentration in Study F:** While Study F clears BH-FDR on `12/16` pooled 6-day positive-fee cells (`8/8` for `timed_hybrid`) and is positive on `5/5` active symbol-regime holdouts, `85/92` holdout trades occur on higher-volatility `SOLUSDT`, and single-regime 3-day windows (`72h`) remain statistically power-limited. Multi-month live validation across a broader mid-cap perpetual universe is required before live capital deployment.
+2. **Study F does not replicate:** the published 6-day holdout clears BH-FDR on `13/16` cells, and the same protocol fails on the `292` other archived days (section 7.3). Studies A to E still rest on 6 or fewer holdout days and have not been replicated in this way.
 3. **Sub-millisecond colocation vs `50ms` Python event-alpha cadence:** Study B2 and the Queue-Rebate Frontier show that while event-driven alpha and queue-preserving hysteresis materially reduce cancel-flight pick-off, continuous touch MM on `$0.10`-tick BTC requires either colocated front-of-queue priority (`q = 0.00`, BE `-0.006` to `-0.165 bps`) or DMM-tier maker rebates (`-0.34` to `-0.55 bps`).
 4. **Revision of 2026-12-24:** Results were regenerated from the same archives after three replay corrections: traded volume no longer also counts as queue cancellation in Study F's unwind, repriced fees are booked in the hours where they accrue, and queue position is taken from the first of several quotes sharing a millisecond. Studies A, C and D and calm-regime Study E are unchanged. Study B now selects a lower BTC cancel threshold in March 2024 (`0.2503` instead of `0.3754`), which Study E inherits. Of `494` HAC tests in the summary, one changed sign: in March 2024 BTC market making, adding Spot features to the alpha now underperforms the perp-only alpha (`t = -2.76`, previously `+2.95`). No BH-FDR decision in Study F changed. The `81` Study B hourly Sharpe values at non-zero maker fees (`holdout_fee_sweep`) were then corrected, because each fee change had been spread evenly over the hours instead of booked with the fills. Only Study B was rerun in full for this correction, under a configuration file that now states the calibration values already in use; Studies B2 and E were compared between old and new code on a few hours of real ticks, and the other studies were not rerun.
+5. **Study F corrections:** the Study F numbers were regenerated from the same archives after four further fixes. A missing Spot price is no longer read as a basis of zero, the passive unwind no longer counts the trades of its arrival millisecond twice, open positions are marked at every hour, and half-lives are counted in seconds instead of rows. The published primary cell moves from `+125.03` to `+125.86 bps` and the trade count from `92` to `77`. Other studies are unchanged.
 
 ```bash
 # 1. Full verification gate (C++17 build, repo hygiene, ruff, strict mypy, 0-skip pytest)
