@@ -412,3 +412,160 @@ def test_repriced_hourly_series_matches_direct_simulation(mode: str) -> None:
     for repriced in (once, twice):
         assert repriced.hourly_pnl_bps == pytest.approx(direct.hourly_pnl_bps, abs=1e-9)
         assert repriced.hourly_hac.t_stat == pytest.approx(direct.hourly_hac.t_stat, abs=1e-9)
+
+
+def _round_trip(p60_sign: int, touch_qty: float, **config: object):
+    """One forecast-driven round trip at 100.00/100.01 with ``touch_qty`` displayed on both sides."""
+    n = 60
+    ts = 1_711_000_800_000 + np.arange(n, dtype=np.int64) * 1_000
+    size = np.full(n, touch_qty)
+    quotes = QuoteTickStream(ts, np.full(n, 100.0), np.full(n, 100.01), size, size)
+    trades = TradeTickStream(ts, np.full(n, 100.0), np.full(n, 1.0), np.zeros(n, dtype=np.bool_))
+    p60 = np.full(n, -1.0 * p60_sign)
+    p60[5:20] = 9.0 * p60_sign
+    return simulate_dislocation_strategy(
+        symbol="X", session_dates=["2024-03-21"] * n, decision_time_ms=ts, p1_bps=np.sign(p60), p60_bps=p60,
+        exec_quotes=extract_executable_quotes_at_latency(ts, quotes, latency_ms=25),
+        config=DislocationConfig(**{"mode": "timed_taker", "lot_size": 0.5, **config}),  # type: ignore[arg-type]
+        raw_ticks_by_day={"2024-03-21": (quotes, trades)}, bootstrap_n_boot=20,
+    )
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("mode", ["timed_taker", "timed_hybrid"])
+def test_entry_size_can_be_capped_at_a_share_of_the_displayed_touch(mode: str, side: int) -> None:
+    whole_order = 99.5 if side == 1 else 100.0
+    # By default the whole order fills at the best quote, however little is displayed there.
+    assert _round_trip(side, 0.0, mode=mode).trades[0].quantity == whole_order
+
+    capped = _round_trip(side, 41.7, mode=mode, max_entry_touch_fraction=0.5)
+    trade = capped.trades[0]
+    assert trade.side == side
+    assert trade.quantity == 20.5  # 20.85 displayed, rounded down to whole 0.5 lots
+    assert trade.entry_notional == pytest.approx(20.5 * trade.entry_price)
+    assert trade.passive_filled_qty + trade.taker_filled_qty == pytest.approx(20.5)
+
+    # Less than one lot within the cap: no fill at all, not a rounded-up lot.
+    assert _round_trip(side, 0.9, mode=mode, max_entry_touch_fraction=0.5).n_trades == 0
+    assert _round_trip(side, 0.0, mode=mode, max_entry_touch_fraction=1.0).n_trades == 0
+    # A deep touch leaves the result exactly as it is without the cap.
+    assert _round_trip(side, 1e6, mode=mode, max_entry_touch_fraction=0.5) == _round_trip(side, 1e6, mode=mode)
+
+
+@pytest.mark.parametrize("fraction", [0.0, -0.1, 1.5, float("nan")])
+def test_entry_touch_fraction_must_be_a_positive_share(fraction: float) -> None:
+    with pytest.raises(ValueError, match="max_entry_touch_fraction"):
+        DislocationConfig(max_entry_touch_fraction=fraction)
+
+
+@pytest.mark.parametrize("side_to_close", [1, -1])
+def test_unwind_ignores_trades_already_in_the_arrival_quote(side_to_close: int) -> None:
+    """The quote at arrival shows 6 left after 4 traded in that millisecond, so all 6 are still ahead."""
+    touch = np.array([10.0, 6.0, 6.0])
+    deep = np.full(3, 50.0)
+    quotes = QuoteTickStream(
+        ts_ms=np.array([0, 1_025, 3_000]),
+        bid=np.full(3, 99.0),
+        ask=np.full(3, 100.0),
+        bid_qty=deep if side_to_close == 1 else touch,
+        ask_qty=touch if side_to_close == 1 else deep,
+    )
+    price = 100.0 if side_to_close == 1 else 99.0
+
+    def _filled(arrival_ms: int) -> float:
+        trades = TradeTickStream(
+            np.array([1_025, 2_000]), np.full(2, price), np.array([4.0, 6.0]), np.full(2, side_to_close == -1)
+        )
+        return execute_fifo_passive_unwind(
+            quotes, trades, start_ts_ms=arrival_ms, max_end_ts_ms=2_500, side_to_close=side_to_close, quantity=2.0,
+            order_latency_ms=0,
+        ).passive_filled_qty
+
+    assert _filled(1_025) == 0.0
+    # An order already resting a millisecond earlier joins behind 10, and the same two trades clear exactly those.
+    assert _filled(1_024) == 0.0
+    # Without a quote at arrival, a trade in that millisecond is new information and does count.
+    quotes = QuoteTickStream(quotes.ts_ms[::2], quotes.bid[::2], quotes.ask[::2], deep[:2], deep[:2] * 0.0 + 6.0)
+    if side_to_close == -1:
+        quotes = QuoteTickStream(quotes.ts_ms, quotes.bid, quotes.ask, quotes.ask_qty, quotes.bid_qty)
+    assert _filled(1_025) == pytest.approx(2.0)
+
+
+def test_open_position_keeps_its_mark_when_no_quote_is_fresh_at_the_hour() -> None:
+    n = 7_200
+    ts = 1_704_067_200_000 + np.arange(n, dtype=np.int64) * 1_000
+    bid = np.where(np.arange(n) < 1_000, 100.0, 101.0)
+    p60 = np.where(np.arange(n) < 5_000, 1.0, -1.0)
+    p60[900] = 9.0
+
+    def _run(quoted: np.ndarray):
+        size = np.full(int(quoted.sum()), 5.0)
+        quotes = QuoteTickStream(ts[quoted], bid[quoted], bid[quoted] + 0.01, size, size)
+        return simulate_dislocation_strategy(
+            symbol="X", session_dates=["2024-01-01"] * n, decision_time_ms=ts, p1_bps=np.sign(p60), p60_bps=p60,
+            exec_quotes=extract_executable_quotes_at_latency(ts, quotes, latency_ms=25),
+            config=DislocationConfig(mode="timed_taker", max_hold_s=100_000), bootstrap_n_boot=20,
+        )
+
+    complete = _run(np.ones(n, dtype=np.bool_))
+    outage = _run((np.arange(n) < 3_590) | (np.arange(n) > 3_602))
+    assert complete.hourly_pnl_bps[0] > 90.0
+    assert outage.hourly_pnl_bps == complete.hourly_pnl_bps
+    assert outage.hourly_taker_exposure_bps == complete.hourly_taker_exposure_bps
+
+
+def test_missing_spot_price_is_not_read_as_a_zero_basis() -> None:
+    """The spot feed drops out only after training, while the basis usually sits at -6 bps."""
+    rng = np.random.default_rng(3)
+    n, n_train = 4_000, 3_000
+    basis = -6.0 + rng.normal(0.0, 1.0, size=n)
+    missing = (np.arange(n) >= n_train) & (np.arange(n) % 4 == 0)
+    frame = _synthetic_feature_df(n).with_columns(pl.Series("spot_perp_basis_bps", np.where(missing, np.nan, basis)))
+    target = -1.5 * (basis + 6.0)
+
+    x_fast, x_slow = build_dislocation_feature_matrices(frame)
+    model = fit_dual_horizon_model(
+        x_fast[:n_train], target[:n_train], x_slow[:n_train], target[:n_train], slow_ridge_alpha=1.0
+    )
+    p1, p60 = model.predict(x_fast[n_train:], x_slow[n_train:])
+    unknown = missing[n_train:]
+    assert np.all(np.isfinite(p1)) and np.all(np.isfinite(p60))
+    # Read as zero, the basis would look 6 standard deviations rich and forecast a fall of several bps.
+    assert float(np.max(np.abs(p60[unknown]))) < 0.5
+    assert float(np.corrcoef(p60[~unknown], target[n_train:][~unknown])[0, 1]) > 0.99
+
+
+@pytest.mark.parametrize("grid_ms", [250, 1_000, 5_000])
+def test_basis_half_life_is_in_seconds_on_any_decision_grid(grid_ms: int) -> None:
+    n = 1_200_000 // grid_ms
+    elapsed_ms = np.arange(n, dtype=np.int64) * grid_ms
+    frame = _synthetic_feature_df(n).with_columns(
+        pl.Series("decision_time_ms", elapsed_ms),
+        pl.Series("spot_perp_basis_bps", np.where(elapsed_ms >= 600_000, 10.0, 0.0)),
+    )
+    _, x_slow = build_dislocation_feature_matrices(frame, basis_fast_halflife_s=300.0)
+    one_half_life_later = x_slow[900_000 // grid_ms, DISLOCATION_FEATURE_COLS.index("basis_dev_5m")]
+    assert one_half_life_later == pytest.approx(5.0, abs=1e-6)
+
+
+def test_idle_hours_are_still_booked_and_late_signals_still_trade() -> None:
+    n = 4 * 3_600
+    ts = 1_704_067_200_000 + np.arange(n, dtype=np.int64) * 1_000
+    size = np.full(n, 5.0)
+    quotes = QuoteTickStream(ts, np.full(n, 100.0), np.full(n, 100.01), size, size)
+    p60 = np.zeros(n)
+    p60[2 * 3_600 + 10] = 9.0
+
+    def _run(forecast: np.ndarray):
+        return simulate_dislocation_strategy(
+            symbol="X", session_dates=["2024-01-01"] * n, decision_time_ms=ts, p1_bps=forecast, p60_bps=forecast,
+            exec_quotes=extract_executable_quotes_at_latency(ts, quotes, latency_ms=25),
+            config=DislocationConfig(mode="timed_taker"), bootstrap_n_boot=20,
+        )
+
+    first_hour = int(ts[0] // 3_600_000)
+    idle, active = _run(np.zeros(n)), _run(p60)
+    assert idle.hourly_epochs == active.hourly_epochs == tuple(range(first_hour, first_hour + 4))
+    assert idle.hourly_pnl_bps == (0.0, 0.0, 0.0, 0.0)
+    assert [trade.entry_decision_ms for trade in active.trades] == [int(ts[2 * 3_600 + 10])]
+    assert [pnl != 0.0 for pnl in active.hourly_pnl_bps] == [False, False, True, False]

@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import io
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 import numpy as np
 import polars as pl
 from numpy.typing import NDArray
 
 from lob_forge.label_math import exact_label_array
+
+CSV_BLOCK_BYTES = 1 << 27
 
 BOOK_TICKER_COLUMNS: tuple[str, ...] = (
     "update_id",
@@ -217,6 +219,33 @@ def _open_csv_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _iter_csv_blocks(path: Path) -> Iterator[bytes]:
+    """Yield a CSV in blocks that end on a line break. A busy bookTicker day is 3 GB of text."""
+    if path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(path) as zf:
+            csv_names = [name for name in zf.namelist() if name.lower().endswith(".csv")]
+            if not csv_names:
+                raise ValueError(f"No CSV member found inside ZIP archive: {path}")
+            with zf.open(csv_names[0]) as handle:
+                yield from _split_on_lines(handle)
+    else:
+        with path.open("rb") as handle:
+            yield from _split_on_lines(handle)
+
+
+def _split_on_lines(handle: IO[bytes]) -> Iterator[bytes]:
+    tail = b""
+    while block := handle.read(CSV_BLOCK_BYTES):
+        cut = block.rfind(b"\n") + 1
+        if cut:
+            yield tail + block[:cut]
+            tail = block[cut:]
+        else:
+            tail += block
+    if tail:
+        yield tail
+
+
 def _detect_header(raw_bytes: bytes) -> tuple[bool, list[str]]:
     first_nl = raw_bytes.find(b"\n")
     first_line = raw_bytes if first_nl == -1 else raw_bytes[:first_nl]
@@ -261,51 +290,43 @@ def read_book_ticker(
     if source.suffix.lower() == ".parquet":
         frame = pl.read_parquet(source)
     else:
-        raw_bytes = _open_csv_bytes(source)
-        if not raw_bytes.strip():
+        overrides = {
+            "update_id": pl.Int64,
+            "best_bid_price": pl.Float64,
+            "best_bid_qty": pl.Float64,
+            "best_ask_price": pl.Float64,
+            "best_ask_qty": pl.Float64,
+            "bid": pl.Float64,
+            "ask": pl.Float64,
+            "bid_qty": pl.Float64,
+            "ask_qty": pl.Float64,
+            "transaction_time": pl.Int64,
+            "event_time": pl.Int64,
+            "ts_ms": pl.Int64,
+        }
+        parts: list[pl.DataFrame] = []
+        for block in _iter_csv_blocks(source):
+            if block.isspace():
+                continue
+            if not parts:
+                has_header, first_cells = _detect_header(block)
+                if has_header:
+                    parts.append(
+                        pl.read_csv(block, has_header=True, schema_overrides=overrides, infer_schema_length=1000)
+                    )
+                    continue
+                if len(first_cells) != len(BOOK_TICKER_COLUMNS):
+                    raise ValueError(
+                        f"Headerless bookTicker CSV expected {len(BOOK_TICKER_COLUMNS)} columns, got {len(first_cells)}"
+                    )
+            schema = parts[0].schema if parts else {name: overrides[name] for name in BOOK_TICKER_COLUMNS}
+            parts.append(pl.read_csv(block, has_header=False, schema=schema))
+        if not parts:
             empty_i = np.empty(0, dtype=np.int64)
             empty_f = np.empty(0, dtype=np.float64)
             return QuoteTickStream(empty_i, empty_f, empty_f, empty_f, empty_f, empty_i)
-        has_header, first_cells = _detect_header(raw_bytes)
-        if has_header:
-            frame = pl.read_csv(
-                io.BytesIO(raw_bytes),
-                has_header=True,
-                schema_overrides={
-                    "update_id": pl.Int64,
-                    "best_bid_price": pl.Float64,
-                    "best_bid_qty": pl.Float64,
-                    "best_ask_price": pl.Float64,
-                    "best_ask_qty": pl.Float64,
-                    "bid": pl.Float64,
-                    "ask": pl.Float64,
-                    "bid_qty": pl.Float64,
-                    "ask_qty": pl.Float64,
-                    "transaction_time": pl.Int64,
-                    "event_time": pl.Int64,
-                    "ts_ms": pl.Int64,
-                },
-                infer_schema_length=1000,
-            )
-        else:
-            if len(first_cells) != len(BOOK_TICKER_COLUMNS):
-                raise ValueError(
-                    f"Headerless bookTicker CSV expected {len(BOOK_TICKER_COLUMNS)} columns, got {len(first_cells)}"
-                )
-            frame = pl.read_csv(
-                io.BytesIO(raw_bytes),
-                has_header=False,
-                new_columns=list(BOOK_TICKER_COLUMNS),
-                schema_overrides={
-                    "update_id": pl.Int64,
-                    "best_bid_price": pl.Float64,
-                    "best_bid_qty": pl.Float64,
-                    "best_ask_price": pl.Float64,
-                    "best_ask_qty": pl.Float64,
-                    "transaction_time": pl.Int64,
-                    "event_time": pl.Int64,
-                },
-            )
+        frame = pl.concat(parts)
+        del parts
 
     cols = set(frame.columns)
     ts_name = timestamp_col if timestamp_col in cols else (

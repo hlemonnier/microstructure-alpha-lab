@@ -35,8 +35,10 @@ def test_write_normalized_l2_csv(tmp_path: Path) -> None:
 
     write_normalized_l2_csv(rows, path)
 
-    assert "exchange_timestamp" in path.read_text()
-    assert "BTC-USDT" in path.read_text()
+    assert path.read_text().splitlines() == [
+        "event_type,exchange_timestamp,local_timestamp,side,price,size,sequence,update_id,venue,symbol",
+        "snapshot,1700000000000,1700000000001,bid,100.0,2.0,1,10,okx,BTC-USDT",
+    ]
 
 
 def test_parquet_writer_is_dependency_gated(tmp_path: Path) -> None:

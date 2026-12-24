@@ -3,12 +3,18 @@ from __future__ import annotations
 import csv
 import json
 import math
+import random
+import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from lob_forge.cpp_book import (
+    EVENT_HEADER_DTYPE,
+    EVENT_METRICS_DTYPE,
+    LEVEL_TICKS_DTYPE,
     CppOrderBook,
     benchmark_l2_replay,
     find_library_path,
@@ -17,6 +23,7 @@ from lob_forge.cpp_book import (
 )
 from lob_forge.data_sources import NormalizedL2Row
 from lob_forge.l2_replay import (
+    INT64_MAX,
     AtomicOrderBookReplayer,
     L2ErrorCode,
     L2EventType,
@@ -491,3 +498,148 @@ def test_cpp_cli_rejects_mixed_instruments(tmp_path: Path) -> None:
     proc = subprocess.run([str(REPO_ROOT / "build" / "l2_replay"), str(path)], capture_output=True, text=True)
     assert proc.returncode != 0
     assert "mixed venue/symbol" in proc.stderr
+
+
+def test_cpp_cli_prints_prices_without_merging_adjacent_ticks(tmp_path: Path) -> None:
+    path = tmp_path / "fine_ticks.csv"
+    path.write_text(
+        "event_type,exchange_timestamp,local_timestamp,side,price,size,sequence,update_id,venue,symbol\n"
+        "snapshot,1,2,bid,65432.12345678,1,1,1,bybit,BTCUSDT\n"
+        "snapshot,1,2,ask,65432.12345679,1,1,1,bybit,BTCUSDT\n"
+    )
+    proc = subprocess.run([str(REPO_ROOT / "build" / "l2_replay"), str(path)], capture_output=True, text=True)
+    cells = proc.stdout.strip().splitlines()[-1].split(",")
+    assert cells[9:11] == ["65432.12345678", "65432.12345679"]
+
+
+def _csr(
+    events: list[tuple[int, int, list[tuple[int, int, int]]]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build CSR arrays from `(event_type, sequence, levels)` tuples."""
+    headers = np.zeros(len(events), dtype=EVENT_HEADER_DTYPE)
+    headers["event_type"] = [event[0] for event in events]
+    headers["exchange_timestamp"] = range(len(events))
+    headers["local_timestamp"] = -1
+    headers["sequence"] = headers["update_id"] = [event[1] for event in events]
+    offsets = np.cumsum([0] + [len(event[2]) for event in events]).astype(np.uintp)
+    levels = np.zeros(int(offsets[-1]), dtype=LEVEL_TICKS_DTYPE)
+    rows = [level for event in events for level in event[2]]
+    for column, name in enumerate(("side", "price_ticks", "size_ticks")):
+        levels[name] = [row[column] for row in rows]
+    return headers, offsets, levels
+
+
+@pytest.mark.parametrize("best_first", [True, False])
+def test_random_multi_level_events_match_python_bit_for_bit(best_first: bool) -> None:
+    """Events around the 16-level limit, on shallow and deep books, with deletes, crosses, duplicates and gaps."""
+    rng = random.Random(20240325)
+    seen_errors: set[int] = set()
+    for width in (40, 400, 2000):
+        events: list[tuple[int, int, list[tuple[int, int, int]]]] = []
+        sequence = INT64_MAX - 400
+        for index in range(150):
+            snapshot = index % 10 == 0
+            count = width if snapshot else rng.choice([1, 16, 17, 40])
+            nearest = -3 if not snapshot and rng.random() < 0.1 else 1
+            drawn: dict[tuple[int, int], int] = {}
+            for _ in range(count):
+                side = rng.randint(0, 1)
+                depth = rng.randint(nearest, width)
+                size = 0 if rng.random() < 0.3 else rng.randint(1, 10**17)
+                drawn[(side, 10_000 - depth if side == 0 else 10_000 + depth)] = size
+            levels = [(side, price, size) for (side, price), size in drawn.items()]
+            if best_first:
+                levels.sort(key=lambda level: (level[0], -level[1] if level[0] == 0 else level[1]))
+            if rng.random() < 0.02:
+                levels.append(levels[-1])
+            sequence += 3 if rng.random() < 0.02 else 1
+            events.append((0 if snapshot else 1, sequence, levels))
+        headers, offsets, levels_arr = _csr(events)
+        with _make_book("cpp", ofi_levels=10) as cpp, _make_book("python", ofi_levels=10) as python:
+            _, cpp_metrics = cpp.apply_stream_ticks_array(headers, offsets, levels_arr)
+            _, python_metrics = python.apply_stream_ticks_array(headers, offsets, levels_arr)
+            for name in EVENT_METRICS_DTYPE.names or ():
+                np.testing.assert_array_equal(cpp_metrics[name], python_metrics[name], err_msg=name)
+            assert cpp.snapshot(depth=5_000) == python.snapshot(depth=5_000)
+        seen_errors.update(int(code) for code in cpp_metrics["error_code"])
+    assert {
+        int(L2ErrorCode.OK),
+        int(L2ErrorCode.CROSSED_BOOK),
+        int(L2ErrorCode.DUPLICATE_LEVEL_IN_EVENT),
+        int(L2ErrorCode.SEQUENCE_GAP),
+    } <= seen_errors
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_malformed_stream_offsets_reject_the_event(backend: str) -> None:
+    headers, offsets, levels = _csr([(0, 1, [(0, 100, 5), (1, 101, 5)]), (1, 2, [(0, 99, 5)]), (0, 3, [(1, 102, 5)])])
+    offsets[2] = 2**63
+    with _make_book(backend) as book:
+        processed, metrics = book.apply_stream_ticks_array(headers, offsets, levels)
+        assert processed == 3
+        assert metrics["error_code"].tolist() == [L2ErrorCode.OK, L2ErrorCode.EMPTY_EVENT, L2ErrorCode.EMPTY_EVENT]
+        assert book.metrics().best_bid_ticks == 100
+
+        read_only = np.zeros(3, dtype=EVENT_METRICS_DTYPE)
+        read_only.flags.writeable = False
+        with pytest.raises(ValueError, match="writeable"):
+            book.apply_stream_ticks_array(headers, offsets, levels, out=read_only)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_integers_beyond_c_field_width_are_rejected_not_wrapped(backend: str) -> None:
+    valid = {"event_type": 0, "exchange_timestamp": 1, "sequence": 1, "levels": [(0, 100, 5)]}
+    cases = [
+        ({"event_type": 256}, L2ErrorCode.INVALID_EVENT_TYPE),
+        ({"exchange_timestamp": 2**64 + 1}, L2ErrorCode.INVALID_TIMESTAMP),
+        ({"sequence": 2**64 + 1}, L2ErrorCode.MISSING_SEQUENCE),
+        ({"levels": [(256, 100, 5)]}, L2ErrorCode.INVALID_SIDE),
+        ({"levels": [(0, 2**64 + 100, 5)]}, L2ErrorCode.INVALID_PRICE),
+        ({"levels": [(0, 100, 2**64 + 5)]}, L2ErrorCode.INVALID_SIZE),
+    ]
+    with _make_book(backend) as book:
+        assert book.apply_event_ticks(**valid).ok
+        for change, expected in cases:
+            assert book.apply_event_ticks(**{**valid, **change}).error_code == expected
+        book.begin_event(event_type=0, exchange_timestamp=1, sequence=1)
+        assert book.add_level_ticks(256, 100, 5) == L2ErrorCode.INVALID_SIDE
+
+
+@pytest.mark.parametrize(
+    "bad_rows, message",
+    [
+        ([{"symbol": "ETHUSDT"}], "mixed venue/symbol"),
+        ([{"venue": None}], "requires venue and symbol"),
+        ([{}, {"exchange_timestamp": 9}], "inconsistent message identity"),
+        ([{"sequence": -1}], "sequence must be a non-negative integer"),
+    ],
+)
+def test_invalid_rows_fail_closed_on_both_engines(bad_rows: list[dict[str, object]], message: str) -> None:
+    def row(**changes: object) -> NormalizedL2Row:
+        fields: dict[str, object] = {
+            "event_type": "delta", "exchange_timestamp": 2, "side": "bid", "price": 99.0, "size": 1.0,
+            "sequence": 2, "update_id": 2, "venue": "bybit", "symbol": "BTCUSDT",
+        }  # fmt: skip
+        return NormalizedL2Row(**{**fields, **changes})  # type: ignore[arg-type]
+
+    snapshot = [row(event_type="snapshot", exchange_timestamp=1, sequence=1, update_id=1)]
+    python = AtomicOrderBookReplayer()
+    with CppOrderBook(allow_fallback=False) as cpp:
+        for book in (python, cpp):
+            book.apply_event(snapshot)
+            with pytest.raises(ValueError, match=message):
+                book.apply_event([row(**changes) for changes in bad_rows])
+            # A later valid delta must wait for a new snapshot.
+            with pytest.raises(ValueError, match="resnapshot"):
+                book.apply_event([row()])
+        assert repr(cpp.metrics()) == repr(python.metrics())
+        assert cpp.events_rejected == python.events_rejected == 2
+
+
+def test_library_path_may_be_a_bare_file_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = find_library_path()
+    assert source is not None
+    shutil.copy(source, tmp_path / "engine_copy.so")
+    monkeypatch.chdir(tmp_path)
+    with CppOrderBook(library_path="engine_copy.so", allow_fallback=False) as book:
+        assert book.backend == "cpp"

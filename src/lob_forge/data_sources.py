@@ -11,7 +11,7 @@ import zipfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
 
@@ -688,6 +688,9 @@ def _parse_timestamp_ms(value: str) -> int | None:
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
-        return int(datetime.fromisoformat(text).timestamp() * 1000)
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)  # Venue exports are UTC, whatever the machine's zone.
+    return int(parsed.timestamp() * 1000)

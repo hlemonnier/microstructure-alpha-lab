@@ -150,6 +150,8 @@ class PurgedWalkForwardCV:
             raise ValueError("timestamps_ms length must match dates")
         if end_arr is not None and end_arr.shape[0] != n:
             raise ValueError("label_end_ms length must match dates")
+        if ts_arr is None and (self.purge_ms > 0 or self.embargo_ms > 0 or end_arr is not None):
+            raise ValueError("timestamps_ms is required to apply purge_ms, embargo_ms or label_end_ms")
 
         unique_dates = sorted({str(d) for d in date_arr})
         n_days = len(unique_dates)
@@ -810,27 +812,26 @@ def simulate_non_overlapping_taker(
     bar_net = np.zeros(n, dtype=np.float64)
     exec_side = np.zeros(n, dtype=np.int8)
 
-    net_long = long_net_edge_bps(long_gross_bps, one_way_cost_bps)
-    net_short = short_net_edge_bps(short_gross_bps, one_way_cost_bps)
-
+    # Only rows with a signal and a known exit can trade; walk those alone.
+    can_trade = ((actions == 1) & np.isfinite(long_gross_bps)) | ((actions == -1) & np.isfinite(short_gross_bps))
+    signal_rows = np.flatnonzero(can_trade)
+    entries = decision_times_ms[signal_rows].tolist()
+    exits = exit_times_ms[signal_rows].tolist()
+    taken: list[int] = []
     next_free_ts = np.iinfo(np.int64).min
-    for i in range(n):
-        side = int(actions[i])
-        if side == 0:
-            continue
-        ts_i = int(decision_times_ms[i])
-        if ts_i < next_free_ts:
-            continue
-        if side == 1 and math.isfinite(float(long_gross_bps[i])):
-            bar_gross[i] = float(long_gross_bps[i])
-            bar_net[i] = float(net_long[i])
-            exec_side[i] = 1
-            next_free_ts = int(exit_times_ms[i])
-        elif side == -1 and math.isfinite(float(short_gross_bps[i])):
-            bar_gross[i] = float(short_gross_bps[i])
-            bar_net[i] = float(net_short[i])
-            exec_side[i] = -1
-            next_free_ts = int(exit_times_ms[i])
+    for i, (entry_ts, exit_ts) in enumerate(zip(entries, exits, strict=True)):
+        if entry_ts >= next_free_ts:
+            taken.append(i)
+            next_free_ts = exit_ts
+
+    rows = signal_rows[taken]
+    is_long = actions[rows] == 1
+    gross_long, gross_short = long_gross_bps[rows], short_gross_bps[rows]
+    bar_gross[rows] = np.where(is_long, gross_long, gross_short)
+    bar_net[rows] = np.where(
+        is_long, long_net_edge_bps(gross_long, one_way_cost_bps), short_net_edge_bps(gross_short, one_way_cost_bps)
+    )
+    exec_side[rows] = np.where(is_long, 1, -1)
     return bar_gross, bar_net, exec_side
 
 
@@ -1182,6 +1183,7 @@ class OnlineRLSAlpha:
         self._fixed_standardizer: FoldStandardizer | None = None
         self._feat_mean: NDArray[np.float64] | None = None
         self._feat_m2: NDArray[np.float64] | None = None
+        self._feat_std: NDArray[np.float64] | None = None  # stds of the current moments, once computed
         self._feat_weight: float = 0.0
         self._feat_count: int = 0
 
@@ -1229,6 +1231,7 @@ class OnlineRLSAlpha:
         self._last_reg_log_lambda = np.zeros(n_features, dtype=np.float64)
         self._feat_mean = np.zeros(n_features, dtype=np.float64)
         self._feat_m2 = np.zeros(n_features, dtype=np.float64)
+        self._feat_std = None
         self._feat_weight = 0.0
         self._feat_count = 0
 
@@ -1264,6 +1267,17 @@ class OnlineRLSAlpha:
             p += p.T
             p *= 0.5
 
+    def _clip_row(self, z: NDArray[np.float64]) -> NDArray[np.float64]:
+        # np.clip costs several times more on one short row.
+        return z if self.clip_z is None else np.minimum(np.maximum(z, -self.clip_z), self.clip_z)
+
+    def _online_stds(self) -> NDArray[np.float64]:
+        if self._feat_std is None:
+            assert self._feat_m2 is not None
+            var = self._feat_m2 / self._feat_weight
+            self._feat_std = np.where(var > 1e-12, np.sqrt(np.maximum(var, 0.0)), 1.0)
+        return self._feat_std
+
     def _transform_one(self, x_row: NDArray[np.float64]) -> NDArray[np.float64]:
         if self.standardize == "none":
             return np.asarray(np.where(np.isfinite(x_row), x_row, 0.0), dtype=np.float64)
@@ -1289,12 +1303,8 @@ class OnlineRLSAlpha:
             if self._feat_count < self.min_std_updates or self._feat_weight <= 0.0:
                 z = filled - self._feat_mean
             else:
-                var = self._feat_m2 / self._feat_weight
-                stds = np.where(var > 1e-12, np.sqrt(np.maximum(var, 0.0)), 1.0)
-                z = (filled - self._feat_mean) / stds
-        if self.clip_z is not None:
-            z = np.clip(z, -self.clip_z, self.clip_z)
-        return np.asarray(z, dtype=np.float64)
+                z = (filled - self._feat_mean) / self._online_stds()
+        return self._clip_row(z)
 
     def _update_online_standardizer(self, x_row: NDArray[np.float64], lam: float) -> NDArray[np.float64]:
         assert self._feat_mean is not None and self._feat_m2 is not None
@@ -1316,16 +1326,11 @@ class OnlineRLSAlpha:
         self._feat_m2 += diff * diff2
         self._feat_weight = w_new
         self._feat_count += 1
+        self._feat_std = None
 
         if self._feat_count < self.min_std_updates:
-            z = clean - self._feat_mean
-        else:
-            var = self._feat_m2 / self._feat_weight
-            stds = np.where(var > 1e-12, np.sqrt(np.maximum(var, 0.0)), 1.0)
-            z = (clean - self._feat_mean) / stds
-        if self.clip_z is not None:
-            z = np.clip(z, -self.clip_z, self.clip_z)
-        return np.asarray(z, dtype=np.float64)
+            return self._clip_row(clean - self._feat_mean)
+        return self._clip_row((clean - self._feat_mean) / self._online_stds())
 
     def warm_start(
         self,

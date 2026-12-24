@@ -11,14 +11,19 @@ from typing import Any
 
 import numpy as np
 import polars as pl
+import pytest
 from numpy.typing import NDArray
 
+from lob_forge import l2_study
 from lob_forge.cpp_book import EVENT_HEADER_DTYPE, LEVEL_TICKS_DTYPE, is_cpp_available
 from lob_forge.l2_replay import L2EventType, L2Side
 from lob_forge.l2_study import (
     ALL_L2_FEATURE_COLS,
     L2StudyConfig,
+    _select_ridge_alpha_purged,
     evaluate_l2_feature_panel,
+    iter_bybit_csr_chunks,
+    iter_tardis_csr_chunks,
     replay_l2_archive,
     replay_l2_chunks_to_features,
     run_real_l2_study,
@@ -675,3 +680,75 @@ def test_tardis_reconnect_snapshot_opens_a_new_segment(tmp_path: Path) -> None:
     # Nothing traded: a return or target other than zero can only come from bridging the outage.
     assert out.features_df["ret_1s_bps"].drop_nans().abs().max() == 0.0
     assert out.features_df["target_mid_ret_bps_1000"].drop_nans().abs().max() == 0.0
+
+
+def _bybit_snapshot_zip(path: Path, bids: list[list[str]], asks: list[list[str]]) -> Path:
+    message = {"type": "snapshot", "ts": 1, "cts": 1, "data": {"s": "X", "b": bids, "a": asks, "u": 1, "seq": 1}}
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("x.data", json.dumps(message))
+    return path
+
+
+def test_bybit_parser_refuses_to_round_ticks(tmp_path: Path) -> None:
+    # At 10,000 ticks per unit a resting 0.00003 would round to zero, which deletes the level.
+    path = _bybit_snapshot_zip(tmp_path / "x.data.zip", [["65000.1", "0.00003"], ["65000.0", "1.5"]], [["65000.2", "0"]])
+    with pytest.raises(ValueError, match="size 3e-05 is not a whole number of ticks at size_scale=10000"):
+        list(iter_bybit_csr_chunks(path))
+
+    ((_, offsets, levels),) = iter_bybit_csr_chunks(path, size_scale=100_000)
+    assert offsets.tolist() == [0, 3]
+    assert levels["side"].tolist() == [int(L2Side.BID), int(L2Side.BID), int(L2Side.ASK)]
+    assert levels["price_ticks"].tolist() == [650_001_000, 650_000_000, 650_002_000]
+    assert levels["size_ticks"].tolist() == [3, 150_000, 0]
+
+
+@pytest.mark.parametrize("pair", [["1.0"], ["1.0", "2", "3"], ["1.0", "nan"], ["1e30", "1"]])
+def test_bybit_parser_rejects_malformed_levels(tmp_path: Path, pair: list[str]) -> None:
+    path = _bybit_snapshot_zip(tmp_path / "x.data.zip", [["0.5", "1"], pair], [["2.0", "1"]])
+    with pytest.raises(ValueError, match="Bybit order-book level|not a whole number of ticks"):
+        list(iter_bybit_csr_chunks(path))
+
+
+def test_tardis_parser_refuses_to_merge_neighbouring_prices(tmp_path: Path) -> None:
+    path = tmp_path / "doge.csv"
+    rows = [("bid", "0.17342", "10"), ("bid", "0.17341", "20"), ("bid", "0.17341", "30"), ("ask", "0.17351", "5")]
+    path.write_text(
+        "timestamp,local_timestamp,is_snapshot,side,price,amount\n"
+        + "".join(f"1711324800000000,1711324800000100,true,{side},{px},{sz}\n" for side, px, sz in rows)
+    )
+    with pytest.raises(ValueError, match="price 0.17342 is not a whole number of ticks at price_scale=10000"):
+        list(iter_tardis_csr_chunks(path))
+
+    ((_, offsets, levels),) = iter_tardis_csr_chunks(path, price_scale=100_000)
+    assert offsets.tolist() == [0, 3]
+    assert levels["price_ticks"].tolist() == [17_342, 17_341, 17_351]
+    assert levels["size_ticks"].tolist() == [100_000, 300_000, 50_000]  # The repeated price keeps its last size.
+
+
+def test_inner_ridge_validation_purges_overlapping_labels_on_short_series(monkeypatch: pytest.MonkeyPatch) -> None:
+    n = 60
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=(n, 2))
+    y = rng.normal(size=n)
+    ts = np.arange(n, dtype=np.int64) * 1_000
+    exits = ts + 5_025
+    fitted: list[int] = []
+
+    class RecordingRidge(l2_study.Ridge):  # type: ignore[misc]
+        def fit(self, x_fit: NDArray[np.float64], y_fit: NDArray[np.float64]) -> Any:
+            fitted.append(len(y_fit))
+            return super().fit(x_fit, y_fit)
+
+    monkeypatch.setattr(l2_study, "Ridge", RecordingRidge)
+    _, n_val = _select_ridge_alpha_purged(
+        x, y, ts, exits, ridge_alphas=(1.0, 10.0), purge_ms=60_000, embargo_ms=60_000
+    )
+    val_start = n - n_val
+    assert n_val == 15
+    assert fitted == [40, 40]
+    assert exits[fitted[0] - 1] < ts[val_start] <= exits[fitted[0]]
+
+    # When every label reaches into validation there is nothing to select on.
+    assert _select_ridge_alpha_purged(
+        x, y, ts, ts + 60_000, ridge_alphas=(1.0, 10.0), purge_ms=60_000, embargo_ms=60_000
+    ) == (1.0, 0)

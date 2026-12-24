@@ -119,6 +119,8 @@ int32_t l2_book_add_level_double(
 );
 int32_t l2_book_commit_event(L2BookHandle *handle, L2EventMetrics *out_metrics);
 void l2_book_abort_event(L2BookHandle *handle);
+/* Fail closed on an event that the caller found invalid before it reached the engine. */
+int32_t l2_book_reject_event(L2BookHandle *handle, int32_t error_code);
 
 int32_t l2_book_apply_event_ticks(
     L2BookHandle *handle,
@@ -210,6 +212,7 @@ public:
     int32_t add_level_double(uint8_t side, double price, double size) noexcept;
     int32_t commit_event(L2EventMetrics *out_metrics = nullptr) noexcept;
     void abort_event() noexcept;
+    int32_t reject_event(int32_t error_code) noexcept { return fail_closed(error_code, nullptr); }
 
     int32_t apply_event_ticks(
         const L2EventHeader &header,
@@ -251,13 +254,9 @@ private:
         int64_t old_size_ticks;
     };
 
-    struct LevelKey {
-        uint8_t side;
-        int64_t price_ticks;
-    };
-
     int32_t validate_header(const L2EventHeader &header) const noexcept;
-    int32_t validate_staged_levels(const L2LevelTicks *levels, size_t num_levels) noexcept;
+    // Points `levels` at a best-first copy when a large event is not already in that order.
+    int32_t validate_staged_levels(const L2LevelTicks *&levels, size_t num_levels) noexcept;
     int32_t fail_closed(int32_t error_code, L2EventMetrics *out_metrics) noexcept;
     void apply_single_delta(uint8_t side, int64_t price_ticks, int64_t size_ticks);
     void rollback_deltas() noexcept;
@@ -276,7 +275,7 @@ private:
     std::vector<BookLevelTicks> scratch_bids_;
     std::vector<BookLevelTicks> scratch_asks_;
     std::vector<L2LevelTicks> staged_levels_;
-    std::vector<LevelKey> dup_scratch_;
+    std::vector<L2LevelTicks> sorted_levels_;
     std::vector<UndoEntry> undo_log_;
 
     // Previous committed top-K levels for multi-level Cont-Kukanov-Stoikov OFI.

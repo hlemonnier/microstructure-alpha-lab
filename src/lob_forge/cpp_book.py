@@ -4,6 +4,7 @@ import ctypes
 import math
 import os
 import platform
+import struct
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -17,6 +18,7 @@ from lob_forge.l2_replay import (
     DEFAULT_OFI_LEVELS,
     DEFAULT_PRICE_SCALE,
     DEFAULT_SIZE_SCALE,
+    INT64_MAX,
     MAX_TICK_VALUE,
     AtomicOrderBookReplayer,
     BookLevel,
@@ -26,7 +28,7 @@ from lob_forge.l2_replay import (
     L2EventType,
     L2Side,
     error_message,
-    l2_event_key,
+    l2_event_errors,
 )
 
 
@@ -137,28 +139,27 @@ EVENT_METRICS_DTYPE = np.dtype(
 )
 
 
+# Packed views of the ctypes structs above. One pack call is faster than setting each field and, unlike a
+# ctypes assignment, it raises instead of silently wrapping an integer that does not fit.
+_EVENT_HEADER_FORMAT = struct.Struct("=B7x4q")
+_LEVEL_TICKS_FORMAT = struct.Struct("=B7x2q")
+_EVENT_METRICS_FORMAT = struct.Struct("=6i3q10d")
+
+
+def _int64(value: int) -> int:
+    """Replace an integer outside int64 with -2, which the engine rejects in every field."""
+    return int(value) if -INT64_MAX <= value <= INT64_MAX else -2
+
+
+def _uint8(value: int) -> int:
+    """Replace an event type or side outside uint8 with 255, which the engine rejects."""
+    return int(value) if 0 <= value <= 255 else 255
+
+
 def _metrics_from_c(raw: _L2EventMetricsC) -> BookMetrics:
-    return BookMetrics(
-        error_code=int(raw.error_code),
-        bid_levels=int(raw.bid_levels),
-        ask_levels=int(raw.ask_levels),
-        segment=int(raw.segment),
-        initialized=bool(raw.initialized),
-        needs_resnapshot=bool(raw.needs_resnapshot),
-        best_bid_ticks=int(raw.best_bid_ticks),
-        best_ask_ticks=int(raw.best_ask_ticks),
-        spread_ticks=int(raw.spread_ticks),
-        best_bid=float(raw.best_bid),
-        best_ask=float(raw.best_ask),
-        best_bid_size=float(raw.best_bid_size),
-        best_ask_size=float(raw.best_ask_size),
-        mid=float(raw.mid),
-        microprice=float(raw.microprice),
-        top_imbalance=float(raw.top_imbalance),
-        ofi_l1=float(raw.ofi_l1),
-        multi_level_ofi=float(raw.multi_level_ofi),
-        depth_imbalance_k=float(raw.depth_imbalance_k),
-    )
+    values = list(_EVENT_METRICS_FORMAT.unpack_from(raw))
+    values[4:6] = map(bool, values[4:6])  # initialized, needs_resnapshot
+    return BookMetrics(*values)
 
 
 def _default_shared_lib_name() -> str:
@@ -228,6 +229,13 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.l2_book_abort_event.argtypes = [c_void_p]
     lib.l2_book_abort_event.restype = None
+
+    if not hasattr(lib, "l2_book_reject_event"):
+        raise RuntimeError(
+            "C++ L2 replay shared library is out of date. Rebuild it with `bash scripts/build_cpp_l2_replay.sh`."
+        )
+    lib.l2_book_reject_event.argtypes = [c_void_p, c_int32]
+    lib.l2_book_reject_event.restype = c_int32
 
     lib.l2_book_apply_event_ticks.argtypes = [
         c_void_p,
@@ -308,7 +316,8 @@ def load_cpp_library(library_path: Path | str | None = None) -> tuple[ctypes.CDL
     cached = _LIB_CACHE.get(resolved)
     if cached is not None:
         return cached, resolved
-    lib = _configure_library(ctypes.CDLL(str(resolved)))
+    # The loader searches system directories for a bare file name, so pass an absolute path.
+    lib = _configure_library(ctypes.CDLL(str(resolved.resolve())))
     _LIB_CACHE[resolved] = lib
     return lib, resolved
 
@@ -419,6 +428,15 @@ class CppOrderBook:
         elif self._fallback is not None:
             self._fallback.reset()
 
+    def _fill_header(
+        self, event_type: int, exchange_timestamp: int, local_timestamp: int, sequence: int, update_id: int
+    ) -> None:
+        fields = (exchange_timestamp, local_timestamp, sequence, update_id)
+        try:
+            _EVENT_HEADER_FORMAT.pack_into(self._hdr_buf, 0, event_type, *fields)
+        except struct.error:
+            _EVENT_HEADER_FORMAT.pack_into(self._hdr_buf, 0, _uint8(event_type), *map(_int64, fields))
+
     def begin_event(
         self,
         *,
@@ -430,14 +448,8 @@ class CppOrderBook:
     ) -> int:
         self._require_open()
         if self._lib is not None and self._handle is not None:
-            hdr = _L2EventHeaderC(
-                event_type=int(event_type),
-                exchange_timestamp=int(exchange_timestamp),
-                local_timestamp=int(local_timestamp),
-                sequence=int(sequence),
-                update_id=int(update_id),
-            )
-            return int(self._lib.l2_book_begin_event(self._handle, ctypes.byref(hdr)))
+            self._fill_header(event_type, exchange_timestamp, local_timestamp, sequence, update_id)
+            return int(self._lib.l2_book_begin_event(self._handle, ctypes.byref(self._hdr_buf)))
         self._staged_header = (
             int(event_type),
             int(exchange_timestamp),
@@ -452,7 +464,9 @@ class CppOrderBook:
     def add_level_ticks(self, side: int, price_ticks: int, size_ticks: int) -> int:
         self._require_open()
         if self._lib is not None and self._handle is not None:
-            return int(self._lib.l2_book_add_level_ticks(self._handle, int(side), int(price_ticks), int(size_ticks)))
+            return int(
+                self._lib.l2_book_add_level_ticks(self._handle, _uint8(side), _int64(price_ticks), _int64(size_ticks))
+            )
         if self._staged_header is None:
             return int(L2ErrorCode.EVENT_NOT_BEGUN)
         if side not in (L2Side.BID, L2Side.ASK):
@@ -473,7 +487,7 @@ class CppOrderBook:
     def add_level(self, side: int, price: float, size: float) -> int:
         self._require_open()
         if self._lib is not None and self._handle is not None:
-            return int(self._lib.l2_book_add_level_double(self._handle, int(side), float(price), float(size)))
+            return int(self._lib.l2_book_add_level_double(self._handle, _uint8(side), float(price), float(size)))
         if self._staged_header is None:
             return int(L2ErrorCode.EVENT_NOT_BEGUN)
         from lob_forge.l2_replay import quantize_price, quantize_size
@@ -535,12 +549,8 @@ class CppOrderBook:
     ) -> BookMetrics:
         self._require_open()
         if self._lib is not None and self._handle is not None:
+            self._fill_header(event_type, exchange_timestamp, local_timestamp, sequence, update_id)
             hdr = self._hdr_buf
-            hdr.event_type = int(event_type)
-            hdr.exchange_timestamp = int(exchange_timestamp)
-            hdr.local_timestamp = int(local_timestamp)
-            hdr.sequence = int(sequence)
-            hdr.update_id = int(update_id)
             n = len(levels)
             out = self._metrics_buf
             if n == 0:
@@ -548,10 +558,13 @@ class CppOrderBook:
             else:
                 arr = self._ticks_buf if n <= len(self._ticks_buf) else (_L2LevelTicksC * n)()
                 for idx, (side, px, sz) in enumerate(levels):
-                    entry = arr[idx]
-                    entry.side = int(side)
-                    entry.price_ticks = int(px)
-                    entry.size_ticks = int(sz)
+                    try:
+                        _LEVEL_TICKS_FORMAT.pack_into(arr, idx * _LEVEL_TICKS_FORMAT.size, side, px, sz)
+                    except struct.error:
+                        entry = arr[idx]
+                        entry.side = _uint8(side)
+                        entry.price_ticks = _int64(px)
+                        entry.size_ticks = _int64(sz)
                 self._lib.l2_book_apply_event_ticks(self._handle, ctypes.byref(hdr), arr, n, ctypes.byref(out))
             return _metrics_from_c(out)
         assert self._fallback is not None
@@ -576,12 +589,8 @@ class CppOrderBook:
     ) -> BookMetrics:
         self._require_open()
         if self._lib is not None and self._handle is not None:
+            self._fill_header(event_type, exchange_timestamp, local_timestamp, sequence, update_id)
             hdr = self._hdr_buf
-            hdr.event_type = int(event_type)
-            hdr.exchange_timestamp = int(exchange_timestamp)
-            hdr.local_timestamp = int(local_timestamp)
-            hdr.sequence = int(sequence)
-            hdr.update_id = int(update_id)
             n = len(levels)
             out = self._metrics_buf
             if n == 0:
@@ -590,7 +599,7 @@ class CppOrderBook:
                 arr = self._doubles_buf if n <= len(self._doubles_buf) else (_L2LevelDoubleC * n)()
                 for idx, (side, px, sz) in enumerate(levels):
                     entry = arr[idx]
-                    entry.side = int(side)
+                    entry.side = _uint8(side)
                     entry.price = float(px)
                     entry.size = float(sz)
                 self._lib.l2_book_apply_event_doubles(self._handle, ctypes.byref(hdr), arr, n, ctypes.byref(out))
@@ -611,33 +620,15 @@ class CppOrderBook:
             self.apply_event_doubles(event_type=L2EventType.DELTA, exchange_timestamp=0, sequence=0, levels=())
             raise ValueError("empty L2 event")
         row = event[0]
-        identity = (row.venue, row.symbol)
-        if not row.venue or not row.symbol:
-            raise ValueError("L2 event requires venue and symbol")
-        if self._identity is not None and identity != self._identity:
-            raise ValueError("mixed venue/symbol in one replay stream")
-        first_key = l2_event_key(row)
-        levels: list[tuple[int, float, float]] = []
-        for item in event:
-            if l2_event_key(item) != first_key:
-                raise ValueError("inconsistent message identity")
-            if item.side == "bid":
-                side = int(L2Side.BID)
-            elif item.side == "ask":
-                side = int(L2Side.ASK)
-            else:
-                side = 255
-            levels.append((side, item.price, item.size))
-
-        if row.event_type == "snapshot":
-            ev_type = int(L2EventType.SNAPSHOT)
-        elif row.event_type == "delta":
-            ev_type = int(L2EventType.DELTA)
-        else:
-            ev_type = 255
-
+        errors = l2_event_errors(event, self._identity)
+        if errors:
+            self._reject_event(L2ErrorCode.INVALID_CONFIG)
+            raise ValueError("; ".join(errors))
+        levels = [
+            (int(L2Side.BID) if item.side == "bid" else int(L2Side.ASK), item.price, item.size) for item in event
+        ]
         metrics = self.apply_event_doubles(
-            event_type=ev_type,
+            event_type=int(L2EventType.SNAPSHOT) if row.event_type == "snapshot" else int(L2EventType.DELTA),
             exchange_timestamp=row.exchange_timestamp,
             local_timestamp=-1 if row.local_timestamp is None else row.local_timestamp,
             sequence=-1 if row.sequence is None else row.sequence,
@@ -646,8 +637,14 @@ class CppOrderBook:
         )
         if not metrics.ok:
             raise ValueError(error_message(metrics.error_code))
-        self._identity = identity
+        self._identity = (row.venue, row.symbol)
         return self.snapshot(depth=depth), metrics
+
+    def _reject_event(self, code: L2ErrorCode) -> None:
+        if self._lib is not None and self._handle is not None:
+            self._lib.l2_book_reject_event(self._handle, int(code))
+        elif self._fallback is not None:
+            self._fallback._fail_closed(code)
 
     def apply_stream_ticks_array(
         self,
@@ -674,8 +671,15 @@ class CppOrderBook:
         if out is None:
             out_arr = np.empty(num_events, dtype=EVENT_METRICS_DTYPE)
         else:
-            if out.dtype != EVENT_METRICS_DTYPE or len(out) < num_events or not out.flags.c_contiguous:
-                raise ValueError("out must be a C-contiguous EVENT_METRICS_DTYPE array of length >= len(headers)")
+            if (
+                out.dtype != EVENT_METRICS_DTYPE
+                or len(out) < num_events
+                or not out.flags.c_contiguous
+                or not out.flags.writeable
+            ):
+                raise ValueError(
+                    "out must be a writeable C-contiguous EVENT_METRICS_DTYPE array of length >= len(headers)"
+                )
             out_arr = out
         if self._lib is not None and self._handle is not None:
             processed = int(
@@ -697,6 +701,8 @@ class CppOrderBook:
         for i in range(num_events):
             start = int(offsets_c[i])
             end = int(offsets_c[i + 1])
+            if end > len(levels_c):
+                start = end  # Out-of-range offsets are an empty, rejected event, as in C++.
             slice_lvls = [
                 (int(levels_c[j]["side"]), int(levels_c[j]["price_ticks"]), int(levels_c[j]["size_ticks"]))
                 for j in range(start, end)

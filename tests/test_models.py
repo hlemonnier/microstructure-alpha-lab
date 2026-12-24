@@ -650,3 +650,60 @@ def test_online_rls_handles_nan_target_sentinel_exit_timestamps(standardize: str
 def test_taker_walk_forward_rejects_selection_metrics_it_does_not_compute(metric: str) -> None:
     with pytest.raises(ValueError, match="supports only"):
         run_purged_taker_walk_forward(pl.DataFrame(), [], [], selection_metric=metric)
+
+
+def test_date_split_refuses_to_purge_without_timestamps() -> None:
+    """Without timestamps nothing can be purged, so asking for it must not quietly return leaking folds."""
+    dates = [day for day in ("2024-03-21", "2024-03-22", "2024-03-23") for _ in range(5)]
+    for cv in (PurgedWalkForwardCV(purge_ms=1_000), PurgedWalkForwardCV(embargo_ms=1_000)):
+        with pytest.raises(ValueError, match="timestamps_ms is required"):
+            cv.split_by_dates(dates, min_train_days=1)
+    with pytest.raises(ValueError, match="timestamps_ms is required"):
+        PurgedWalkForwardCV().split_by_dates(dates, label_end_ms=np.arange(15), min_train_days=1)
+    assert len(PurgedWalkForwardCV().split_by_dates(dates, min_train_days=1)) == 1
+
+
+@pytest.mark.parametrize("density", [0.05, 0.9])
+def test_non_overlapping_taker_matches_row_by_row_execution(density: float) -> None:
+    rng = np.random.default_rng(5)
+    n = 2_000
+    actions = np.where(rng.random(n) < density, rng.choice([-1, 1], size=n), 0).astype(np.int8)
+    decisions = np.cumsum(rng.integers(0, 2_000, size=n))
+    exits = decisions + rng.integers(0, 9_000, size=n)
+    long_gross, short_gross = rng.normal(size=n), rng.normal(size=n)
+    no_exit = rng.random(n) < 0.1  # end-of-data rows: no target, exit timestamp -1
+    exits[no_exit] = -1
+    long_gross[no_exit] = short_gross[no_exit] = np.nan
+
+    gross, net, side = np.zeros(n), np.zeros(n), np.zeros(n, dtype=np.int8)
+    free_at = -1
+    for i in range(n):
+        if actions[i] != 0 and not no_exit[i] and decisions[i] >= free_at:
+            edge, own = (long_net_edge_bps, long_gross) if actions[i] == 1 else (short_net_edge_bps, short_gross)
+            gross[i], net[i], side[i] = own[i], float(edge(own[i], 1.5)), actions[i]
+            free_at = exits[i]
+
+    result = simulate_non_overlapping_taker(
+        actions, decisions, exits, long_gross, short_gross, one_way_cost_bps=1.5
+    )
+    assert 0 < int(np.sum(side != 0)) < int(np.sum(actions != 0))
+    for actual, expected in zip(result, (gross, net, side), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.dtype == expected.dtype
+
+
+def test_online_rls_single_predictions_use_the_current_feature_scale() -> None:
+    """Rows are scaled with moments that move at every update and restart at every warm start."""
+    rng = np.random.default_rng(8)
+    x = rng.normal(size=(120, 4)) * np.linspace(1.0, 30.0, 120)[:, None]
+    y = 0.4 * x[:, 0] + rng.normal(size=120)
+    rls = OnlineRLSAlpha(half_life_seconds=20.0, init_ridge_alpha=1.0)
+
+    def _check(row: np.ndarray) -> None:
+        assert rls.predict_one(row) == pytest.approx(float(rls.predict(row[None, :])[0]), abs=1e-12)
+
+    for i in range(60):
+        rls.update(x[i], float(y[i]), timestamp_ms=i * 1_000)
+        _check(x[i + 1])
+    rls.warm_start(x[60:], y[60:])
+    _check(x[0])

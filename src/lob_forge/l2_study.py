@@ -21,6 +21,7 @@ import time
 import zipfile
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -338,6 +339,19 @@ def _causal_rolling_mean(
     return out
 
 
+def _exact_ticks(values: NDArray[np.float64], scale: int, field: str) -> NDArray[np.int64]:
+    """Convert decimals to integer ticks and refuse to round.
+
+    Rounding would merge neighbouring price levels, or turn a small resting size into a delete.
+    """
+    scaled = values * float(scale)
+    ticks = np.floor(scaled + 0.5)
+    exact = (np.abs(scaled - ticks) <= 1e-3 + 1e-15 * np.abs(scaled)) & (np.abs(ticks) < 2.0**62)
+    if not bool(np.all(exact)):
+        raise ValueError(f"{field} {float(values[~exact][0])!r} is not a whole number of ticks at {field}_scale={scale}")
+    return ticks.astype(np.int64)
+
+
 def iter_bybit_csr_chunks(
     archive_path: Path | str,
     *,
@@ -353,9 +367,6 @@ def iter_bybit_csr_chunks(
         raise ValueError("max_events must be positive when provided")
 
     path = Path(archive_path)
-    floor = math.floor
-    p_scale_f = float(price_scale)
-    s_scale_f = float(size_scale)
     emitted = 0
 
     with zipfile.ZipFile(path) as archive:
@@ -375,10 +386,8 @@ def iter_bybit_csr_chunks(
                 ev_ts: list[int] = []
                 ev_seq: list[int] = []
                 ev_uid: list[int] = []
-                offsets_list: list[int] = [0]
-                lvl_sides: list[int] = []
-                lvl_px: list[int] = []
-                lvl_sz: list[int] = []
+                side_counts: list[int] = []  # bid and ask level counts of each message in turn
+                numbers: list[float] = []  # price, size, price, size, ...
 
                 while len(ev_types) < limit:
                     line = text.readline()
@@ -403,15 +412,11 @@ def iter_bybit_csr_chunks(
                     ev_seq.append(int(data.get("seq", -1)))
                     ev_uid.append(int(data.get("u", -1)))
 
-                    for px_s, sz_s in data.get("b", ()):
-                        lvl_sides.append(int(L2Side.BID))
-                        lvl_px.append(floor(float(px_s) * p_scale_f + 0.5))
-                        lvl_sz.append(floor(float(sz_s) * s_scale_f + 0.5))
-                    for px_s, sz_s in data.get("a", ()):
-                        lvl_sides.append(int(L2Side.ASK))
-                        lvl_px.append(floor(float(px_s) * p_scale_f + 0.5))
-                        lvl_sz.append(floor(float(sz_s) * s_scale_f + 0.5))
-                    offsets_list.append(len(lvl_sides))
+                    for pairs in (data.get("b", ()), data.get("a", ())):
+                        if not set(map(len, pairs)) <= {2}:
+                            raise ValueError(f"Bybit order-book level is not a price and size pair in {path}")
+                        side_counts.append(len(pairs))
+                        numbers.extend(map(float, chain.from_iterable(pairs)))
 
                 m = len(ev_types)
                 if m == 0:
@@ -423,12 +428,12 @@ def iter_bybit_csr_chunks(
                 headers["sequence"] = ev_seq
                 headers["update_id"] = ev_uid
 
-                offsets = np.asarray(offsets_list, dtype=np.uintp)
-                levels = np.zeros(len(lvl_sides), dtype=LEVEL_TICKS_DTYPE)
-                if lvl_sides:
-                    levels["side"] = lvl_sides
-                    levels["price_ticks"] = lvl_px
-                    levels["size_ticks"] = lvl_sz
+                values = np.asarray(numbers, dtype=np.float64)
+                offsets = np.concatenate(([0], np.cumsum(side_counts)[1::2])).astype(np.uintp)
+                levels = np.zeros(len(values) // 2, dtype=LEVEL_TICKS_DTYPE)
+                levels["side"] = np.repeat(np.tile([int(L2Side.BID), int(L2Side.ASK)], m), side_counts)
+                levels["price_ticks"] = _exact_ticks(values[0::2], price_scale, "price")
+                levels["size_ticks"] = _exact_ticks(values[1::2], size_scale, "size")
 
                 emitted += m
                 yield headers, offsets, levels
@@ -446,7 +451,7 @@ def iter_tardis_csr_chunks(
 
     Rows sharing `(is_snapshot, timestamp, local_timestamp)` are grouped into one atomic
     exchange message, timestamps are normalized from microseconds to milliseconds, duplicate
-    `(side, price_ticks)` entries within one batch resolve last-wins, and deterministic
+    `(side, price)` entries within one batch resolve last-wins, and deterministic
     monotonic sequence numbers are assigned because Tardis CSV omits exchange update IDs.
     Snapshots after the first one break the sequence because they mark a feed reconnect.
     """
@@ -456,9 +461,6 @@ def iter_tardis_csr_chunks(
         raise ValueError("max_events must be positive when provided")
 
     path = Path(archive_path)
-    floor = math.floor
-    p_scale_f = float(price_scale)
-    s_scale_f = float(size_scale)
 
     def _open_csv() -> io.TextIOBase:
         if path.suffix.lower() == ".gz":
@@ -476,11 +478,11 @@ def iter_tardis_csr_chunks(
         ev_seq: list[int] = []
         offsets_list: list[int] = [0]
         lvl_sides: list[int] = []
-        lvl_px: list[int] = []
-        lvl_sz: list[int] = []
+        lvl_px: list[float] = []
+        lvl_sz: list[float] = []
 
         current_key: tuple[int, int, int] | None = None
-        current_levels: dict[tuple[int, int], int] = {}
+        current_levels: dict[tuple[int, float], float] = {}
 
         def _flush_event() -> None:
             nonlocal seq_counter
@@ -515,8 +517,8 @@ def iter_tardis_csr_chunks(
             levels = np.zeros(len(lvl_sides), dtype=LEVEL_TICKS_DTYPE)
             if lvl_sides:
                 levels["side"] = lvl_sides
-                levels["price_ticks"] = lvl_px
-                levels["size_ticks"] = lvl_sz
+                levels["price_ticks"] = _exact_ticks(np.asarray(lvl_px, dtype=np.float64), price_scale, "price")
+                levels["size_ticks"] = _exact_ticks(np.asarray(lvl_sz, dtype=np.float64), size_scale, "size")
             ev_types.clear()
             ev_ts.clear()
             ev_local_ts.clear()
@@ -545,8 +547,8 @@ def iter_tardis_csr_chunks(
 
             side_raw = (row.get("side") or "").strip().lower()
             side_i = int(L2Side.BID) if side_raw in {"bid", "buy", "b"} else int(L2Side.ASK)
-            px_ticks = floor(float(row["price"]) * p_scale_f + 0.5)
-            sz_ticks = floor(float(row.get("amount") or row.get("size") or row.get("qty") or 0.0) * s_scale_f + 0.5)
+            price = float(row["price"])
+            size = float(row.get("amount") or row.get("size") or row.get("qty") or 0.0)
 
             row_key = (ev_type, ts_ms, local_ms)
             if current_key is not None and row_key != current_key:
@@ -559,7 +561,7 @@ def iter_tardis_csr_chunks(
                     emitted += len(ev_types)
                     yield _build_chunk()
             current_key = row_key
-            current_levels[(side_i, px_ticks)] = sz_ticks
+            current_levels[(side_i, price)] = size
 
         _flush_event()
         if ev_types:
@@ -1496,8 +1498,10 @@ def _select_ridge_alpha_purged(
     )
     inner_tr = np.flatnonzero(inner_keep)
     if inner_tr.size < 10:
-        # Fallback to shorter gap if synthetic series is short relative to purge_ms.
-        inner_tr = np.arange(max(10, val_cut - 2), dtype=np.int64)
+        # Short series: drop the extra gap, but never train on labels that end inside validation.
+        inner_tr = np.flatnonzero(exit_train[:val_cut] < val_start_ts)
+        if inner_tr.size < 10:
+            return alphas[0], 0
     inner_val = np.arange(val_cut, n, dtype=np.int64)
 
     scaler = FoldStandardizer.fit(x_train[inner_tr])

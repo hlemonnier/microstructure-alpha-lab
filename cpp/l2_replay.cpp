@@ -11,6 +11,11 @@ namespace {
 
 constexpr int64_t kMaxTickValue = std::numeric_limits<int64_t>::max() / 4;
 
+// Larger events are checked and applied in best-first order; smaller ones update the book level by level.
+constexpr size_t kSmallEventLevels = 16;
+// Book levels per event level up to which rebuilding both sides beats one search and shift per level.
+constexpr size_t kMergeBookRatio = 32;
+
 inline double quiet_nan() noexcept {
     return std::numeric_limits<double>::quiet_NaN();
 }
@@ -59,6 +64,42 @@ void restore_level(
     }
 }
 
+// Best bid is the highest price, best ask the lowest.
+inline bool is_better(uint8_t side, int64_t a, int64_t b) noexcept {
+    return side == L2_SIDE_BID ? a > b : a < b;
+}
+
+// Write `book` (worst level first) updated with the best-first `levels` of `Side` to `out` in one pass.
+template <uint8_t Side>
+void merge_side(
+    const std::vector<BookLevelTicks> &book,
+    const L2LevelTicks *levels,
+    size_t num_levels,
+    std::vector<BookLevelTicks> &out
+) {
+    out.resize(book.size() + num_levels);
+    const BookLevelTicks *src = book.data();
+    const BookLevelTicks *const src_end = src + book.size();
+    BookLevelTicks *dst = out.data();
+    for (size_t i = num_levels; i-- > 0;) {
+        const L2LevelTicks &lvl = levels[i];
+        if (lvl.side != Side) {
+            continue;
+        }
+        while (src != src_end && is_better(Side, lvl.price_ticks, src->price_ticks)) {
+            *dst++ = *src++;
+        }
+        if (src != src_end && src->price_ticks == lvl.price_ticks) {
+            ++src;
+        }
+        if (lvl.size_ticks > 0) {
+            *dst++ = BookLevelTicks{lvl.price_ticks, lvl.size_ticks};
+        }
+    }
+    dst = std::copy(src, src_end, dst);
+    out.resize(static_cast<size_t>(dst - out.data()));
+}
+
 }  // namespace
 
 bool AtomicOrderBook::is_valid_config(const Config &config) noexcept {
@@ -75,7 +116,7 @@ AtomicOrderBook::AtomicOrderBook(const Config &config)
     scratch_bids_.reserve(64);
     scratch_asks_.reserve(64);
     staged_levels_.reserve(64);
-    dup_scratch_.reserve(64);
+    sorted_levels_.reserve(64);
     undo_log_.reserve(32);
     prev_top_bids_.reserve(static_cast<size_t>(config_.ofi_levels));
     prev_top_asks_.reserve(static_cast<size_t>(config_.ofi_levels));
@@ -88,7 +129,7 @@ void AtomicOrderBook::reset() noexcept {
     scratch_bids_.clear();
     scratch_asks_.clear();
     staged_levels_.clear();
-    dup_scratch_.clear();
+    sorted_levels_.clear();
     undo_log_.clear();
     prev_top_bids_.clear();
     prev_top_asks_.clear();
@@ -307,7 +348,7 @@ int32_t AtomicOrderBook::validate_header(const L2EventHeader &header) const noex
     return L2_OK;
 }
 
-int32_t AtomicOrderBook::validate_staged_levels(const L2LevelTicks *levels, size_t num_levels) noexcept {
+int32_t AtomicOrderBook::validate_staged_levels(const L2LevelTicks *&levels, size_t num_levels) noexcept {
     if (num_levels == 0) {
         return L2_ERR_EMPTY_EVENT;
     }
@@ -327,7 +368,7 @@ int32_t AtomicOrderBook::validate_staged_levels(const L2LevelTicks *levels, size
         }
     }
     // Check for duplicate (side, price_ticks) within the same atomic event.
-    if (num_levels <= 16) {
+    if (num_levels <= kSmallEventLevels) {
         for (size_t i = 0; i < num_levels; ++i) {
             for (size_t j = i + 1; j < num_levels; ++j) {
                 if (levels[i].side == levels[j].side && levels[i].price_ticks == levels[j].price_ticks) {
@@ -336,23 +377,31 @@ int32_t AtomicOrderBook::validate_staged_levels(const L2LevelTicks *levels, size
             }
         }
     } else {
-        dup_scratch_.clear();
-        dup_scratch_.reserve(num_levels);
+        // Feeds send each side best-first, and that strict order already rules out duplicates.
+        bool best_first = true;
+        int64_t last_bid = kMaxTickValue;
+        int64_t last_ask = 0;
         for (size_t i = 0; i < num_levels; ++i) {
-            dup_scratch_.push_back(LevelKey{levels[i].side, levels[i].price_ticks});
+            int64_t &last = levels[i].side == L2_SIDE_BID ? last_bid : last_ask;
+            best_first &= is_better(levels[i].side, last, levels[i].price_ticks);
+            last = levels[i].price_ticks;
         }
-        std::sort(
-            dup_scratch_.begin(),
-            dup_scratch_.end(),
-            [](const LevelKey &a, const LevelKey &b) {
-                return a.side != b.side ? a.side < b.side : a.price_ticks < b.price_ticks;
+        if (!best_first) {
+            sorted_levels_.assign(levels, levels + num_levels);
+            std::sort(
+                sorted_levels_.begin(),
+                sorted_levels_.end(),
+                [](const L2LevelTicks &a, const L2LevelTicks &b) {
+                    return a.side != b.side ? a.side < b.side : is_better(a.side, a.price_ticks, b.price_ticks);
+                }
+            );
+            for (size_t i = 1; i < num_levels; ++i) {
+                if (sorted_levels_[i].side == sorted_levels_[i - 1].side &&
+                    sorted_levels_[i].price_ticks == sorted_levels_[i - 1].price_ticks) {
+                    return L2_ERR_DUPLICATE_LEVEL_IN_EVENT;
+                }
             }
-        );
-        for (size_t i = 1; i < dup_scratch_.size(); ++i) {
-            if (dup_scratch_[i].side == dup_scratch_[i - 1].side &&
-                dup_scratch_[i].price_ticks == dup_scratch_[i - 1].price_ticks) {
-                return L2_ERR_DUPLICATE_LEVEL_IN_EVENT;
-            }
+            levels = sorted_levels_.data();
         }
     }
     return L2_OK;
@@ -683,6 +732,16 @@ int32_t AtomicOrderBook::apply_event_ticks(
         }
         bids_.swap(scratch_bids_);
         asks_.swap(scratch_asks_);
+    } else if (num_levels > kSmallEventLevels &&
+               (bids_.size() + asks_.size()) / kMergeBookRatio <= num_levels) {
+        merge_side<L2_SIDE_BID>(bids_, levels, num_levels, scratch_bids_);
+        merge_side<L2_SIDE_ASK>(asks_, levels, num_levels, scratch_asks_);
+        if (!scratch_bids_.empty() && !scratch_asks_.empty() &&
+            scratch_bids_.back().price_ticks >= scratch_asks_.back().price_ticks) {
+            return fail_closed(L2_ERR_CROSSED_BOOK, out_metrics);
+        }
+        bids_.swap(scratch_bids_);
+        asks_.swap(scratch_asks_);
     } else {
         undo_log_.clear();
         for (size_t i = 0; i < num_levels; ++i) {
@@ -696,7 +755,7 @@ int32_t AtomicOrderBook::apply_event_ticks(
         undo_log_.clear();
     }
 
-    const bool new_epoch = (!initialized_ || previous < 0 || primary < 0 || primary != previous + 1);
+    const bool new_epoch = (!initialized_ || previous < 0 || primary < 0 || primary - previous != 1);
     const bool reset_ofi_epoch = (header.event_type == L2_EVENT_SNAPSHOT && new_epoch);
 
     double ofi_l1 = 0.0;
@@ -889,6 +948,13 @@ void l2_book_abort_event(L2BookHandle *handle) {
     if (handle != nullptr) {
         handle->book.abort_event();
     }
+}
+
+int32_t l2_book_reject_event(L2BookHandle *handle, int32_t error_code) {
+    if (handle == nullptr) {
+        return L2_ERR_NULL_POINTER;
+    }
+    return handle->book.reject_event(error_code);
 }
 
 int32_t l2_book_apply_event_ticks(
@@ -1139,7 +1205,8 @@ EventKey make_event_key(const CsvRow &r) {
 
 void print_opt_double(std::ostream &os, double v) {
     if (std::isfinite(v)) {
-        os << std::setprecision(10) << v;
+        // Ten digits would merge distinct prices such as 65432.12345678 and 65432.12345679.
+        os << std::setprecision(std::numeric_limits<double>::digits10) << v;
     }
 }
 

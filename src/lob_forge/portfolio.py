@@ -184,6 +184,7 @@ def simulate_fixed_notional_portfolio(
     total_inventory_cost = 0.0
     mark_index = 0
     latest_external_mark: float | None = None
+    cost_rate = (config.taker_fee_bps + config.slippage_bps) / 10000.0
 
     def update_peaks() -> None:
         nonlocal max_inventory, max_exposure
@@ -191,8 +192,10 @@ def simulate_fixed_notional_portfolio(
         max_exposure = max(max_exposure, current_exposure)
 
     def unrealized_at(mark_price: float) -> float:
+        # Entry costs are already paid while a trade is open. `realize` books them with the exit.
         return sum(
-            item.trade.side * item.quantity * (mark_price - item.trade.entry_price)
+            item.quantity
+            * (item.trade.side * (mark_price - item.trade.entry_price) - item.trade.entry_price * cost_rate)
             for _, _, item in active
         )
 
@@ -334,9 +337,7 @@ def simulate_fixed_notional_portfolio(
         quantity = notional / trade.entry_price
         gross_return = trade.side * (trade.exit_price - trade.entry_price) / trade.entry_price
         gross_pnl = gross_return * notional
-        cost = (
-            quantity * (trade.entry_price + trade.exit_price) * (config.taker_fee_bps + config.slippage_bps) / 10000.0
-        )
+        cost = quantity * (trade.entry_price + trade.exit_price) * cost_rate
         # Quadratic holding-time inventory risk charge: penalizes only net
         # increases in squared inventory, never charging inventory-reducing trades.
         delta_sq = max(0.0, proposed_inventory * proposed_inventory - current_inventory * current_inventory)

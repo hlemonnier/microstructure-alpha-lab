@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from bisect import insort
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 
@@ -378,6 +379,7 @@ def simulate_stateful_execution(
     constraints = _effective_order_constraints(config)
     pending: list[_PendingPassiveOrder] = []
     next_signal_index = 0
+    queued_children = 0
     next_update_index = 0
     last_event = ordered_events[-1]
 
@@ -440,6 +442,8 @@ def simulate_stateful_execution(
                 break
             next_signal_index += 1
             order_id = f"order-{order_index}"
+            is_child = isinstance(order_index, str)
+            queued_children -= is_child
 
             if event.timestamp_ms > submit_time + config.max_order_age_ms:
                 orders.append(_order_row(order_id, signal, submit_time, 0, 0.0, "expired", "max_order_age_ms"))
@@ -454,12 +458,13 @@ def simulate_stateful_execution(
             if not rate_limiter.allow(submit_time):
                 orders.append(_order_row(order_id, signal, submit_time, 0, 0.0, "rejected", "rate_limited"))
                 continue
-            if isinstance(order_index, int):
+            if queued_children and not is_child:
                 # A new accepted parent target supersedes queued children of
                 # earlier targets, including children waiting on a rate limit.
                 ordered_signals[next_signal_index:] = [
                     item for item in ordered_signals[next_signal_index:] if isinstance(item[0], int)
                 ]
+                queued_children = 0
             _reconcile_pending_orders_for_signal(
                 pending,
                 orders,
@@ -640,10 +645,13 @@ def simulate_stateful_execution(
                     # preserve exchange rate limits and chronological decisions.
                     child_time = event.timestamp_ms + config.rate_limit_interval_ms
                     child = replace(signal, decision_time_ms=child_time - config.latency_ms)
-                    remaining_signals = ordered_signals[next_signal_index:]
-                    remaining_signals.append((f"{order_index}-child", child))
-                    remaining_signals.sort(key=lambda item: item[1].decision_time_ms)
-                    ordered_signals[next_signal_index:] = remaining_signals
+                    insort(
+                        ordered_signals,
+                        (f"{order_index}-child", child),
+                        lo=next_signal_index,
+                        key=lambda item: item[1].decision_time_ms,
+                    )
+                    queued_children += 1
                 continue
 
             initial_displayed = _observed_displayed_size(book, side=side, price=check.price)

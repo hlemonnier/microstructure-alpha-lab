@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import os
 import re
 import subprocess
@@ -19,6 +20,7 @@ from pathlib import Path
 
 S3_LIST_URL = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 PUBLIC_BASE_URL = "https://data.binance.vision"
+BASE_URL_ENV = "LOB_FORGE_BINANCE_BASE_URL"
 VALID_FREQUENCIES = {"daily", "monthly"}
 KLINE_DATASETS = {"klines", "markPriceKlines", "indexPriceKlines", "premiumIndexKlines"}
 
@@ -36,7 +38,9 @@ class VisionObject:
 
 
 def url_for_key(key: str) -> str:
-    return f"{PUBLIC_BASE_URL}/{key.lstrip('/')}"
+    """URL of an archive key on the public host, or on the mirror set in LOB_FORGE_BINANCE_BASE_URL."""
+    base_url = os.environ.get(BASE_URL_ENV) or PUBLIC_BASE_URL
+    return f"{base_url.rstrip('/')}/{urllib.parse.quote(key.lstrip('/'))}"
 
 
 def archive_key(
@@ -154,16 +158,22 @@ def download_key_with_status(
     attempts = max(1, checksum_retries)
     _log_download(f"archive_prepare key={key} verify_checksum={int(verify_checksum)}")
     expected = fetch_checksum(key) if verify_checksum else None
+    if destination.exists() and not overwrite:
+        # A bad cached file is replaced here, so it does not use up a download attempt.
+        if expected:
+            if sha256_file(destination).lower() == expected.lower():
+                _log_download(f"archive_cached_checksum_ok key={key}")
+                return destination, True
+        elif not _looks_like_bad_zip(destination):
+            return destination, False
+        _log_download(f"archive_cached_bad_file_removed key={key} path={destination}")
+        destination.unlink()
     for attempt in range(1, attempts + 1):
-        if not overwrite and destination.exists() and not verify_checksum and _looks_like_bad_zip(destination):
-            _log_download(f"archive_existing_bad_zip_removed key={key} path={destination}")
-            destination.unlink()
-        if overwrite or not destination.exists():
-            _log_download(f"archive_download_start attempt={attempt}/{attempts} key={key}")
-            _download_url(url_for_key(key), destination)
-            _log_download(
-                f"archive_download_done attempt={attempt}/{attempts} key={key} bytes={destination.stat().st_size}"
-            )
+        _log_download(f"archive_download_start attempt={attempt}/{attempts} key={key}")
+        _download_url(url_for_key(key), destination)
+        _log_download(
+            f"archive_download_done attempt={attempt}/{attempts} key={key} bytes={destination.stat().st_size}"
+        )
 
         if not expected:
             return destination, False
@@ -174,8 +184,7 @@ def download_key_with_status(
             _log_download(f"archive_checksum_ok attempt={attempt}/{attempts} key={key}")
             return destination, True
 
-        if destination.exists():
-            destination.unlink()
+        destination.unlink()
         if attempt == attempts:
             raise ValueError(f"Checksum mismatch for {destination}: expected {expected}, got {actual}")
 
@@ -220,15 +229,13 @@ def fetch_checksum(key: str, *, retries: int = 3) -> str | None:
                 body = response.read().decode("utf-8").strip()
             _log_download(f"checksum_fetch_done attempt={attempt}/{retries} key={key}")
             break
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+        except (OSError, http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
                 _log_download(f"checksum_missing key={key}")
                 return None
-            raise
-        except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError) as exc:
             last_error = exc
             _log_download(f"checksum_fetch_retry attempt={attempt}/{retries} key={key} error={exc!r}")
-            if attempt == retries:
+            if attempt == retries or not _is_transient(exc):
                 raise
             time.sleep(2 * attempt)
     else:
@@ -236,7 +243,11 @@ def fetch_checksum(key: str, *, retries: int = 3) -> str | None:
         raise last_error
     if not body:
         return None
-    return body.split()[0]
+    digest = body.split()[0]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        # Comparing against anything else, such as a proxy's error page, would delete a valid cached archive.
+        raise ValueError(f"Unexpected checksum response for {key}: {digest[:80]!r}")
+    return digest
 
 
 def sha256_file(path: Path | str) -> str:
@@ -245,6 +256,20 @@ def sha256_file(path: Path | str) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def iter_response_chunks(response: http.client.HTTPResponse) -> Iterator[bytes]:
+    """Yield a response body and raise if the connection closed before all of it arrived.
+
+    `HTTPResponse.read(amount)` reports a cut connection as a normal end of file.
+    """
+    expected = response.headers.get("Content-Length")
+    received = 0
+    while chunk := response.read(1024 * 1024):
+        received += len(chunk)
+        yield chunk
+    if expected is not None and received != int(expected):
+        raise ConnectionError(f"Incomplete download: received {received} of {expected} bytes")
 
 
 def iter_dates(start: str, end: str) -> Iterator[str]:
@@ -272,21 +297,15 @@ def _download_url(url: str, destination: Path, *, retries: int = 3) -> None:
     for attempt in range(1, retries + 1):
         try:
             with urllib.request.urlopen(url, timeout=60) as response, temp_destination.open("wb") as output:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
+                for chunk in iter_response_chunks(response):
                     output.write(chunk)
             temp_destination.replace(destination)
             return
-        except urllib.error.HTTPError:
-            _remove_if_exists(temp_destination)
-            raise
-        except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             last_error = exc
             _log_download(f"archive_download_retry attempt={attempt}/{retries} url={url} error={exc!r}")
             _remove_if_exists(temp_destination)
-            if attempt == retries:
+            if attempt == retries or not _is_transient(exc):
                 break
             time.sleep(2 * attempt)
     assert last_error is not None
@@ -316,12 +335,22 @@ def _download_url_curl(url: str, destination: Path, *, retries: int = 3) -> None
         str(temp_destination),
         url,
     ]
-    try:
-        subprocess.run(cmd, check=True)
-        temp_destination.replace(destination)
-    except (OSError, subprocess.CalledProcessError):
-        _remove_if_exists(temp_destination)
-        raise
+    for attempt in range(1, retries + 1):
+        try:
+            subprocess.run(cmd, check=True)
+            temp_destination.replace(destination)
+            return
+        except (OSError, subprocess.CalledProcessError) as exc:
+            _remove_if_exists(temp_destination)
+            # curl's own --retry does not cover a transfer that was cut (18) or reset (56).
+            if attempt == retries or getattr(exc, "returncode", None) not in {18, 56}:
+                raise
+            time.sleep(2 * attempt)
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Connection faults, throttling and server errors are worth a retry. Other HTTP errors are final."""
+    return not isinstance(exc, urllib.error.HTTPError) or exc.code == 429 or exc.code >= 500
 
 
 def _text(element: ET.Element, tag: str, ns: dict[str, str]) -> str:

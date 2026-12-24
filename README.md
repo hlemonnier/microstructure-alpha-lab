@@ -3,7 +3,7 @@
 [![CI](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml/badge.svg?event=push)](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Empirical crypto market microstructure research platform investigating six concrete quantitative trading questions on real exchange tick data: **why fixed-5s order-flow taker alpha fails across regimes (`0/48`), how two-horizon dislocation alpha + sub-second timing + FIFO passive unwind overcomes the taker fee wall (`12/16` BH-FDR survivors up to `2.0 bps` taker fees), when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, and how portfolio beta-skewing compares against BTC-perp delta hedging.**
+Empirical crypto market microstructure research platform investigating six concrete quantitative trading questions on real exchange tick data: **why fixed-5s order-flow taker alpha fails across regimes (`0/48`), why a two-horizon dislocation alpha that cleared the taker fee wall on 6 holdout days (`13/16` BH-FDR survivors) does not hold on `292` days it had never seen, when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, and how portfolio beta-skewing compares against BTC-perp delta hedging.**
 
 Built on a strictly causal Polars/NumPy pipeline, delayed-release Online RLS, dependence-aware econometric inference (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, Benjamini-Hochberg FDR), a continuous-time FIFO passive & multi-asset beta-neutral portfolio MM simulator, and a **zero-dependency C++17 integer-tick atomic L2 engine** achieving **`9.52M` events/sec (`94.5x` vs Python, `174.0x` at `depth=100`)** synthetically and **`17.28M` level updates/sec (`29.5x` vs Python, `0` parity mismatches in `2,000` sampled events per archive)** on real 500-level Bybit L2 archives.
 
@@ -70,13 +70,16 @@ All metrics below come directly from our pinned, SHA-256-verified **20-day multi
 | **C. Cross-Asset Lead** | 1s $\Delta R^2$ (`25ms` delay): Volatile / Calm (bps) | **+17.2 / +11.8** | **+19.5 / +59.2** | **+14.1 / +6.7** | ETH/SOL lift is significant in both regimes (`HAC t = +3.03 to +4.56`); calm BTC is not (`t = +1.26`) |
 | **D. Real 500-Lvl L2** | Purged 1s $\Delta R^2$ (`L1+L2..L10` vs L1, Bybit C++17) | **+37.6 bps** (`+7.3`) | **+48.8 bps** (`+9.5`) | — | `281.9M` lvl updates @ `17.28M/s` (`0` diff); `book_slope_imbalance` drives lift |
 | **E. Portfolio MM** | `portfolio_beta_skew_mm` vs `isolated_mm` (Vol / Calm) | Peak $\Delta$ **-64% / -66%** | MaxDD **-10.9% / -11.3%** | HrVar **-24.8% / -24.7%** | `$0` hedge cost beats `2 bps` BTC taker hedging (`+$10.9k`, `t = +7.79` vol) |
-| **F. Dislocation Hybrid** | Pooled 6d Holdout (`timed_hybrid`, `0.0bp` Maker, `L=25ms`) | `1.0bp`: **+125.0 bps** (`t=+2.75`) | `1.7bp`: **+102.0 bps** (`t=+2.28`) | `2.0bp`: **+92.1 bps** (`t=+2.07`) | **12/16** pooled BH-FDR pass (`8/8` hybrid, `92.7%` passive exits, `6/6` days @ `1.0bp`) |
+| **F. Dislocation Hybrid** | Published 6d Holdout (`timed_hybrid`, `0.0bp` Maker, `L=25ms`) | `1.0bp`: +125.9 bps (`t=+2.88`) | `1.7bp`: +106.8 bps (`t=+2.47`) | `2.0bp`: +98.6 bps (`t=+2.29`) | **13/16** pooled BH-FDR pass on `77` trades, but see the next row |
+| **F. Replication** | Same Protocol on `292` Unused Days (`2023-05-24..2024-03-20`) | `1.0bp`: **-2,774 bps** (`t=-1.16`) | `1.7bp`: **-6,783 bps** (`t=-2.58`) | `2.0bp`: **-8,502 bps** (`t=-3.11`) | **0/16** cells pass; `16,145` trades: the 6-day result does not replicate |
 | **B2. MM Queue Map** | Front-of-Queue (`q=0.00`) vs Back (`q=1.00`) Breakeven | Calm `-0.006` / `-0.342` | Calm `-0.160` / `-0.785` | Calm `-0.650` / `-0.891` | Front-of-queue flips net positive at `-0.2` VIP9 rebate on BTC (`+0.194` calm / `+0.035` vol) & calm ETH (`+0.040`) |
 | **C++17 L2 Engine** | Zero-Copy Batch (`100k` ev, `depth=20`, `0` mismatches) | **9.52M ev/s** (`105 ns`) | **94.5x** vs Python | **174.0x** at `depth=100` | Real Bybit 500-level parity `4/4` PASS on the first `2,000` events of each archive (`max_abs_diff = 0.0`) |
 
 ---
 
 ## Empirical Highlights
+
+![Study F replication: cumulative net PnL on 292 unused days](docs/figures/study_f_replication.png)
 
 ![Study F: Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Breakeven Map](docs/figures/dislocation_alpha_hybrid.png)
 
@@ -152,6 +155,7 @@ src/lob_forge/
   holdout.py / protocol.py / label_math.py   Immutable holdout manifests, purging, exact decimal labels
   cli.py                  11-subcommand CLI entry point
 scripts/
+  replicate_study_f.py    Pre-specified replication of Study F on every other archived day
   run_market_study.py     One-command reproducible multi-regime + real L2 + portfolio MM + Study F runner & 9-figure generator
   build_cpp_l2_replay.sh  Cross-platform clang++/g++ C++17 shared library & binary build script
   check_repository.py     Repo hygiene, secret, link, workstation-path, and anti-slop verifier

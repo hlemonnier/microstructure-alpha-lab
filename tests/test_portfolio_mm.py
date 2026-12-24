@@ -1273,3 +1273,88 @@ def test_zero_latency_hedge_uses_current_depth_when_quotes_are_coalesced(trigger
     assert raw.hedge_fills.exec_ts_ms.tolist() == [trigger_ts]
     assert coalesced.hedge_fills.exec_price.tolist() == raw.hedge_fills.exec_price.tolist()
     assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)
+
+
+@pytest.mark.parametrize("latency_ms", [1, 2_501])
+@pytest.mark.parametrize("mode", ["isolated_mm", "portfolio_btc_hedge_mm"])
+def test_portfolio_repeating_the_current_forecast_changes_nothing(mode: str, latency_ms: int) -> None:
+    # The repeated forecast forces a full decision where the replay otherwise only moves the queues. Ticks fall on
+    # whole seconds, so an order with an odd latency never arrives in the same millisecond as one.
+    rng = np.random.default_rng(11)
+    n = 1_500
+    streams: dict[str, RawTickStream] = {}
+    sparse: dict[str, AlphaSignalStream] = {}
+    repeated: dict[str, AlphaSignalStream] = {}
+    for sym in ("BTCUSDT", "ETHUSDT"):
+        ts = 1_711_584_000_000 + 1_000 * np.cumsum(rng.choice([0, 0, 1, 2, 9], n))
+        bid = 1_000 + np.cumsum(np.where(rng.random(n) < 0.06, rng.choice([-1, 1], n), 0))
+        at = np.sort(rng.integers(0, n, n // 4))
+        sell = rng.random(len(at)) < 0.5
+        sizes = rng.uniform(0.5, 6.0, (2, n))
+        streams[sym] = RawTickStream(
+            quote_ts_ms=ts,
+            bid=bid / 10.0,
+            ask=(bid + 1) / 10.0,
+            bid_qty=sizes[0],
+            ask_qty=sizes[1],
+            trade_ts_ms=ts[at],
+            trade_price=(bid[at] + ~sell) / 10.0,
+            trade_qty=rng.uniform(0.05, 3.0, len(at)),
+            trade_is_sell=sell,
+        )
+        sparse_ts = np.arange(ts[0], ts[-1], 9_700, dtype=np.int64)
+        alpha = rng.normal(0.0, 1.0, len(sparse_ts))
+        quiet_ts = np.setdiff1d(ts, np.concatenate((ts[np.diff(bid, prepend=0) != 0], ts[at])))
+        repeated_ts = np.union1d(sparse_ts, quiet_ts)
+        sparse[sym] = AlphaSignalStream(sparse_ts, alpha)
+        repeated[sym] = AlphaSignalStream(
+            repeated_ts, alpha[np.searchsorted(sparse_ts, repeated_ts, side="right") - 1]
+        )
+
+    # Portfolio delta must not steer the quotes here: it moves with the other asset, so a repeated decision could differ.
+    cfg = PortfolioMMConfig(
+        mode=mode,
+        base_config=MarketMakerConfig(
+            strategy="alpha_skew_mm",
+            quote_notional=300.0,
+            max_inventory_notional=1_000.0,
+            order_latency_ms=latency_ms,
+            cancel_latency_ms=latency_ms,
+            quote_refresh_ms=3_000,
+        ),
+        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
+        portfolio_delta_weight=0.0,
+        max_portfolio_beta_delta_usd=1e9,
+        improve_touch_on_portfolio_skew=False,
+        hedge_trigger_usd=500.0,
+    )
+    a = simulate_portfolio_market_maker(streams, cfg, sparse, return_fills=True)
+    b = simulate_portfolio_market_maker(streams, cfg, repeated, return_fills=True)
+    for sym in streams:
+        got, want = a.asset_results[sym].fill_records, b.asset_results[sym].fill_records
+        assert got is not None and want is not None and len(want.fill_ts_ms) > 50
+        np.testing.assert_array_equal(got.fill_ts_ms, want.fill_ts_ms)
+        np.testing.assert_array_equal(got.fill_price, want.fill_price)
+        np.testing.assert_allclose(got.fill_qty, want.fill_qty, rtol=1e-9)
+        assert a.asset_results[sym].cancels_sent == b.asset_results[sym].cancels_sent
+    assert a.hedge_trade_count == b.hedge_trade_count
+    assert (a.hedge_trade_count > 10) == (mode == "portfolio_btc_hedge_mm")
+    assert a.total_net_flattened_pnl_usd == pytest.approx(b.total_net_flattened_pnl_usd)
+
+
+def test_portfolio_quiet_hours_and_days_keep_their_own_pnl_buckets() -> None:
+    hour = 3_600_000
+    quotes = [(h * hour, 100.0, 100.1, 1.0, 1.0) for h in range(30)] + [(29 * hour + 1, 99.0, 99.1, 1.0, 1.0)]
+    streams = {sym: _make_stream(quotes, [(10, 99.9, 5.0, True)]) for sym in ("BTCUSDT", "ETHUSDT")}
+    cfg = PortfolioMMConfig(
+        mode="isolated_mm",
+        base_config=MarketMakerConfig(strategy="naive_mm", order_latency_ms=1, cancel_latency_ms=1),
+        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
+    )
+    raw = simulate_portfolio_market_maker(streams, replace(cfg, coalesce_same_price=False))
+    coalesced = simulate_portfolio_market_maker(streams, cfg)
+    assert len(raw.portfolio_hourly_pnl) == len(coalesced.portfolio_hourly_pnl) == 30
+    assert coalesced.portfolio_hourly_pnl == pytest.approx(raw.portfolio_hourly_pnl)
+    assert coalesced.portfolio_daily_pnl == pytest.approx(raw.portfolio_daily_pnl)
+    for sym in streams:
+        assert coalesced.asset_results[sym].hourly_pnl == pytest.approx(raw.asset_results[sym].hourly_pnl)

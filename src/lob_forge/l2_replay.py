@@ -11,7 +11,8 @@ from lob_forge.data_sources import NormalizedL2Row
 DEFAULT_PRICE_SCALE = 100_000_000
 DEFAULT_SIZE_SCALE = 100_000_000
 DEFAULT_OFI_LEVELS = 5
-MAX_TICK_VALUE = ((1 << 63) - 1) // 4
+INT64_MAX = (1 << 63) - 1
+MAX_TICK_VALUE = INT64_MAX // 4
 
 
 class L2EventType(IntEnum):
@@ -410,6 +411,25 @@ def l2_event_key(row: NormalizedL2Row) -> tuple[Any, ...]:
     )
 
 
+def l2_event_errors(event: Sequence[NormalizedL2Row], identity: tuple[str | None, str | None] | None) -> list[str]:
+    """Row-level faults that both replay engines reject before touching the book."""
+    row = event[0]
+    errors: list[str] = []
+    if not row.venue or not row.symbol:
+        errors.append("L2 event requires venue and symbol")
+    if identity is not None and (row.venue, row.symbol) != identity:
+        errors.append("mixed venue/symbol in one replay stream")
+    first_key = l2_event_key(row)
+    for item in event:
+        try:
+            _validate_row(item)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if l2_event_key(item) != first_key:
+            errors.append("inconsistent message identity")
+    return errors
+
+
 def iter_l2_events(rows: Iterable[NormalizedL2Row], *, max_rows: int | None = None) -> Iterator[list[NormalizedL2Row]]:
     """Yield whole messages only; a row budget never fabricates a partial book update."""
     if max_rows is not None and max_rows <= 0:
@@ -678,20 +698,7 @@ class AtomicOrderBookReplayer:
             self._fail_closed(L2ErrorCode.EMPTY_EVENT)
             raise ValueError("empty L2 event")
         row = event[0]
-        errors: list[str] = []
-        identity = (row.venue, row.symbol)
-        if not row.venue or not row.symbol:
-            errors.append("L2 event requires venue and symbol")
-        if self.identity is not None and identity != self.identity:
-            errors.append("mixed venue/symbol in one replay stream")
-        first_key = l2_event_key(row)
-        for item in event:
-            try:
-                _validate_row(item)
-            except ValueError as exc:
-                errors.append(str(exc))
-            if l2_event_key(item) != first_key:
-                errors.append("inconsistent message identity")
+        errors = l2_event_errors(event, self.identity)
         if errors:
             self._fail_closed(L2ErrorCode.INVALID_CONFIG)
             raise ValueError("; ".join(errors))
@@ -710,7 +717,7 @@ class AtomicOrderBookReplayer:
         )
         if not metrics.ok:
             raise ValueError(error_message(metrics.error_code))
-        self.identity = identity
+        self.identity = (row.venue, row.symbol)
         return self.snapshot(), metrics
 
     def apply_event(self, event: list[NormalizedL2Row]) -> L2BookSnapshot:
@@ -727,9 +734,14 @@ class AtomicOrderBookReplayer:
     ) -> L2ErrorCode:
         if event_type not in (L2EventType.SNAPSHOT, L2EventType.DELTA):
             return L2ErrorCode.INVALID_EVENT_TYPE
-        if exchange_timestamp < 0 or local_timestamp < -1:
+        # The engines share int64 fields, so larger Python integers are invalid here as well.
+        if not 0 <= exchange_timestamp <= INT64_MAX or not -1 <= local_timestamp <= INT64_MAX:
             return L2ErrorCode.INVALID_TIMESTAMP
-        if sequence < -1 or update_id < -1 or (sequence < 0 and update_id < 0):
+        if (
+            not -1 <= sequence <= INT64_MAX
+            or not -1 <= update_id <= INT64_MAX
+            or (sequence < 0 and update_id < 0)
+        ):
             return L2ErrorCode.MISSING_SEQUENCE
         if self.last_timestamp is not None and exchange_timestamp < self.last_timestamp:
             return L2ErrorCode.BACKWARD_TIMESTAMP
@@ -849,8 +861,13 @@ class AtomicOrderBookReplayer:
             else:
                 microprice = nan
                 top_imbalance = nan
-            bid_depth = float(sum(sz for _, sz in top_bids))
-            ask_depth = float(sum(sz for _, sz in top_asks))
+            # Add level by level in double precision, as C++ does. An exact integer sum rounds differently above 2**53.
+            bid_depth = 0.0
+            for _, sz in top_bids:
+                bid_depth += float(sz)
+            ask_depth = 0.0
+            for _, sz in top_asks:
+                ask_depth += float(sz)
             total_depth = bid_depth + ask_depth
             depth_imbalance_k = (bid_depth - ask_depth) / total_depth if total_depth > 0.0 else nan
         else:
