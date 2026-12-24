@@ -466,3 +466,18 @@ def test_portfolio_daily_autocorrelation_uses_econometrics_implementation() -> N
 
     empty_res = simulate_fixed_notional_portfolio([], cfg)
     assert empty_res.daily_autocorrelation == 0.0
+
+
+def test_mtm_equity_includes_entry_costs_of_open_trades() -> None:
+    trades = [Trade(0, 10_000, 1, 100.0, 100.0, notional=500.0), Trade(1_000, 9_000, -1, 100.0, 100.0, notional=500.0)]
+    config = PortfolioConfig(
+        capital=1_000.0, base_notional=500.0, max_notional=500.0, taker_fee_bps=8.0, slippage_bps=2.0
+    )
+
+    result = simulate_fixed_notional_portfolio(trades, config, mark_prices=[(500, 100.0)])
+
+    # The first entry already cost 0.50, so 999.50 of equity cannot margin 1,000 of exposure.
+    assert result.trades[1].mtm_equity_at_entry == pytest.approx(999.5)
+    assert result.trades[1].rejection_reason == "insufficient_initial_margin"
+    assert result.total_net_pnl == pytest.approx(-1.0)
+    assert result.min_mtm_equity == pytest.approx(999.0)
