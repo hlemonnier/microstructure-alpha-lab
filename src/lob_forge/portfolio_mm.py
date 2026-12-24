@@ -1999,6 +1999,9 @@ def _simulate_portfolio_with_buffers(
         hedge_pend_sub_ts = ev_ts
         hedge_pend_act_ts = ev_ts + hedge_lat
         if hedge_lat == 0:
+            if best_asset not in (-1, hedge_idx):
+                # Another asset triggered this hedge, so first apply the coalesced depth updates it would have seen.
+                _sync_gap_for_cross_asset(hedge_st, ev_ts, inclusive=hedge_idx < best_asset)
             return _execute_due_hedge(ev_ts)
         return False
 

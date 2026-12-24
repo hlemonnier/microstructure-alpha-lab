@@ -1242,3 +1242,34 @@ def test_portfolio_coalescing_keeps_the_fill_of_an_order_crossed_in_its_own_mill
         assert want is not None and got is not None and want.fill_ts_ms[0] == 5
         assert np.array_equal(got.fill_ts_ms, want.fill_ts_ms) and np.array_equal(got.fill_price, want.fill_price)
     assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)
+
+
+@pytest.mark.parametrize("trigger_ts", [40, 45])
+def test_zero_latency_hedge_uses_current_depth_when_quotes_are_coalesced(trigger_ts: int) -> None:
+    # BTC repeats its price with changing depth. An ETH fill triggers a hedge inside that coalesced gap.
+    btc = [(30, 99.9, 100.0, 0.054, 2.8), (35, 99.9, 100.0, 1.2, 0.6), (45, 99.9, 100.0, 4.8, 0.6), (75, 99.9, 100.0, 3.8, 0.1)]
+    streams = {
+        "BTCUSDT": _make_stream(btc),
+        "ETHUSDT": _make_stream([(10, 100.1, 100.2, 4.0, 4.0)], [(trigger_ts, 100.0, 1.0, True)]),
+    }
+    base = MarketMakerConfig(
+        strategy="inventory_mm", quote_notional=200.0, max_inventory_notional=1_000.0, order_latency_ms=0, cancel_latency_ms=0
+    )
+
+    def _run(coalesce: bool) -> PortfolioMMResult:
+        cfg = PortfolioMMConfig(
+            mode="portfolio_btc_hedge_mm",
+            hedge_symbol="BTCUSDT",
+            base_config=base,
+            betas={"BTCUSDT": 1.0, "ETHUSDT": 1.3},
+            hedge_trigger_usd=150.0,
+            hedge_target_usd=0.0,
+            coalesce_same_price=coalesce,
+        )
+        return simulate_portfolio_market_maker(streams, cfg, return_fills=True)
+
+    raw, coalesced = _run(False), _run(True)
+    assert raw.hedge_fills is not None and coalesced.hedge_fills is not None
+    assert raw.hedge_fills.exec_ts_ms.tolist() == [trigger_ts]
+    assert coalesced.hedge_fills.exec_price.tolist() == raw.hedge_fills.exec_price.tolist()
+    assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)
