@@ -13,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 
 import numpy as np
+import polars as pl
 import pytest
 import yaml
 
@@ -450,3 +451,31 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
         fig_path = fast_dir / "figures" / fig_name
         assert fig_path.is_file() and fig_path.stat().st_size > 10_000
     assert len(summary["metadata"]["figures"]) == 9
+
+
+def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Path) -> None:
+    runner = _load_study_runner()
+    day, symbol = "2024-03-25", "BTCUSDT"
+    raw_root, processed = tmp_path / "raw", tmp_path / "processed"
+    _populate_synthetic_binance_vision_cache(raw_root, [day], [symbol])
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    cfg["universe"]["symbols"] = [symbol]
+    cfg["study_a_horizon_taker"].update(horizons_ms=[1000, 5000], latencies_ms=[25])
+
+    def _build() -> tuple[int, list[str], float]:
+        runner.build_or_load_daily_caches(cfg, dates=[day], raw_root=raw_root, processed_root=processed)
+        path = processed / f"{symbol}_{day}_targets.parquet"
+        features = pl.read_parquet(processed / f"{symbol}_{day}_features.parquet")
+        return path.stat().st_mtime_ns, pl.read_parquet(path).columns, float(features["spot_ret_1s_bps"].fill_nan(0).sum())
+
+    first = _build()
+    assert _build() == first  # unchanged inputs reuse the cache
+    cfg["study_a_horizon_taker"]["horizons_ms"] = [1000, 2000, 5000]
+    second = _build()
+    assert "mid_ret_L25_H2000" in second[1]
+    cfg["study_c_cross_asset"].update(primary_delay_ms=700, cross_feed_delays_ms=[700])
+    third = _build()
+    assert third[2] != second[2]
+    # The archive itself is an input too.
+    _populate_synthetic_binance_vision_cache(raw_root, ["2024-03-24", day], [symbol])
+    assert _build()[0] != third[0]

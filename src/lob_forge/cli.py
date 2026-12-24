@@ -46,7 +46,7 @@ from lob_forge.l2_replay import (
     L2Side,
     iter_l2_events,
 )
-from lob_forge.l2_study import L2StudyConfig, run_real_l2_study
+from lob_forge.l2_study import L2StudyConfig, _sanitize_json, run_real_l2_study
 from lob_forge.market_maker import (
     AlphaSignalStream,
     EventDrivenAlphaWeights,
@@ -139,9 +139,14 @@ def _write_table(df: pl.DataFrame, path: Path) -> None:
         df.write_csv(path)
 
 
+def _dump_json(payload: Any) -> str:
+    """Serialize as standard JSON, with undefined metrics as null rather than NaN or Infinity."""
+    return json.dumps(_sanitize_json(payload), indent=2, sort_keys=True, allow_nan=False)
+
+
 def _write_json(payload: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(_dump_json(payload) + "\n", encoding="utf-8")
 
 
 def _load_alpha_signals(path: Path) -> AlphaSignalStream:
@@ -212,7 +217,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         "files": records,
     }
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"Fetched {len(records)} {args.market}/{args.dataset} archive(s) for {args.symbol.upper()} "
@@ -267,7 +272,7 @@ def _cmd_build_features(args: argparse.Namespace) -> int:
         "output": str(args.output),
     }
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"Built {payload['rows']:,d} feature rows x {payload['columns']} columns "
@@ -300,7 +305,7 @@ def _cmd_horizon_decay(args: argparse.Namespace) -> int:
             _write_table(decay_results_to_dataframe(points), args.output)
 
     if args.json:
-        print(json.dumps(records, indent=2, sort_keys=True))
+        print(_dump_json(records))
     else:
         print(f"{'L(ms)':>6} {'H(ms)':>7} {'R2':>9} {'Spearman':>9} {'DecSpd(bps)':>12} {'TakerGr(bps)':>13}")
         for pt in points:
@@ -344,8 +349,8 @@ def _cmd_backtest_taker(args: argparse.Namespace) -> int:
             train_size=train_sz,
             validation_size=val_sz,
             test_size=test_sz,
-            prediction_horizon_rows=5,
-            embargo_rows=2,
+            timestamps_ms=ts_arr,
+            label_end_ms=end_arr,
         )
 
     summaries = run_purged_taker_walk_forward(
@@ -363,7 +368,7 @@ def _cmd_backtest_taker(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(records, args.output)
     if args.json:
-        print(json.dumps(records, indent=2, sort_keys=True))
+        print(_dump_json(records))
     else:
         print(f"{'Fee(bps)':>9} {'Trades':>8} {'Win%':>7} {'Net(bps)':>10} {'Mean/Trd':>10} {'HAC_t':>8} {'DSR':>7}")
         for item in summaries:
@@ -440,7 +445,7 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
         if args.output is not None:
             _write_json(payload, args.output)
         if args.json:
-            print(json.dumps(payload, indent=2, sort_keys=True))
+            print(_dump_json(payload))
         else:
             print(
                 f"MM Latency & Pareto Sweep: {len(sweep.latency_curve)} latency points, "
@@ -467,7 +472,7 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"{'Strategy':<18} {'Fills':>7} {'Turnover($)':>13} {'AS_1s(bps)':>11} "
@@ -494,6 +499,8 @@ def _load_normalized_l2_csv(path: Path) -> list[NormalizedL2Row]:
 
 def _cmd_replay_l2(args: argparse.Namespace) -> int:
     rows = _load_normalized_l2_csv(args.input)
+    if len({(row.venue, row.symbol) for row in rows}) > 1:
+        raise ValueError("mixed venue/symbol in one replay stream; split the input by instrument")
     events = list(iter_l2_events(rows))
     backend_pref: Literal["auto", "cpp", "python"] = args.backend
     allow_fallback = backend_pref != "cpp"
@@ -552,7 +559,7 @@ def _cmd_replay_l2(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"Replayed {len(events)} L2 events ({len(rows)} rows) via {backend_used}: "
@@ -585,7 +592,7 @@ def _cmd_l2_study(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         tel = result.pooled_summary["telemetry"]
         print(
@@ -702,7 +709,7 @@ def _cmd_backtest_portfolio_mm(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"{'Mode':<24} {'NetPnL($)':>11} {'MaxDD($)':>10} {'PeakDelta($)':>13} "
@@ -731,7 +738,7 @@ def _cmd_benchmark_cpp(args: argparse.Namespace) -> int:
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         print(
             f"L2 Replay Benchmark ({result.num_events:,d} events, depth={result.depth}, "
@@ -784,6 +791,14 @@ def _cmd_run_study(args: argparse.Namespace) -> int:
 def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
     train_df = _read_table(args.train_features).sort("decision_time_ms")
     eval_df = _read_table(args.eval_features).sort("decision_time_ms")
+    if train_df.height == 0 or eval_df.height == 0:
+        raise ValueError("training and evaluation features must both contain rows")
+    train_ts = train_df["decision_time_ms"].to_numpy().astype(np.int64)
+    eval_start_ts = int(eval_df["decision_time_ms"][0])
+    if int(train_ts[-1]) >= eval_start_ts:
+        raise ValueError("training features must end before evaluation features begin")
+    # Drop training rows whose forward label (entry latency + horizon) reaches the evaluation window.
+    fit_rows = train_ts + int(args.latency_ms) + int(args.purge_ms) < eval_start_ts
 
     if "source_date" not in train_df.columns:
         train_df = train_df.with_columns(pl.lit("train").alias("source_date"))
@@ -814,10 +829,10 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
     y_fast_tr = train_df[y_fast_col].to_numpy().astype(np.float64)
     y_slow_tr = train_df[y_slow_col].to_numpy().astype(np.float64)
     model = fit_dual_horizon_model(
-        x_fast_all[:n_train],
-        y_fast_tr,
-        x_slow_all[:n_train],
-        y_slow_tr,
+        x_fast_all[:n_train][fit_rows],
+        y_fast_tr[fit_rows],
+        x_slow_all[:n_train][fit_rows],
+        y_slow_tr[fit_rows],
         fast_ridge_alpha=float(args.fast_ridge_alpha),
         slow_ridge_alpha=float(args.slow_ridge_alpha),
     )
@@ -873,14 +888,14 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
 
     payload = {
         "symbol": str(args.symbol),
-        "n_train": int(n_train),
+        "n_train": int(np.sum(fit_rows)),
         "n_eval": int(eval_df.height),
         "modes": results_by_mode,
     }
     if args.output is not None:
         _write_json(payload, args.output)
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(_dump_json(payload))
     else:
         for mode_name, mdata in results_by_mode.items():
             hac = cast(dict[str, float], mdata["hourly_hac"])
@@ -1103,6 +1118,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_disloc.add_argument("--maker-fee-bps", type=float, default=0.0)
     p_disloc.add_argument("--latency-ms", type=int, default=25)
     p_disloc.add_argument("--cancel-latency-ms", type=int, default=25)
+    p_disloc.add_argument(
+        "--purge-ms", type=int, default=60000, help="Drop training rows whose label horizon reaches evaluation."
+    )
     p_disloc.add_argument("--max-hold-s", type=int, default=300)
     p_disloc.add_argument("--max-passive-wait-ms", type=int, default=30000)
     p_disloc.add_argument("--order-notional", type=float, default=10000.0)

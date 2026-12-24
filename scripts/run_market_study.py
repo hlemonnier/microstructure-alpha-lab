@@ -105,6 +105,7 @@ from lob_forge.market_maker import (
     fit_event_driven_alpha_weights,
     predict_event_driven_alpha,
     prepare_tick_stream,
+    rebate_fee_key,
     reprice_with_maker_fee,
     run_mm_latency_pareto_sweep,
     run_mm_queue_rebate_frontier,
@@ -338,6 +339,39 @@ def _symbol_tick_lot(cfg: Mapping[str, Any], symbol: str) -> tuple[float, float]
     return float(inst.get("tick_size", 0.1)), float(inst.get("lot_size", 0.001))
 
 
+def _daily_cache_signature(
+    cfg: Mapping[str, Any], *, symbol: str, day: str, raw_root: Path, archive_sha256: Mapping[str, str]
+) -> str:
+    """Digest every configured value and raw archive that determines one cached symbol-day."""
+    universe, study_a, study_b = cfg["universe"], cfg["study_a_horizon_taker"], cfg["study_b_market_making"]
+    archives: dict[str, str] = {}
+    for sym in sorted({symbol, "BTCUSDT"} & set(universe["symbols"])):
+        for market, dataset in (
+            (universe["perp_market"], universe["datasets"]["perp_quotes"]),
+            (universe["perp_market"], universe["datasets"]["perp_trades"]),
+            (universe["spot_market"], universe["datasets"]["spot_trades"]),
+        ):
+            path = _archive_path(raw_root, str(market), str(dataset), sym, day)
+            key = path.relative_to(raw_root).as_posix()
+            archives[key] = archive_sha256.get(key) or sha256_file(path)
+    payload = {
+        "v": 1,
+        "archives": archives,
+        "tick_size": _symbol_tick_lot(cfg, symbol)[0],
+        "decision_grid_ms": cfg["sampling"]["decision_grid_ms"],
+        "max_quote_age_ms": cfg["sampling"]["max_quote_age_ms"],
+        "horizons_ms": study_a["horizons_ms"],
+        "latencies_ms": study_a["latencies_ms"],
+        "primary_latency_ms": study_a["primary_latency_ms"],
+        "exit_horizons_ms": [
+            study_a["primary_horizon_ms"], study_b["alpha_horizon_ms"], study_a.get("online_rls", {}).get("horizon_ms")
+        ],
+        "cross_feed_delays_ms": cfg["study_c_cross_asset"]["cross_feed_delays_ms"],
+        "primary_delay_ms": cfg["study_c_cross_asset"]["primary_delay_ms"],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def build_or_load_daily_caches(
     cfg: Mapping[str, Any],
     *,
@@ -345,8 +379,12 @@ def build_or_load_daily_caches(
     raw_root: Path,
     processed_root: Path,
     recompute: bool = False,
+    archive_sha256: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Single-pass daily ingestion into compact cached feature & multi-(L,H) target parquets."""
+    """Single-pass daily ingestion into compact cached feature & multi-(L,H) target parquets.
+
+    A cached day is reused only while its archives and sampling configuration are unchanged.
+    """
     processed_root.mkdir(parents=True, exist_ok=True)
     symbols: list[str] = list(cfg["universe"]["symbols"])
     perp_market = str(cfg["universe"]["perp_market"])
@@ -370,6 +408,12 @@ def build_or_load_daily_caches(
     }
 
     for day in sorted(set(dates)):
+        signatures = {
+            sym: _daily_cache_signature(
+                cfg, symbol=sym, day=day, raw_root=raw_root, archive_sha256=archive_sha256 or {}
+            )
+            for sym in symbols
+        }
         all_cached = all(
             (processed_root / f"{sym}_{day}_features.parquet").is_file()
             and (processed_root / f"{sym}_{day}_targets.parquet").is_file()
@@ -377,11 +421,15 @@ def build_or_load_daily_caches(
             for sym in symbols
         )
         if all_cached and not recompute:
-            for sym in symbols:
-                meta = json.loads((processed_root / f"{sym}_{day}_meta.json").read_text(encoding="utf-8"))
-                for key in raw_stats[sym]:
-                    raw_stats[sym][key] += int(meta[key])
-            continue
+            metas = {
+                sym: json.loads((processed_root / f"{sym}_{day}_meta.json").read_text(encoding="utf-8"))
+                for sym in symbols
+            }
+            if all(metas[sym].get("cache_signature") == signatures[sym] for sym in symbols):
+                for sym in symbols:
+                    for key in raw_stats[sym]:
+                        raw_stats[sym][key] += int(metas[sym][key])
+                continue
 
         t0 = time.perf_counter()
         day_quotes: dict[str, QuoteTickStream] = {}
@@ -477,6 +525,7 @@ def build_or_load_daily_caches(
             target_df.write_parquet(processed_root / f"{sym}_{day}_targets.parquet")
 
             day_meta = {
+                "cache_signature": signatures[sym],
                 "quote_rows": len(quotes),
                 "perp_trade_rows": len(trades),
                 "spot_trade_rows": len(spot),
@@ -487,7 +536,7 @@ def build_or_load_daily_caches(
                 json.dumps(day_meta, indent=2) + "\n", encoding="utf-8"
             )
             for key in raw_stats[sym]:
-                raw_stats[sym][key] += day_meta[key]
+                raw_stats[sym][key] += int(day_meta[key])
 
         print(f"[cache] Built features+targets for {day} ({len(symbols)} symbols) in {time.perf_counter() - t0:.1f}s", flush=True)
 
@@ -3070,7 +3119,7 @@ def run_study_f_dislocation_alpha(
                 expected_block_size=6.0,
                 samples=boot_samples,
                 seed=seed,
-                annualization_factor=math.sqrt(8_760.0),
+                annualization_factor=8_760.0,
             )
             if len(hr_arr) >= 4
             else None
@@ -4119,11 +4168,11 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             for ri, pt in enumerate(sym_fr["points"]):
                 be_list.append(float(pt["breakeven_maker_fee_bps"]))
                 for ci, mf in enumerate(m_fees_f):
-                    mat[ri, ci] = float(pt["net_pnl_bps_by_fee"].get(f"{mf:+.1f}", 0.0))
+                    mat[ri, ci] = float(pt["net_pnl_bps_by_fee"][rebate_fee_key(mf)])
             vmax = max(0.35, float(np.max(np.abs(mat))))
             im = ax3.imshow(mat, cmap="RdYlGn", vmin=-vmax, vmax=vmax, aspect="auto")
             ax3.set_xticks(np.arange(len(m_fees_f)))
-            ax3.set_xticklabels([f"{f:+.1f}" for f in m_fees_f], fontsize=8.0)
+            ax3.set_xticklabels([rebate_fee_key(f) for f in m_fees_f], fontsize=8.0)
             ax3.set_yticks(np.arange(len(q_scales_f)))
             ax3.set_yticklabels([f"q={q:.2f}\n(BE {be:+.2f})" for q, be in zip(q_scales_f, be_list, strict=True)], fontsize=7.8)
             for ri in range(len(q_scales_f)):
@@ -4217,6 +4266,7 @@ def run_study_from_config(
         raw_root=raw_root,
         processed_root=processed_root,
         recompute=recompute_features,
+        archive_sha256={item["key"]: item["sha256"] for item in provenance["files"]},
     )
 
     symbols = list(cfg["universe"]["symbols"])

@@ -578,7 +578,6 @@ class AtomicOrderBookReplayer:
         if header_err != L2ErrorCode.OK:
             return self._fail_closed(header_err)
 
-        seen: set[tuple[int, int]] = set()
         for side, p_ticks, s_ticks in levels:
             if side not in (L2Side.BID, L2Side.ASK):
                 return self._fail_closed(L2ErrorCode.INVALID_SIDE)
@@ -586,10 +585,8 @@ class AtomicOrderBookReplayer:
                 return self._fail_closed(L2ErrorCode.INVALID_PRICE)
             if s_ticks < 0 or s_ticks >= MAX_TICK_VALUE:
                 return self._fail_closed(L2ErrorCode.INVALID_SIZE)
-            key = (side, p_ticks)
-            if key in seen:
-                return self._fail_closed(L2ErrorCode.DUPLICATE_LEVEL_IN_EVENT)
-            seen.add(key)
+        if len({(side, p_ticks) for side, p_ticks, _ in levels}) != len(levels):
+            return self._fail_closed(L2ErrorCode.DUPLICATE_LEVEL_IN_EVENT)
 
         use_update_id = update_id >= 0
         primary = update_id if use_update_id else sequence

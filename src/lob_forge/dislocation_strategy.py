@@ -230,6 +230,9 @@ class DislocationBacktestResult:
     positive_days: int
     total_days: int
     trades: tuple[DislocationTradeRecord, ...]
+    # Hourly change in fee-bearing notional per unit of entry notional, in bps. Net PnL is linear in the fee rates.
+    hourly_taker_exposure_bps: tuple[float, ...] = ()
+    hourly_maker_exposure_bps: tuple[float, ...] = ()
 
     def to_dict(self, *, include_trades: bool = False) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -653,8 +656,8 @@ def execute_fifo_passive_unwind(
     - Initial queue ahead equals `queue_position_scale * resting_touch_qty` at arrival.
     - Same-price trades deplete queue ahead first, then fill our order (partial fills tracked
       exactly); trade-through and price-through quote updates fill remaining quantity at our
-      resting limit price; same-price top-depth decreases shrink queue ahead multiplicatively
-      by `cancel_ahead_fraction * drop_fraction`.
+      resting limit price; same-price top-depth decreases beyond the traded volume shrink queue
+      ahead multiplicatively by `cancel_ahead_fraction * drop_fraction`.
     - If unfilled quantity remains at `max_end_ts_ms`, a cancel is dispatched and takes
       `cancel_latency_ms` to reach the exchange; fills during `[max_end_ts_ms, cancel_ack_ts]`
       are accounted as cancel-in-flight passive fills, and any remaining quantity flattens via
@@ -695,6 +698,7 @@ def execute_fifo_passive_unwind(
     passive_notional = 0.0
     flight_filled = 0.0
     last_fill_ts = arrive_ts
+    traded_at_limit = 0.0  # Volume printed at our price since the last quote; not a cancellation.
 
     qi_next = qi + 1
     ti = int(np.searchsorted(trades.ts_ms, arrive_ts, side="left"))
@@ -721,6 +725,7 @@ def execute_fifo_passive_unwind(
                     fill = rem_qty
                     q_ahead = 0.0
                 elif abs(px - limit_px) <= 1e-9:
+                    traded_at_limit += qty
                     if qty > q_ahead:
                         fill = min(rem_qty, qty - q_ahead)
                         q_ahead = 0.0
@@ -731,6 +736,7 @@ def execute_fifo_passive_unwind(
                     fill = rem_qty
                     q_ahead = 0.0
                 elif abs(px - limit_px) <= 1e-9:
+                    traded_at_limit += qty
                     if qty > q_ahead:
                         fill = min(rem_qty, qty - q_ahead)
                         q_ahead = 0.0
@@ -766,7 +772,7 @@ def execute_fifo_passive_unwind(
                     and naq < cur_aq
                     and cur_aq > 0.0
                 ):
-                    drop_ratio = (cur_aq - naq) / cur_aq
+                    drop_ratio = max(0.0, cur_aq - naq - traded_at_limit) / cur_aq
                     q_ahead *= max(0.0, 1.0 - float(cancel_ahead_fraction) * drop_ratio)
             else:
                 if na <= limit_px + 1e-12:
@@ -783,10 +789,11 @@ def execute_fifo_passive_unwind(
                     and nbq < cur_bq
                     and cur_bq > 0.0
                 ):
-                    drop_ratio = (cur_bq - nbq) / cur_bq
+                    drop_ratio = max(0.0, cur_bq - nbq - traded_at_limit) / cur_bq
                     q_ahead *= max(0.0, 1.0 - float(cancel_ahead_fraction) * drop_ratio)
 
             cur_bid, cur_ask, cur_bq, cur_aq = nb, na, nbq, naq
+            traded_at_limit = 0.0
 
     taker_filled = 0.0
     taker_notional = 0.0
@@ -889,6 +896,8 @@ def _summarize_trades_and_hours(
     hourly_pnl_bps: list[float],
     daily_pnl_bps: dict[str, float],
     daily_trade_counts: dict[str, int],
+    hourly_taker_exposure_bps: list[float],
+    hourly_maker_exposure_bps: list[float],
     n_trials_dsr: int = 1,
     bootstrap_n_boot: int = 1_000,
     bootstrap_seed: int = 42,
@@ -901,7 +910,7 @@ def _summarize_trades_and_hours(
             expected_block_size=6.0,
             samples=bootstrap_n_boot,
             seed=bootstrap_seed,
-            annualization_factor=math.sqrt(8_760.0),
+            annualization_factor=8_760.0,
         )
         if len(hr_arr) >= 4
         else StationaryBootstrapResult(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 6.0, 0, 0.95)
@@ -979,6 +988,8 @@ def _summarize_trades_and_hours(
         positive_days=pos_days,
         total_days=len(daily_pnl_bps),
         trades=tuple(trades),
+        hourly_taker_exposure_bps=tuple(hourly_taker_exposure_bps),
+        hourly_maker_exposure_bps=tuple(hourly_maker_exposure_bps),
     )
 
 
@@ -995,6 +1006,8 @@ def _simulate_dislocation_session(
     trades_out: list[DislocationTradeRecord],
     hourly_epochs: list[int],
     hourly_pnl_bps: list[float],
+    hourly_taker_exposure_bps: list[float],
+    hourly_maker_exposure_bps: list[float],
 ) -> tuple[float, int]:
     """Run stateful dislocation execution over a single daily UTC session."""
     n_day = int(len(idxs))
@@ -1011,14 +1024,15 @@ def _simulate_dislocation_session(
     entry_fee_usd = 0.0
     entry_decision_ms = 0
     entry_exec_ms = 0
-    entry_local = -1
     entry_p60 = 0.0
     entry_p1 = 0.0
-    last_exit_local = -10_000_000
+    last_exit_ms: int | None = None
 
     realized_day_bps = 0.0
+    realized_taker_bps = 0.0
+    realized_maker_bps = 0.0
     day_trades = 0
-    prev_hr_mtm_bps = 0.0
+    prev_hr = (0.0, 0.0, 0.0)
     cur_hr = int(decision_time_ms[idxs[0]] // 3_600_000)
 
     def _mtm_bps_now(k_idx: int) -> float:
@@ -1036,6 +1050,21 @@ def _simulate_dislocation_session(
             return realized_day_bps + (gross_u - fee_u) / entry_notional * 1e4
         return realized_day_bps
 
+    def _close_hour(k_idx: int | None) -> None:
+        """Book the hour's change in marked PnL and in the notional that carries each fee."""
+        nonlocal prev_hr
+        now = (realized_day_bps, realized_taker_bps, realized_maker_bps)
+        if k_idx is not None and pos != 0:
+            mark = float(exec_quotes.bid[k_idx] if pos == 1 else exec_quotes.ask[k_idx])
+            if math.isfinite(mark):
+                open_taker = (entry_notional + mark * entry_qty) / entry_notional * 1e4
+                now = (_mtm_bps_now(k_idx), realized_taker_bps + open_taker, realized_maker_bps)
+        hourly_epochs.append(cur_hr)
+        hourly_pnl_bps.append(now[0] - prev_hr[0])
+        hourly_taker_exposure_bps.append(now[1] - prev_hr[1])
+        hourly_maker_exposure_bps.append(now[2] - prev_hr[2])
+        prev_hr = now
+
     def _record_closed_trade(
         *,
         exit_ts_ms: int,
@@ -1046,7 +1075,7 @@ def _simulate_dislocation_session(
         flight_qty: float,
         exit_reason: str,
     ) -> float:
-        nonlocal realized_day_bps, day_trades
+        nonlocal realized_day_bps, realized_taker_bps, realized_maker_bps, day_trades
         exit_notional = passive_notional + taker_notional
         vwap_exit = exit_notional / entry_qty
         gross_usd = (
@@ -1087,6 +1116,8 @@ def _simulate_dislocation_session(
             )
         )
         realized_day_bps += net_bps
+        realized_taker_bps += (entry_notional + taker_notional) / entry_notional * 1e4
+        realized_maker_bps += passive_notional / entry_notional * 1e4
         day_trades += 1
         return net_bps
 
@@ -1096,10 +1127,7 @@ def _simulate_dislocation_session(
         ts_k = int(decision_time_ms[k])
         hr = ts_k // 3_600_000
         if hr != cur_hr:
-            mtm = _mtm_bps_now(k)
-            hourly_epochs.append(cur_hr)
-            hourly_pnl_bps.append(mtm - prev_hr_mtm_bps)
-            prev_hr_mtm_bps = mtm
+            _close_hour(k)
             cur_hr = hr
 
         pr60 = float(p60_bps[k])
@@ -1112,7 +1140,7 @@ def _simulate_dislocation_session(
             continue
 
         if pos == 0:
-            if local_i - last_exit_local >= config.cooldown_s:
+            if last_exit_ms is None or ts_k - last_exit_ms >= config.cooldown_s * 1_000:
                 timing_ok_long = (
                     config.mode == "hysteresis_taker" or pr1 >= config.timing_gate_bps
                 )
@@ -1127,7 +1155,6 @@ def _simulate_dislocation_session(
                     entry_fee_usd = entry_notional * taker_rate
                     entry_decision_ms = ts_k
                     entry_exec_ms = ts_k + config.latency_ms
-                    entry_local = local_i
                     entry_p60 = pr60
                     entry_p1 = pr1
                 elif pr60 <= -config.enter_threshold_bps and timing_ok_short:
@@ -1138,15 +1165,13 @@ def _simulate_dislocation_session(
                     entry_fee_usd = entry_notional * taker_rate
                     entry_decision_ms = ts_k
                     entry_exec_ms = ts_k + config.latency_ms
-                    entry_local = local_i
                     entry_p60 = pr60
                     entry_p1 = pr1
         else:
-            held_s = local_i - entry_local
             reverted = (pos == 1 and pr60 <= -config.exit_threshold_bps) or (
                 pos == -1 and pr60 >= config.exit_threshold_bps
             )
-            timed_out_hold = held_s >= config.max_hold_s
+            timed_out_hold = ts_k - entry_decision_ms >= config.max_hold_s * 1_000
             if reverted or timed_out_hold:
                 reason = "signal_reversion" if reverted else "max_hold_timeout"
                 if config.mode == "timed_hybrid":
@@ -1180,11 +1205,9 @@ def _simulate_dislocation_session(
                         local_i += 1
                         next_hr = int(decision_time_ms[idxs[local_i]] // 3_600_000)
                         if next_hr != cur_hr:
-                            hourly_epochs.append(cur_hr)
-                            hourly_pnl_bps.append(realized_day_bps - prev_hr_mtm_bps)
-                            prev_hr_mtm_bps = realized_day_bps
+                            _close_hour(None)
                             cur_hr = next_hr
-                    last_exit_local = local_i
+                    last_exit_ms = int(decision_time_ms[idxs[local_i]])
                 else:
                     ex_px = bk if pos == 1 else ak
                     _record_closed_trade(
@@ -1197,7 +1220,7 @@ def _simulate_dislocation_session(
                         exit_reason=reason,
                     )
                     pos = 0
-                    last_exit_local = local_i
+                    last_exit_ms = ts_k
         local_i += 1
 
     if pos != 0:
@@ -1217,8 +1240,7 @@ def _simulate_dislocation_session(
             )
         pos = 0
 
-    hourly_epochs.append(cur_hr)
-    hourly_pnl_bps.append(realized_day_bps - prev_hr_mtm_bps)
+    _close_hour(None)
     return realized_day_bps, day_trades
 
 
@@ -1263,6 +1285,8 @@ def simulate_dislocation_strategy(
     trades_out: list[DislocationTradeRecord] = []
     hourly_epochs: list[int] = []
     hourly_pnl_bps: list[float] = []
+    hourly_taker: list[float] = []
+    hourly_maker: list[float] = []
     daily_pnl_bps: dict[str, float] = {}
     daily_trade_counts: dict[str, int] = {}
 
@@ -1288,6 +1312,8 @@ def simulate_dislocation_strategy(
             trades_out=trades_out,
             hourly_epochs=hourly_epochs,
             hourly_pnl_bps=hourly_pnl_bps,
+            hourly_taker_exposure_bps=hourly_taker,
+            hourly_maker_exposure_bps=hourly_maker,
         )
         daily_pnl_bps[day_str] = day_bps
         daily_trade_counts[day_str] = day_cnt
@@ -1304,6 +1330,8 @@ def simulate_dislocation_strategy(
         hourly_pnl_bps=hourly_pnl_bps,
         daily_pnl_bps=daily_pnl_bps,
         daily_trade_counts=daily_trade_counts,
+        hourly_taker_exposure_bps=hourly_taker,
+        hourly_maker_exposure_bps=hourly_maker,
         n_trials_dsr=n_trials_dsr,
         bootstrap_n_boot=bootstrap_n_boot,
         bootstrap_seed=bootstrap_seed,
@@ -1328,9 +1356,6 @@ def reprice_dislocation_result(
     maker_rate = float(maker_fee_bps) * 1e-4
     old_taker_rate = result.taker_fee_bps * 1e-4
     old_maker_rate = result.maker_fee_bps * 1e-4
-
-    # Track per-hour fee delta based on trade exit timestamps (matching exact realization timing)
-    hour_delta_map: dict[int, float] = {}
     new_trades: list[DislocationTradeRecord] = []
     daily_pnl: dict[str, float] = {d: 0.0 for d in result.daily_pnl_bps}
     daily_counts: dict[str, int] = dict(result.daily_trade_counts)
@@ -1338,15 +1363,9 @@ def reprice_dislocation_result(
     for tr in result.trades:
         new_entry_fee = tr.entry_notional * taker_rate
         new_exit_fee = tr.passive_exit_notional * maker_rate + tr.taker_exit_notional * taker_rate
-        old_exit_fee = tr.passive_exit_notional * old_maker_rate + tr.taker_exit_notional * old_taker_rate
 
         new_net_usd = tr.gross_pnl_usd - new_entry_fee - new_exit_fee
         new_net_bps = new_net_usd / tr.entry_notional * 1e4
-        old_net_bps = (tr.gross_pnl_usd - tr.entry_notional * old_taker_rate - old_exit_fee) / tr.entry_notional * 1e4
-        delta_bps = new_net_bps - old_net_bps
-
-        ex_hr = int(tr.exit_ts_ms // 3_600_000)
-        hour_delta_map[ex_hr] = hour_delta_map.get(ex_hr, 0.0) + delta_bps
         daily_pnl[tr.session_date] = daily_pnl.get(tr.session_date, 0.0) + new_net_bps
 
         new_trades.append(
@@ -1380,19 +1399,12 @@ def reprice_dislocation_result(
             )
         )
 
-    # Apply fee deltas to hourly series cleanly (fallback to last epoch if exit_ts_ms fell on boundary)
-    epoch_set = set(result.hourly_epochs)
-    last_ep = result.hourly_epochs[-1] if result.hourly_epochs else 0
-    new_hourly: list[float] = []
-    extra_tail = 0.0
-    for ep, delta in hour_delta_map.items():
-        if ep not in epoch_set:
-            extra_tail += delta
-    for idx_h, (ep, val) in enumerate(zip(result.hourly_epochs, result.hourly_pnl_bps, strict=True)):
-        adj = val + hour_delta_map.get(ep, 0.0)
-        if idx_h == len(result.hourly_epochs) - 1 and ep == last_ep:
-            adj += extra_tail
-        new_hourly.append(adj)
+    new_hourly = [
+        pnl - (taker_rate - old_taker_rate) * taker - (maker_rate - old_maker_rate) * maker
+        for pnl, taker, maker in zip(
+            result.hourly_pnl_bps, result.hourly_taker_exposure_bps, result.hourly_maker_exposure_bps, strict=True
+        )
+    ]
 
     return _summarize_trades_and_hours(
         symbol=result.symbol,
@@ -1406,6 +1418,8 @@ def reprice_dislocation_result(
         hourly_pnl_bps=new_hourly,
         daily_pnl_bps=daily_pnl,
         daily_trade_counts=daily_counts,
+        hourly_taker_exposure_bps=list(result.hourly_taker_exposure_bps),
+        hourly_maker_exposure_bps=list(result.hourly_maker_exposure_bps),
         n_trials_dsr=n_trials_dsr,
         bootstrap_n_boot=bootstrap_n_boot,
         bootstrap_seed=bootstrap_seed,
@@ -1453,7 +1467,7 @@ def aggregate_dislocation_portfolio(
             expected_block_size=6.0,
             samples=bootstrap_n_boot,
             seed=bootstrap_seed,
-            annualization_factor=math.sqrt(8_760.0),
+            annualization_factor=8_760.0,
         )
         if len(port_hourly) >= 4
         else StationaryBootstrapResult(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 6.0, 0, 0.95)

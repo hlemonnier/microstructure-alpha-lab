@@ -1303,6 +1303,8 @@ int main(int argc, char **argv) {
     std::vector<CsvRow> pending;
     EventKey current_key;
     bool has_pending = false;
+    std::string venue;
+    std::string symbol;
     int64_t event_index = 0;
     int64_t row_index = 0;
 
@@ -1403,6 +1405,14 @@ int main(int argc, char **argv) {
         const std::string upd = get_cell(cells, columns, "update_id");
         if (!upd.empty() && !parse_int64_strict(upd, r.update_id)) {
             std::cerr << "invalid update_id at row " << row_index << "\n";
+            return 1;
+        }
+
+        if (row_index == 1) {
+            venue = r.venue;
+            symbol = r.symbol;
+        } else if (r.venue != venue || r.symbol != symbol) {
+            std::cerr << "mixed venue/symbol in one replay stream at row " << row_index << "\n";
             return 1;
         }
 

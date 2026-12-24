@@ -1012,6 +1012,7 @@ def add_cross_asset_features(
             d_ts,
             spot_df,
             delay_ms=delay_ms,
+            max_age_ms=max_quote_age_ms,
             source_cols=("mid", "ret_1s_bps", "tfi_1s"),
         )
         spot_mid = joined_spot["mid"]
@@ -1039,6 +1040,7 @@ def add_cross_asset_features(
             d_ts,
             peer_df,
             delay_ms=delay_ms,
+            max_age_ms=max_quote_age_ms,
             source_cols=("ret_1s_bps", "ofi_1s", "tfi_1s"),
         )
         new_cols[f"{peer_prefix}_ret_1s_bps"] = joined_peer["ret_1s_bps"]
@@ -1102,6 +1104,7 @@ def _asof_join_peer_df(
     peer_df: pl.DataFrame,
     *,
     delay_ms: int,
+    max_age_ms: int,
     source_cols: Sequence[str],
 ) -> dict[str, NDArray[np.float64]]:
     if "decision_time_ms" not in peer_df.columns:
@@ -1117,6 +1120,7 @@ def _asof_join_peer_df(
         left_on="_cutoff_ms",
         right_on="decision_time_ms",
         strategy="backward",
+        tolerance=int(max_age_ms),
     )
     return {
         col: np.asarray(joined[col].cast(pl.Float64).fill_null(np.nan).to_numpy(), dtype=np.float64)

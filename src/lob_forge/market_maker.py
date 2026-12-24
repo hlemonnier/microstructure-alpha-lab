@@ -1093,6 +1093,29 @@ def _simulate_with_buffers(
             iq += 1
             next_q_ts = q_ts_list[iq] if iq < n_q else inf_ts
 
+            # Several unchanged-price quotes can share this millisecond at the end of a coalesced gap. An
+            # order activating or decided now must see the first of them, as in uncoalesced replay. The rest
+            # apply through timer_post_raw_idx once the decision is made.
+            if (
+                is_gap
+                and raw_idx > cur_raw_idx + 1
+                and raw_q_ts[raw_idx - 1] == ev_ts
+                and (
+                    run_decision
+                    or bid_pend_act_ts == ev_ts
+                    or ask_pend_act_ts == ev_ts
+                    or (not bid_active and not bid_pend_new)
+                    or (not ask_active and not ask_pend_new)
+                )
+            ):
+                lo = cur_raw_idx + 1
+                first_raw_idx = lo + int(np.searchsorted(raw_q_ts[lo : raw_idx + 1], ev_ts, side="left"))
+                if first_raw_idx < raw_idx:
+                    timer_post_raw_idx = raw_idx
+                    raw_idx = first_raw_idx
+                    new_bq = raw_bq_item(first_raw_idx)
+                    new_aq = raw_aq_item(first_raw_idx)
+
             price_changed = (not has_quote) or (new_bid != cur_bid) or (new_ask != cur_ask)
             cur_bid = new_bid
             cur_ask = new_ask
@@ -1142,6 +1165,9 @@ def _simulate_with_buffers(
                     bid_cxl_flight = False
                     bid_cxl_ts = inf_ts
                     bid_hyst_held = False
+                    abs_inv_now = abs(inv_qty * cur_mid)
+                    if abs_inv_now > peak_abs_inv_notional:
+                        peak_abs_inv_notional = abs_inv_now
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
                     if eq_now > peak_equity:
                         peak_equity = eq_now
@@ -1206,6 +1232,9 @@ def _simulate_with_buffers(
                     ask_cxl_flight = False
                     ask_cxl_ts = inf_ts
                     ask_hyst_held = False
+                    abs_inv_now = abs(inv_qty * cur_mid)
+                    if abs_inv_now > peak_abs_inv_notional:
+                        peak_abs_inv_notional = abs_inv_now
                     eq_now = init_cap + cash_delta + inv_qty * cur_mid
                     if eq_now > peak_equity:
                         peak_equity = eq_now
@@ -2820,6 +2849,11 @@ def _fee_key(fee_bps: float) -> str:
     return f"{fee_bps:.2f}"
 
 
+def rebate_fee_key(fee_bps: float) -> str:
+    """Label a maker tier with one decimal when that is exact, and with every digit otherwise."""
+    return f"{fee_bps:+.1f}" if math.isclose(round(fee_bps, 1), fee_bps, abs_tol=1e-12) else f"{fee_bps:+.10g}"
+
+
 def _clone_config(
     base: MarketMakerConfig,
     *,
@@ -3596,7 +3630,7 @@ def run_mm_queue_rebate_frontier(
         else prepare_tick_stream(stream, signals, coalesce_same_price=base_config.coalesce_same_price)
     )
     buffers = _build_sim_buffers(prepared, base_config.cancel_ahead_fraction)
-    fee_keys = [f"{f:+.1f}" for f in fee_tiers]
+    fee_keys = [rebate_fee_key(f) for f in fee_tiers]
 
     points: list[MMQueueRebatePoint] = []
     for qs in q_scales:
@@ -3649,7 +3683,7 @@ def aggregate_mm_queue_rebate_frontiers(
         raise ValueError("frontiers must be non-empty")
     ref = frontiers[0]
     fee_tiers = ref.maker_fee_tiers_bps
-    fee_keys = [f"{f:+.1f}" for f in fee_tiers]
+    fee_keys = [rebate_fee_key(f) for f in fee_tiers]
 
     grouped: dict[float, list[MMQueueRebatePoint]] = {}
     for fr in frontiers:
@@ -3690,7 +3724,7 @@ def aggregate_mm_queue_rebate_frontiers(
             pnl_bps_map[fkey] = (tot_u / turnover * 10_000.0) if turnover > 0.0 else 0.0
 
         # Exact turnover-weighted zero-fee PnL bps = breakeven maker fee
-        zero_key = f"{0.0:+.1f}"
+        zero_key = rebate_fee_key(0.0)
         if zero_key in pnl_bps_map:
             be_fee = pnl_bps_map[zero_key]
         else:

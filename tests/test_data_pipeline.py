@@ -2,6 +2,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 
 from lob_forge.data_pipeline import (
@@ -295,3 +296,20 @@ def test_forward_targets_exact_alignment_and_decimal_label_parity() -> None:
 
     ev_grid = make_decision_grid(quotes, event_step=2)
     assert len(ev_grid) == 3
+
+
+def test_precomputed_peer_and_spot_frames_expire_like_raw_streams() -> None:
+    """A peer table that stops early must not be carried forward for the rest of the session."""
+    base_ts = 1_711_584_000_000
+    ts = base_ts + np.arange(60, dtype=np.int64) * 1_000
+    bid = 100.0 + 0.01 * np.arange(60)
+    quotes = QuoteTickStream(ts, bid, bid + 0.1, np.full(60, 2.0), np.full(60, 2.0))
+    target = build_microstructure_features(quotes)
+    peer = target.filter(pl.col("decision_time_ms") <= base_ts + 10_000)
+
+    joined = add_cross_asset_features(target, peer_df=peer, spot_df=peer, delay_ms=50, max_quote_age_ms=5_000)
+    cutoff_age = joined["decision_time_ms"].to_numpy() - 50 - (base_ts + 10_000)
+    for col in ("btc_ofi_1s", "btc_ret_1s_bps", "spot_ret_1s_bps", "spot_perp_basis_bps"):
+        finite = np.isfinite(joined[col].to_numpy())
+        assert finite[(cutoff_age > 0) & (cutoff_age <= 5_000)].all(), col
+        assert not finite[cutoff_age > 5_000].any(), col

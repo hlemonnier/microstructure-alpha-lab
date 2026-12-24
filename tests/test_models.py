@@ -644,3 +644,9 @@ def test_online_rls_handles_nan_target_sentinel_exit_timestamps(standardize: str
     )
     assert comp.n_oos_obs == n_day - 5
     assert np.isfinite(comp.best_online_rls.oos_mse)
+
+
+@pytest.mark.parametrize("metric", ["validation_sharpe", "validation_ic", "validation_log_loss"])
+def test_taker_walk_forward_rejects_selection_metrics_it_does_not_compute(metric: str) -> None:
+    with pytest.raises(ValueError, match="supports only"):
+        run_purged_taker_walk_forward(pl.DataFrame(), [], [], selection_metric=metric)
