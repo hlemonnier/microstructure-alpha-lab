@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+import numpy as np
 import pytest
 import yaml
 from test_market_study import _populate_synthetic_binance_vision_cache
@@ -65,6 +66,28 @@ def test_cached_window_matches_the_study_on_the_same_archives(
     assert port["total_trades"] > 0
     assert port["hourly_pnl_bps"] == reference["hourly_pnl_bps"]
     assert port["hourly_hac"] == reference["hourly_hac"]
+
+
+def test_packed_columns_return_the_original_values(replication: ModuleType) -> None:
+    pack = replication.PackedColumn.pack
+    prices = np.asarray([float(text) for text in ("39567.1", "0.0001", "102.35", "7", "39567.1")])
+    packed = pack(prices)
+    assert packed.counts.dtype == np.uint32
+    np.testing.assert_array_equal(packed[:], prices)
+    assert packed[2] == 102.35
+
+    times = np.asarray([1_706_000_000_044, 1_706_000_000_044, 1_706_000_000_050], dtype=np.int64)
+    packed = pack(times)
+    assert int(packed[2]) == times[2]
+    wanted = np.asarray([0, *times, times[-1] + 1, 2**62], dtype=np.int64)
+    for side in ("left", "right"):
+        np.testing.assert_array_equal(
+            np.searchsorted(packed, wanted, side=side), np.searchsorted(times, wanted, side=side)
+        )
+        assert int(np.searchsorted(packed, times[1], side=side)) == np.searchsorted(times, times[1], side=side)
+
+    for unpackable in (np.asarray([1.0 / 3.0]), np.asarray([-1.0]), np.asarray([1e10]), np.asarray([True])):
+        assert pack(unpackable) is None
 
 
 def test_report_keeps_published_days_out_of_the_replication(replication: ModuleType, tmp_path: Path) -> None:

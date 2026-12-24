@@ -13,7 +13,7 @@ Test plan, fixed before any new day was evaluated:
   - The two windows that match the published regimes are reported apart, as a check on this script.
 
 Each window needs 10 days of raw ticks. Archives are deleted once parsed and tick arrays once no later window needs
-them, so the run needs 30 to 45 GB of disk instead of 135 GB. A worker holds one symbol-day in memory: 3 to 4 GB in
+them, so the run needs about 40 GB of disk instead of 135 GB. A worker holds one symbol-day in memory: 3 to 4 GB in
 2023 and up to 6 GB on the busiest days of 2024. An interrupted run resumes from the windows already written.
 """
 
@@ -79,6 +79,45 @@ def _tick_dir(work: Path, symbol: str, day: str) -> Path:
     return work / "ticks" / f"{symbol}_{day}"
 
 
+class PackedColumn:
+    """Times or decimals stored as 4-byte counts, mapped from disk and decoded only where they are read.
+
+    Study F keeps ten days of ticks for three symbols, which does not fit in memory as plain arrays.
+    """
+
+    def __init__(self, counts: NDArray[np.uint32], base: int, decimals: int | None) -> None:
+        self.counts, self.base, self.decimals = counts, base, decimals
+
+    @classmethod
+    def pack(cls, values: NDArray[Any]) -> PackedColumn | None:
+        """Return None unless every value survives the round trip unchanged."""
+        if values.dtype == np.bool_ or not values.size:
+            return None
+        is_time = values.dtype == np.int64
+        for decimals in [None] if is_time else range(9):
+            base = int(values[0]) if is_time else 0
+            scaled = values - base if decimals is None else np.rint(values * 10.0**decimals)
+            if scaled.min() < 0 or scaled.max() >= 2**32:
+                return None
+            column = cls(scaled.astype(np.uint32), base, decimals)
+            if np.array_equal(column[:], values):
+                return column
+        return None
+
+    def __len__(self) -> int:
+        return len(self.counts)
+
+    def __getitem__(self, index: Any) -> Any:
+        if self.decimals is None:
+            return self.counts[index].astype(np.int64) + self.base
+        return self.counts[index] / np.float64(10.0**self.decimals)  # Rounds to the same float as the decimal text.
+
+    def searchsorted(self, times: Any, side: Any = "left", sorter: None = None) -> Any:
+        offset = np.asarray(times, dtype=np.int64) - self.base
+        found = self.counts.searchsorted(np.clip(offset, 0, 2**32 - 1).astype(np.uint32), side=side)
+        return np.where(offset < 0, 0, found)[()]
+
+
 def prepare_symbol_day(cfg: Mapping[str, Any], symbol: str, day: str, work: Path) -> str:
     """Download one symbol-day, cache the Study F inputs and memory-mappable ticks, then drop the archives."""
     done = _tick_dir(work, symbol, day) / "done"
@@ -137,18 +176,29 @@ def prepare_symbol_day(cfg: Mapping[str, Any], symbol: str, day: str, work: Path
     ticks = done.parent
     ticks.mkdir(parents=True, exist_ok=True)
     for prefix, stream, fields in (("q", quotes, QUOTE_FIELDS), ("t", trades, TRADE_FIELDS)):
-        for name in fields:
-            np.save(ticks / f"{prefix}_{name}.npy", getattr(stream, name))
+        _save_ticks(ticks, prefix, {name: getattr(stream, name) for name in fields})
     shutil.rmtree(raw)
     done.touch()
     return f"{symbol} {day} {len(quotes) / 1e6:.1f}M quotes {time.perf_counter() - t0:.0f}s"
 
 
-def _load_ticks(work: Path, path: Path, prefix: str, fields: Sequence[str]) -> dict[str, NDArray[Any]]:
+def _save_ticks(folder: Path, prefix: str, columns: Mapping[str, NDArray[Any]]) -> None:
+    packing: dict[str, list[int | None]] = {}
+    for name, values in columns.items():
+        packed = PackedColumn.pack(values)
+        np.save(folder / f"{prefix}_{name}.npy", values if packed is None else packed.counts)
+        if packed is not None:
+            packing[name] = [packed.base, packed.decimals]
+    (folder / f"{prefix}_packing.json").write_text(json.dumps(packing), encoding="utf-8")
+
+
+def _load_ticks(work: Path, path: Path, prefix: str, fields: Sequence[str]) -> dict[str, Any]:
     symbol, _, day = path.stem.split("-", 2)
     folder = _tick_dir(work, symbol, day)
+    packing = json.loads((folder / f"{prefix}_packing.json").read_text(encoding="utf-8"))
     # A plain array over the mapping: single elements read much faster than through np.memmap.
-    return {name: np.asarray(np.load(folder / f"{prefix}_{name}.npy", mmap_mode="r")) for name in fields}
+    stored = {name: np.asarray(np.load(folder / f"{prefix}_{name}.npy", mmap_mode="r")) for name in fields}
+    return {name: PackedColumn(v, *packing[name]) if name in packing else v for name, v in stored.items()}
 
 
 def evaluate_window(cfg: Mapping[str, Any], window: Sequence[str], work: Path) -> dict[str, Any]:

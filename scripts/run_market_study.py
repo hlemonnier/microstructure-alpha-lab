@@ -4118,11 +4118,11 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             ("timed_hybrid", 1.0, 0.0, "Timed Hybrid (1.0bp / 0.0bp)", PALETTE["teal"], "-"),
             ("timed_hybrid", 2.0, 0.0, "Timed Hybrid (2.0bp / 0.0bp)", PALETTE["navy"], "-"),
         ]
-        vol_reg = (sf.get("regimes") or {}).get("volatile_2024q1", {})
-        vol_h_count = 0
-        if vol_reg:
-            vh_sample = (vol_reg.get("holdout_modes") or {}).get("timed_hybrid", {}).get("taker_1.0_maker_+0.0", {})
-            vol_h_count = len(vh_sample.get("hourly_pnl_bps", []))
+        calm_reg = (sf.get("regimes") or {}).get("calm_2023q3", {})  # The pooled hours run in calendar order.
+        calm_h_count = 0
+        if calm_reg:
+            ch_sample = (calm_reg.get("holdout_modes") or {}).get("timed_hybrid", {}).get("taker_1.0_maker_+0.0", {})
+            calm_h_count = len(ch_sample.get("hourly_pnl_bps", []))
         for m_key, tf, mk_f, lbl, col, ls in eq_curves:
             fkey = f"taker_{tf:.1f}_maker_{mk_f:+.1f}"
             cell = pooled_f.get(m_key, {}).get(fkey)
@@ -4134,12 +4134,12 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             t_val = float(cell["hourly_hac"]["t_stat"])
             ax2.plot(hrs, cum, linestyle=ls, linewidth=2.0, color=col, label=f"{lbl} ({cum[-1]:+.0f}bp, t={t_val:+.2f})")
 
-        if 0 < vol_h_count < 200:
-            ax2.axvline(vol_h_count, color="#64748B", linestyle=":", linewidth=1.2)
+        if 0 < calm_h_count < 200:
+            ax2.axvline(calm_h_count, color="#64748B", linestyle=":", linewidth=1.2)
             ax2.text(
-                vol_h_count + 2.0,
+                calm_h_count + 2.0,
                 0.08,
-                "Volatile → Calm\nHoldout",
+                "Calm → Volatile\nHoldout",
                 transform=ax2.get_xaxis_transform(),
                 va="bottom",
                 fontsize=7.8,
@@ -4185,7 +4185,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             ax3.set_title(f"C. Passive MM Breakeven ({pick_sym}, {reg_short})", fontsize=10.5)
 
         fig.suptitle(
-            "Study F: Overcoming the Taker Fee Wall — Two-Horizon Dislocation Alpha, FIFO Passive Unwind & MM Queue Boundary\n"
+            "Study F: Two-Horizon Dislocation Alpha on 6 Holdout Days (Not Replicated on Later Data) & MM Queue Boundary\n"
             "Dev-Calibrated Thresholds | Exact L=25ms Raw Ticks | Untouched Holdout Across Volatile (Mar 2024) + Calm (Aug 2023)",
             fontsize=11.4,
             fontweight="bold",
