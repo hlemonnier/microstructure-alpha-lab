@@ -13,7 +13,8 @@ Test plan, fixed before any new day was evaluated:
   - The two windows that match the published regimes are reported apart, as a check on this script.
 
 Each window needs 10 days of raw ticks. Archives are deleted once parsed and tick arrays once no later window needs
-them, so the run needs about 30 GB of disk instead of 135 GB.
+them, so the run needs 30 to 45 GB of disk instead of 135 GB. A worker holds one symbol-day in memory: 3 to 4 GB in
+2023 and up to 6 GB on the busiest days of 2024. An interrupted run resumes from the windows already written.
 """
 
 from __future__ import annotations
@@ -276,6 +277,9 @@ def run(cfg: Mapping[str, Any], windows: Sequence[Sequence[str]], work: Path, re
     symbols = [str(s) for s in cfg["study_f_dislocation_alpha"]["symbols"]]
     todo = [w for w in windows if not (results_dir / f"{w[0]}.json").is_file()]
     days = sorted({day for window in todo for day in window})
+    for leftover in (work / "ticks").glob("*_*"):  # ticks of an interrupted run that no open window needs
+        if leftover.name.rsplit("_", 1)[1] not in days:
+            shutil.rmtree(leftover)
     context = multiprocessing.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context, max_tasks_per_child=8) as pool:
         prepared: dict[str, list[concurrent.futures.Future[str]]] = {}
