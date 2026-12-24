@@ -924,7 +924,7 @@ def run_study_a(
     boot_block = float(inf["expected_block_size"])
     seed = int(inf["random_seed"])
     all_dates = list(dev_dates) + list(holdout_dates)
-    ridge_alpha = 100.0
+    ridge_alpha = float(sa["ridge_alpha"])
     n_trials_total = max(1, len(symbols) * 2 * len(fee_grid) * len(thresholds))
 
     per_symbol: dict[str, Any] = {}
@@ -1399,7 +1399,10 @@ def run_study_b(
 
     all_dates = list(dev_dates) + list(holdout_dates)
     per_symbol: dict[str, Any] = {}
-    mm_trials_per_symbol = 6
+    skew_weights = [float(w) for w in sb["alpha_skew_weights"]]
+    # Multiples of the alpha's standard deviation on the calibration day, so the bps threshold adapts to each symbol.
+    threshold_mults = [float(m) for m in sb["alpha_cancel_threshold_std_mults"]]
+    mm_trials_per_symbol = len(skew_weights) * len(threshold_mults)
 
     for sym in symbols:
         t_sym = time.perf_counter()
@@ -1437,8 +1440,8 @@ def run_study_b(
 
         best_params = {"alpha_skew_weight": 1.0, "alpha_cancel_threshold_bps": round(alpha_std, 4)}
         best_score = -math.inf
-        for weight in (1.0, 2.0):
-            for mult in (0.5, 1.0, 1.5):
+        for weight in skew_weights:
+            for mult in threshold_mults:
                 thr = round(float(mult * alpha_std), 4)
                 cand_cfg = MarketMakerConfig(
                     strategy="alpha_skew_mm",

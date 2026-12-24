@@ -128,7 +128,7 @@ study_a_horizon_taker:
   primary_horizon_ms: 5000
   primary_latency_ms: 25
   taker_fee_tiers_bps: [0.0, 0.5, 1.0, 2.0, 4.0]
-  ridge_alphas: [1.0, 10.0, 100.0, 1000.0]
+  ridge_alpha: 100.0
   purge_gap_ms: 60000
   embargo_ms: 60000
   online_rls:
@@ -154,8 +154,8 @@ study_b_market_making:
   markout_horizons_ms: [100, 500, 1000, 5000, 30000]
   quote_notional_usd: 10000.0
   max_inventory_notional_usd: 50000.0
-  alpha_skew_weights: [0.5, 1.0, 2.0]
-  adverse_cancel_thresholds_bps: [0.5, 1.0, 2.0]
+  alpha_skew_weights: [1.0, 2.0]
+  alpha_cancel_threshold_std_mults: [0.5, 1.0, 1.5]
 
 study_b2_mm_frontier:
   enabled: true
