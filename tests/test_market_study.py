@@ -17,6 +17,7 @@ import polars as pl
 import pytest
 import yaml
 
+from lob_forge import binance_vision
 from lob_forge.binance_vision import archive_key
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -479,3 +480,42 @@ def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Pa
     # The archive itself is an input too.
     _populate_synthetic_binance_vision_cache(raw_root, ["2024-03-24", day], [symbol])
     assert _build()[0] != third[0]
+
+
+def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_study_runner()
+    day, symbol = "2024-03-25", "BTCUSDT"
+    source, raw_root = tmp_path / "source", tmp_path / "raw"
+    _populate_synthetic_binance_vision_cache(source, [day], [symbol])
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    cfg["universe"]["symbols"] = [symbol]
+    unpublished: set[str] = set()
+
+    def _download(url: str, destination: Path, **_: object) -> None:
+        destination.write_bytes((source / url.removeprefix(binance_vision.PUBLIC_BASE_URL + "/")).read_bytes())
+
+    monkeypatch.setattr(binance_vision, "_download_url", _download)
+    monkeypatch.setattr(
+        binance_vision,
+        "fetch_checksum",
+        lambda key, **_: None if key in unpublished else binance_vision.sha256_file(source / key),
+    )
+
+    def _verified(**kwargs: object) -> bool:
+        return bool(runner.ensure_archives(cfg, dates=[day], raw_root=raw_root, **kwargs)["checksums_verified"])
+
+    assert _verified() is True  # every archive was downloaded and matched its published digest
+    assert _verified() is False  # all cached, so nothing was compared with a published digest
+    assert _verified(skip_download=True) is False
+    archives = sorted(raw_root.rglob("*.zip"))
+    archives[0].unlink()
+    assert _verified() is False  # one fresh archive does not vouch for the cached ones
+    for path in archives:
+        path.unlink()
+    unpublished.add(archives[0].relative_to(raw_root).as_posix())
+    assert _verified() is False  # Binance publishes no digest for one archive
+    for path in archives:
+        path.unlink()
+    unpublished.clear()
+    cfg["sampling"]["verify_checksums"] = False
+    assert _verified() is False

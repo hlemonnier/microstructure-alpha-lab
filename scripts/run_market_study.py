@@ -48,7 +48,7 @@ from numpy.typing import NDArray
 from scipy import stats
 from sklearn.linear_model import Ridge
 
-from lob_forge.binance_vision import archive_key, download_archive, sha256_file
+from lob_forge.binance_vision import archive_key, download_key_with_status, sha256_file
 from lob_forge.cpp_book import benchmark_l2_replay
 from lob_forge.data_pipeline import (
     BASE_FEATURE_COLS,
@@ -291,19 +291,12 @@ def ensure_archives(
         day, market, dataset, sym = job
         key = archive_key(market=market, frequency="daily", dataset=dataset, symbol=sym, date_value=day)
         dest = raw_root / key
+        checksum_verified = False
         if skip_download:
             if not dest.is_file():
                 raise FileNotFoundError(f"Missing cached archive (--skip-download set): {dest}")
         elif not dest.is_file():
-            dest = download_archive(
-                market=market,
-                frequency="daily",
-                dataset=dataset,
-                symbol=sym,
-                date_value=day,
-                root=raw_root,
-                verify_checksum=verify_cs,
-            )
+            dest, checksum_verified = download_key_with_status(key, raw_root, verify_checksum=verify_cs)
         return {
             "date": day,
             "market": market,
@@ -312,6 +305,7 @@ def ensure_archives(
             "key": key,
             "bytes": int(dest.stat().st_size),
             "sha256": sha256_file(dest),
+            "checksum_verified": checksum_verified,
         }
 
     records: list[dict[str, Any]] = []
@@ -329,7 +323,8 @@ def ensure_archives(
         "file_count": len(records),
         "total_bytes": int(sum(r["bytes"] for r in records)),
         "manifest_sha256": manifest_sha256,
-        "checksums_verified": verify_cs,
+        # True only when this run compared every archive with its published digest. Cached files are not rechecked.
+        "checksums_verified": bool(records) and all(r["checksum_verified"] for r in records),
         "files": records,
     }
 
