@@ -248,7 +248,6 @@ def summarize(cells: Mapping[tuple[str, str], Mapping[str, Any]], *, samples: in
             "trades_by_symbol": dict(cell["trades"]),
             "net_bps": float(hourly.sum()),
             "net_bps_by_symbol": dict(cell["net"]),
-            "gross_bps_by_symbol": dict(cell["gross"]),
             "net_bps_per_trade": float(sum(cell["net"].values()) / trades) if trades else 0.0,
             "hac_t": float(hac.t_stat),
             "hac_p_one_sided": float(hac.p_one_sided),
@@ -265,19 +264,25 @@ def summarize(cells: Mapping[tuple[str, str], Mapping[str, Any]], *, samples: in
 
 
 def pool_windows(results: Sequence[Mapping[str, Any]], *, days: set[str]) -> dict[tuple[str, str], dict[str, Any]]:
-    """Join the holdouts whose days are all in `days`, in time order."""
+    """Join the holdout days that are in `days`, in time order."""
     cells: dict[tuple[str, str], dict[str, Any]] = {}
     for result in sorted(results, key=lambda r: str(r["holdout_dates"][0])):
-        if not set(result["holdout_dates"]) <= days:
+        last_day = str(result["holdout_dates"][-1])
+        kept = [day for day in result["holdout_dates"] if day in days]
+        if not kept:
             continue
         for mode, fees in result["holdout_modes"].items():
             for fee, port in fees.items():
-                cell = cells.setdefault((mode, fee), {"hourly": [], "daily": {}, "trades": {}, "net": {}, "gross": {}})
-                cell["hourly"].extend(port["hourly_pnl_bps"])
-                cell["daily"].update(port["daily_pnl_bps"])
+                cell = cells.setdefault((mode, fee), {"hourly": [], "daily": {}, "trades": {}, "net": {}})
+                for epoch, pnl in zip(port["hourly_epochs"], port["hourly_pnl_bps"], strict=True):
+                    # Fills that land just after the last midnight belong to the last day.
+                    if min(str(np.datetime64(int(epoch), "h").astype("datetime64[D]")), last_day) in kept:
+                        cell["hourly"].append(pnl)
+                cell["daily"].update({day: port["daily_pnl_bps"].get(day, 0.0) for day in kept})
                 for symbol, res in port["per_symbol"].items():
-                    for name, field in (("trades", "n_trades"), ("net", "total_net_bps"), ("gross", "total_gross_bps")):
-                        cell[name][symbol] = cell[name].get(symbol, 0) + res[field]
+                    for name, field in (("trades", "daily_trade_counts"), ("net", "daily_pnl_bps")):
+                        total = sum(res[field].get(day, 0) for day in kept)
+                        cell[name][symbol] = cell[name].get(symbol, 0) + total
     return cells
 
 

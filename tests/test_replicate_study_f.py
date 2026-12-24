@@ -94,11 +94,15 @@ def test_report_keeps_published_days_out_of_the_replication(replication: ModuleT
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
 
     def _window(first: str, pnl: float) -> dict[str, object]:
+        """One trade a day, booked in the first hour, and one last fill just after the final midnight."""
         days = next(w for w in replication.make_windows() if w[0] == first)[replication.DEV_DAYS :]
+        start = int(np.datetime64(days[0], "h").astype(int))
+        daily = dict(zip(days, (pnl, 2.0 * pnl, 5.0 * pnl), strict=True))
         port = {
-            "hourly_pnl_bps": [pnl, 0.0, 2.0 * pnl, 0.0],
-            "daily_pnl_bps": {days[0]: 3.0 * pnl},
-            "per_symbol": {"BTCUSDT": {"n_trades": 2, "total_net_bps": 9.0 * pnl, "total_gross_bps": 10.0 * pnl}},
+            "hourly_epochs": [start, start + 24, start + 48, start + 72],
+            "hourly_pnl_bps": [pnl, 2.0 * pnl, 4.0 * pnl, pnl],
+            "daily_pnl_bps": daily,
+            "per_symbol": {"BTCUSDT": {"daily_trade_counts": dict.fromkeys(days, 1), "daily_pnl_bps": daily}},
         }
         return {
             "holdout_dates": days,
@@ -106,14 +110,21 @@ def test_report_keeps_published_days_out_of_the_replication(replication: ModuleT
             "holdout_modes": {"timed_hybrid": {"taker_1.0_maker_+0.0": port}},
         }
 
-    results = [_window("2023-08-03", 100.0), _window("2023-06-01", -1.0), _window("2023-10-02", -2.0)]
+    # The window of 2023-07-25 holds out 2023-08-01, 02 and 03. The study already used 2023-08-03.
+    results = [_window("2023-08-03", 100.0), _window("2023-07-25", -10.0), _window("2023-06-01", -1.0)]
     report = json.loads(json.dumps(replication.build_report(cfg, results)))
     primary = report["replication"][report["primary_cell"]]
-    assert primary["net_bps"] == -9.0
-    assert primary["trades"] == 4
-    assert report["primary_net_bps_by_month"] == {"2023-06": -3.0, "2023-10": -6.0}
-    assert report["primary_net_bps_by_day"] == {"2023-06-08": -3.0, "2023-10-09": -6.0}
-    assert report["published_holdout_check"][report["primary_cell"]]["net_bps"] == 300.0
+    assert primary["days"] == primary["trades"] == 5
+    assert primary["net_bps"] == primary["net_bps_by_symbol"]["BTCUSDT"] == -8.0 - 30.0
+    assert report["primary_net_bps_by_month"] == {"2023-06": -8.0, "2023-08": -30.0}
+    assert list(report["primary_net_bps_by_day"]) == [
+        "2023-06-08",
+        "2023-06-09",
+        "2023-06-10",
+        "2023-08-01",
+        "2023-08-02",
+    ]
+    assert report["published_holdout_check"][report["primary_cell"]]["net_bps"] == 800.0
 
     figure = tmp_path / "figures" / "replication.png"
     replication.plot_report(report, [replication.make_windows()[26]], figure)
