@@ -118,6 +118,9 @@ class DislocationConfig:
     basis_slow_halflife_s: float = 1_800.0
     cross_asset_delay_ms: int = 1_000
     cross_asset_max_age_ms: int = 5_000
+    # Fill a taker entry only up to this share of the displayed touch; None fills any size. Exits are not capped, and
+    # bps metrics stay per unit of filled notional, so the lost capacity shows in the USD totals.
+    max_entry_touch_fraction: float | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in ("hysteresis_taker", "timed_taker", "timed_hybrid"):
@@ -134,6 +137,8 @@ class DislocationConfig:
             raise ValueError("queue_position_scale must be in [0, 1]")
         if not (0.0 <= self.cancel_ahead_fraction <= 1.0):
             raise ValueError("cancel_ahead_fraction must be in [0, 1]")
+        if self.max_entry_touch_fraction is not None and not (0.0 < self.max_entry_touch_fraction <= 1.0):
+            raise ValueError("max_entry_touch_fraction must be in (0, 1]")
 
 
 @dataclass(frozen=True)
@@ -473,8 +478,9 @@ def build_dislocation_feature_matrices(
 
     ts = df["decision_time_ms"].to_numpy().astype(np.int64)
     basis = df["spot_perp_basis_bps"].to_numpy().astype(np.float64)
-    b_dev_5m, b_z_5m = causal_ewma_deviation_zscore(basis, halflife_steps=basis_fast_halflife_s)
-    b_dev_30m, b_z_30m = causal_ewma_deviation_zscore(basis, halflife_steps=basis_slow_halflife_s)
+    step_s = max(float(np.median(np.diff(ts))) / 1_000.0, 1e-3) if ts.size > 1 else 1.0
+    b_dev_5m, b_z_5m = causal_ewma_deviation_zscore(basis, halflife_steps=basis_fast_halflife_s / step_s)
+    b_dev_30m, b_z_30m = causal_ewma_deviation_zscore(basis, halflife_steps=basis_slow_halflife_s / step_s)
 
     ret_15 = df["ret_15s_bps"].to_numpy().astype(np.float64)
     ret_60 = df["ret_60s_bps"].to_numpy().astype(np.float64)
@@ -510,6 +516,10 @@ def build_dislocation_feature_matrices(
         posinf=0.0,
         neginf=0.0,
     )
+    # Without a recent spot trade the basis is unknown, not zero: leave it to the scaler's training mean.
+    no_basis = ~np.isfinite(basis)
+    x_fast[no_basis, FAST_TIMING_FEATURE_COLS.index("spot_perp_basis_bps")] = np.nan
+    x_slow[no_basis, DISLOCATION_FEATURE_COLS.index("spot_perp_basis_bps")] = np.nan
     return x_fast, x_slow
 
 
@@ -701,7 +711,8 @@ def execute_fifo_passive_unwind(
     traded_at_limit = 0.0  # Volume printed at our price since the last quote; not a cancellation.
 
     qi_next = qi + 1
-    ti = int(np.searchsorted(trades.ts_ms, arrive_ts, side="left"))
+    # Trades precede the quote of the same millisecond, so a queue read from that quote already reflects them.
+    ti = int(np.searchsorted(trades.ts_ms, arrive_ts, side="right" if quotes.ts_ms[qi] == arrive_ts else "left"))
     inf_ts = 1 << 62
 
     while rem_qty > 1e-12:
@@ -829,6 +840,15 @@ def _round_down_lot(qty: float, lot_size: float) -> float:
     if lot_size <= 0.0:
         return qty
     return max(lot_size, math.floor(qty / lot_size + 1e-12) * lot_size)
+
+
+def _taker_entry_qty(price: float, touch_qty: float, config: DislocationConfig) -> float:
+    """Order size in whole lots, cut to the allowed share of the displayed touch; 0.0 when no lot fits."""
+    qty = _round_down_lot(config.order_notional / price, config.lot_size)
+    if config.max_entry_touch_fraction is None:
+        return qty
+    lots_shown = touch_qty * config.max_entry_touch_fraction / config.lot_size
+    return min(qty, math.floor(lots_shown + 1e-12) * config.lot_size) if lots_shown > 0.0 else 0.0
 
 
 def _compute_max_drawdown_bps(hourly_pnl_bps: NDArray[np.float64]) -> float:
@@ -1055,6 +1075,8 @@ def _simulate_dislocation_session(
         nonlocal prev_hr
         now = (realized_day_bps, realized_taker_bps, realized_maker_bps)
         if k_idx is not None and pos != 0:
+            while k_idx > int(idxs[0]) and not bool(exec_quotes.valid[k_idx]):
+                k_idx -= 1  # No quote at the boundary: keep the last mark instead of dropping the open PnL.
             mark = float(exec_quotes.bid[k_idx] if pos == 1 else exec_quotes.ask[k_idx])
             if math.isfinite(mark):
                 open_taker = (entry_notional + mark * entry_qty) / entry_notional * 1e4
@@ -1121,8 +1143,19 @@ def _simulate_dislocation_session(
         day_trades += 1
         return net_bps
 
+    # While flat, only an entry-sized forecast or a new hour can change anything, so jump between those rows.
+    day_hours = decision_time_ms[idxs] // 3_600_000
+    wake_rows = np.flatnonzero(
+        (np.abs(p60_bps[idxs]) >= config.enter_threshold_bps) | (np.diff(day_hours, prepend=day_hours[0]) != 0)
+    )
+
     local_i = 0
     while local_i < n_day:
+        if pos == 0:
+            wake = int(np.searchsorted(wake_rows, local_i))
+            if wake == wake_rows.size:
+                break
+            local_i = int(wake_rows[wake])
         k = int(idxs[local_i])
         ts_k = int(decision_time_ms[k])
         hr = ts_k // 3_600_000
@@ -1147,20 +1180,18 @@ def _simulate_dislocation_session(
                 timing_ok_short = (
                     config.mode == "hysteresis_taker" or pr1 <= -config.timing_gate_bps
                 )
+                side = 0
                 if pr60 >= config.enter_threshold_bps and timing_ok_long:
-                    pos = 1
-                    entry_px = ak
-                    entry_qty = _round_down_lot(config.order_notional / ak, config.lot_size)
-                    entry_notional = entry_qty * entry_px
-                    entry_fee_usd = entry_notional * taker_rate
-                    entry_decision_ms = ts_k
-                    entry_exec_ms = ts_k + config.latency_ms
-                    entry_p60 = pr60
-                    entry_p1 = pr1
+                    side = 1
                 elif pr60 <= -config.enter_threshold_bps and timing_ok_short:
-                    pos = -1
-                    entry_px = bk
-                    entry_qty = _round_down_lot(config.order_notional / bk, config.lot_size)
+                    side = -1
+                fill_px = ak if side == 1 else bk
+                touch_qty = float(exec_quotes.ask_qty[k] if side == 1 else exec_quotes.bid_qty[k])
+                fill_qty = _taker_entry_qty(fill_px, touch_qty, config) if side != 0 else 0.0
+                if fill_qty > 0.0:
+                    pos = side
+                    entry_px = fill_px
+                    entry_qty = fill_qty
                     entry_notional = entry_qty * entry_px
                     entry_fee_usd = entry_notional * taker_rate
                     entry_decision_ms = ts_k
