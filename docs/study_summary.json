@@ -248,7 +248,7 @@
   "metadata": {
     "archive_count": 180,
     "checksums_verified": true,
-    "config_sha256": "1e5ca4e81175c1d38496e94983c798d3e9d0b411e2c64697ee54694c6e3a19c1",
+    "config_sha256": "d062f92dc1b0f3f300c1b51466f094406a5c073802cff3d0b277bfb738eaf4e8",
     "date_rationale": "High-volatility March 2024 regime (final 10 consecutive bookTicker days before Binance Vision discontinuation): 7d Thu-Wed dev + 3d Thu-Sat holdout.",
     "decision_grid_ms": 1000,
     "dev_dates": [
@@ -8823,7 +8823,7 @@
                   "alpha_skew_mm": {
                     "-0.2": {
                       "daily_sharpe": -14.236610179134034,
-                      "hourly_sharpe": -27.403706454935325,
+                      "hourly_sharpe": -38.898849037486386,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -2853.0536146470126,
                       "net_mtm_pnl_usd": -2851.67112282848,
@@ -8843,7 +8843,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -32.03083118535275,
-                      "hourly_sharpe": -137.28772157912135,
+                      "hourly_sharpe": -92.24684267780013,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -19473.39217800962,
                       "net_mtm_pnl_usd": -19472.009686191086,
@@ -8853,7 +8853,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -34.86383614193655,
-                      "hourly_sharpe": -173.93048850453917,
+                      "hourly_sharpe": -100.7538064260593,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -31345.06258041148,
                       "net_mtm_pnl_usd": -31343.680088592948,
@@ -8865,7 +8865,7 @@
                   "inventory_mm": {
                     "-0.2": {
                       "daily_sharpe": -17.40447115052252,
-                      "hourly_sharpe": -32.60794522712478,
+                      "hourly_sharpe": -45.08036087410818,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -5732.984969117051,
                       "net_mtm_pnl_usd": -5731.595435753464,
@@ -8885,7 +8885,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -29.555630640849287,
-                      "hourly_sharpe": -119.21432366412628,
+                      "hourly_sharpe": -80.19587081402274,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -27033.207915499093,
                       "net_mtm_pnl_usd": -27031.8183821355,
@@ -8895,7 +8895,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -31.700676748519758,
-                      "hourly_sharpe": -151.38174657817774,
+                      "hourly_sharpe": -86.50182635856564,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -42247.65287720054,
                       "net_mtm_pnl_usd": -42246.26334383695,
@@ -8907,7 +8907,7 @@
                   "naive_mm": {
                     "-0.2": {
                       "daily_sharpe": -15.458884132736133,
-                      "hourly_sharpe": -26.54291854895364,
+                      "hourly_sharpe": -38.93883745509088,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -5983.3705592901315,
                       "net_mtm_pnl_usd": -5959.053698290145,
@@ -8927,7 +8927,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -31.94245401692766,
-                      "hourly_sharpe": -135.21302830139538,
+                      "hourly_sharpe": -87.82857085808678,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -41473.954906819716,
                       "net_mtm_pnl_usd": -41449.63804581972,
@@ -8937,7 +8937,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -34.26041000215403,
-                      "hourly_sharpe": -170.416463562457,
+                      "hourly_sharpe": -94.6403796508286,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -66824.37229791225,
                       "net_mtm_pnl_usd": -66800.05543691227,
@@ -9404,7 +9404,7 @@
                   "alpha_skew_mm": {
                     "-0.2": {
                       "daily_sharpe": -26.15498886047047,
-                      "hourly_sharpe": -52.79495392560534,
+                      "hourly_sharpe": -64.50498595157946,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -4968.093078394205,
                       "net_mtm_pnl_usd": -4964.525278135856,
@@ -9424,7 +9424,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -36.48627145945681,
-                      "hourly_sharpe": -122.02119000261376,
+                      "hourly_sharpe": -88.28176929922991,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -13053.615338702799,
                       "net_mtm_pnl_usd": -13050.04753844445,
@@ -9434,7 +9434,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -39.409505642088035,
-                      "hourly_sharpe": -157.62705651427234,
+                      "hourly_sharpe": -94.67708426447822,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -18828.988381780367,
                       "net_mtm_pnl_usd": -18825.42058152202,
@@ -9446,7 +9446,7 @@
                   "inventory_mm": {
                     "-0.2": {
                       "daily_sharpe": -25.25399565007002,
-                      "hourly_sharpe": -49.392269343479676,
+                      "hourly_sharpe": -60.11206548716151,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -7923.4140295563475,
                       "net_mtm_pnl_usd": -7918.844598182906,
@@ -9466,7 +9466,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -32.60121162458127,
-                      "hourly_sharpe": -105.17809000031235,
+                      "hourly_sharpe": -76.2121490098316,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -18957.061045049133,
                       "net_mtm_pnl_usd": -18952.491613675695,
@@ -9476,7 +9476,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -34.73186473776799,
-                      "hourly_sharpe": -134.5601266798966,
+                      "hourly_sharpe": -80.67241930365182,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -26838.237484686837,
                       "net_mtm_pnl_usd": -26833.668053313395,
@@ -9488,7 +9488,7 @@
                   "naive_mm": {
                     "-0.2": {
                       "daily_sharpe": -25.76376669649705,
-                      "hourly_sharpe": -50.79271369502983,
+                      "hourly_sharpe": -62.65556515004788,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -11131.906752953366,
                       "net_mtm_pnl_usd": -11112.407835903194,
@@ -9508,7 +9508,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -35.32075898329913,
-                      "hourly_sharpe": -117.95078485135552,
+                      "hourly_sharpe": -84.46336316002917,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -29455.710681273093,
                       "net_mtm_pnl_usd": -29436.21176422292,
@@ -9518,7 +9518,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -37.931525319764546,
-                      "hourly_sharpe": -152.127585765409,
+                      "hourly_sharpe": -90.18122435857101,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -42544.14205864433,
                       "net_mtm_pnl_usd": -42524.643141594155,
@@ -9988,7 +9988,7 @@
                   "alpha_skew_mm": {
                     "-0.2": {
                       "daily_sharpe": -24.98535521735024,
-                      "hourly_sharpe": -91.65219122343613,
+                      "hourly_sharpe": -111.78025765031315,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -22853.517283038185,
                       "net_mtm_pnl_usd": -22846.969511276002,
@@ -10008,7 +10008,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -24.551657609270972,
-                      "hourly_sharpe": -163.36095591176976,
+                      "hourly_sharpe": -119.21260314904795,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -46929.506085983296,
                       "net_mtm_pnl_usd": -46922.958314221105,
@@ -10018,7 +10018,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -24.439951635873427,
-                      "hourly_sharpe": -196.62206244515332,
+                      "hourly_sharpe": -120.76292916132398,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -64126.6409452298,
                       "net_mtm_pnl_usd": -64120.09317346763,
@@ -10030,7 +10030,7 @@
                   "inventory_mm": {
                     "-0.2": {
                       "daily_sharpe": -25.12260155795072,
-                      "hourly_sharpe": -101.88913395555552,
+                      "hourly_sharpe": -124.23464818292588,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -36125.886250026,
                       "net_mtm_pnl_usd": -36120.43840651747,
@@ -10050,7 +10050,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -24.799347347834228,
-                      "hourly_sharpe": -174.98537762205066,
+                      "hourly_sharpe": -128.12243754324368,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -71966.9379951314,
                       "net_mtm_pnl_usd": -71961.49015162287,
@@ -10060,7 +10060,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -24.711967432539847,
-                      "hourly_sharpe": -208.48357172677166,
+                      "hourly_sharpe": -128.79715776616274,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -97567.68924163528,
                       "net_mtm_pnl_usd": -97562.24139812675,
@@ -10072,7 +10072,7 @@
                   "naive_mm": {
                     "-0.2": {
                       "daily_sharpe": -24.58063730250451,
-                      "hourly_sharpe": -106.17398763076581,
+                      "hourly_sharpe": -126.43548665384951,
                       "maker_fee_bps": -0.2,
                       "net_flattened_pnl_usd": -50387.31923684206,
                       "net_mtm_pnl_usd": -50371.374086552874,
@@ -10092,7 +10092,7 @@
                     },
                     "0.5": {
                       "daily_sharpe": -24.671969319012867,
-                      "hourly_sharpe": -175.7566590245927,
+                      "hourly_sharpe": -132.2202044905276,
                       "maker_fee_bps": 0.5,
                       "net_flattened_pnl_usd": -96355.47479342727,
                       "net_mtm_pnl_usd": -96339.52964313811,
@@ -10102,7 +10102,7 @@
                     },
                     "1.0": {
                       "daily_sharpe": -24.697249667211217,
-                      "hourly_sharpe": -208.83146346253855,
+                      "hourly_sharpe": -133.5399718552984,
                       "maker_fee_bps": 1.0,
                       "net_flattened_pnl_usd": -129189.87161955958,
                       "net_mtm_pnl_usd": -129173.9264692704,
@@ -31630,7 +31630,7 @@
             "alpha_skew_mm": {
               "-0.2": {
                 "daily_sharpe": -23.184102911011067,
-                "hourly_sharpe": -68.1235039276599,
+                "hourly_sharpe": -82.98373195148686,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -20248.543316922456,
                 "net_mtm_pnl_usd": -20243.310382764612,
@@ -31650,7 +31650,7 @@
               },
               "0.5": {
                 "daily_sharpe": -31.70478425056146,
-                "hourly_sharpe": -151.38213968412722,
+                "hourly_sharpe": -119.78340408872734,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -65439.40036860202,
                 "net_mtm_pnl_usd": -65434.16743444418,
@@ -31660,7 +31660,7 @@
               },
               "1.0": {
                 "daily_sharpe": -33.4918831966255,
-                "hourly_sharpe": -176.46125043587313,
+                "hourly_sharpe": -127.61090781638578,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -97718.58397694457,
                 "net_mtm_pnl_usd": -97713.35104278671,
@@ -31672,7 +31672,7 @@
             "inventory_mm": {
               "-0.2": {
                 "daily_sharpe": -33.63322664986728,
-                "hourly_sharpe": -104.29677309024218,
+                "hourly_sharpe": -125.9506124314134,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -40773.552502183054,
                 "net_mtm_pnl_usd": -40769.5066268664,
@@ -31692,7 +31692,7 @@
               },
               "0.5": {
                 "daily_sharpe": -39.877290141570455,
-                "hourly_sharpe": -191.80302346136358,
+                "hourly_sharpe": -152.81271091735456,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -108485.23174772246,
                 "net_mtm_pnl_usd": -108481.1858724058,
@@ -31702,7 +31702,7 @@
               },
               "1.0": {
                 "daily_sharpe": -41.27066627162535,
-                "hourly_sharpe": -217.86737195980808,
+                "hourly_sharpe": -158.61423475377566,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -156850.71692310774,
                 "net_mtm_pnl_usd": -156846.67104779108,
@@ -31714,7 +31714,7 @@
             "naive_mm": {
               "-0.2": {
                 "daily_sharpe": -33.65496470715385,
-                "hourly_sharpe": -99.32335023556116,
+                "hourly_sharpe": -122.37367499244596,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -42022.038059297716,
                 "net_mtm_pnl_usd": -42005.96916949322,
@@ -31734,7 +31734,7 @@
               },
               "0.5": {
                 "daily_sharpe": -43.41327118111579,
-                "hourly_sharpe": -212.97212210275478,
+                "hourly_sharpe": -167.92287515512197,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -137922.2727954192,
                 "net_mtm_pnl_usd": -137906.20390561473,
@@ -31744,7 +31744,7 @@
               },
               "1.0": {
                 "daily_sharpe": -45.26355419787258,
-                "hourly_sharpe": -243.11334023774165,
+                "hourly_sharpe": -175.8594049395749,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -206422.44046407743,
                 "net_mtm_pnl_usd": -206406.37157427298,
@@ -31758,7 +31758,7 @@
             "alpha_skew_mm": {
               "-0.2": {
                 "daily_sharpe": -21.91629163377036,
-                "hourly_sharpe": -62.47702649435382,
+                "hourly_sharpe": -78.30735146448305,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -21446.768713596324,
                 "net_mtm_pnl_usd": -21442.354590876916,
@@ -31778,7 +31778,7 @@
               },
               "0.5": {
                 "daily_sharpe": -30.47625094599188,
-                "hourly_sharpe": -145.0013339558187,
+                "hourly_sharpe": -111.70880730941444,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -72612.08260580811,
                 "net_mtm_pnl_usd": -72607.66848308872,
@@ -31788,7 +31788,7 @@
               },
               "1.0": {
                 "daily_sharpe": -32.1916343688316,
-                "hourly_sharpe": -169.4970256011557,
+                "hourly_sharpe": -118.35421967733066,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -109158.7353859594,
                 "net_mtm_pnl_usd": -109154.32126324001,
@@ -31800,7 +31800,7 @@
             "inventory_mm": {
               "-0.2": {
                 "daily_sharpe": -32.09065186140345,
-                "hourly_sharpe": -95.65170658120718,
+                "hourly_sharpe": -118.66173112831183,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -44945.33357614404,
                 "net_mtm_pnl_usd": -44940.38837890103,
@@ -31820,7 +31820,7 @@
               },
               "0.5": {
                 "daily_sharpe": -37.727241254751796,
-                "hourly_sharpe": -179.89886928581467,
+                "hourly_sharpe": -139.54975261018615,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -122074.2715521053,
                 "net_mtm_pnl_usd": -122069.32635486228,
@@ -31830,7 +31830,7 @@
               },
               "1.0": {
                 "daily_sharpe": -38.94581156366664,
-                "hourly_sharpe": -204.784360444741,
+                "hourly_sharpe": -143.8329366737942,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -177166.37010636332,
                 "net_mtm_pnl_usd": -177161.4249091203,
@@ -31842,7 +31842,7 @@
             "naive_mm": {
               "-0.2": {
                 "daily_sharpe": -32.63845905795752,
-                "hourly_sharpe": -89.98635584443743,
+                "hourly_sharpe": -113.62564496218194,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -50993.109344225806,
                 "net_mtm_pnl_usd": -50983.05144118938,
@@ -31862,7 +31862,7 @@
               },
               "0.5": {
                 "daily_sharpe": -40.46977344603431,
-                "hourly_sharpe": -194.43023943515283,
+                "hourly_sharpe": -149.7630415981484,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -165141.83863499959,
                 "net_mtm_pnl_usd": -165131.78073196317,
@@ -31872,7 +31872,7 @@
               },
               "1.0": {
                 "daily_sharpe": -41.91363840192267,
-                "hourly_sharpe": -222.59615216376318,
+                "hourly_sharpe": -156.1388298056988,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -246676.64527126658,
                 "net_mtm_pnl_usd": -246666.58736823013,
@@ -32890,7 +32890,7 @@
             "alpha_skew_mm": {
               "-0.2": {
                 "daily_sharpe": -47.91815652997337,
-                "hourly_sharpe": -143.91672425278455,
+                "hourly_sharpe": -168.28157134101008,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -50102.7692771392,
                 "net_mtm_pnl_usd": -50096.626611150525,
@@ -32910,7 +32910,7 @@
               },
               "0.5": {
                 "daily_sharpe": -51.18543842139622,
-                "hourly_sharpe": -226.6598949333841,
+                "hourly_sharpe": -180.48112925679996,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -101860.66164077027,
                 "net_mtm_pnl_usd": -101854.51897478156,
@@ -32920,7 +32920,7 @@
               },
               "1.0": {
                 "daily_sharpe": -52.09453948141892,
-                "hourly_sharpe": -257.5967123417812,
+                "hourly_sharpe": -183.26577029013495,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -138830.58475764957,
                 "net_mtm_pnl_usd": -138824.4420916609,
@@ -32932,7 +32932,7 @@
             "inventory_mm": {
               "-0.2": {
                 "daily_sharpe": -48.41440082504444,
-                "hourly_sharpe": -147.59544155867155,
+                "hourly_sharpe": -172.4908265384307,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -58180.25971762431,
                 "net_mtm_pnl_usd": -58172.606430562075,
@@ -32952,7 +32952,7 @@
               },
               "0.5": {
                 "daily_sharpe": -51.764274632747075,
-                "hourly_sharpe": -231.61280569346192,
+                "hourly_sharpe": -184.8194834094995,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -118790.50545932283,
                 "net_mtm_pnl_usd": -118782.85217226061,
@@ -32962,7 +32962,7 @@
               },
               "1.0": {
                 "daily_sharpe": -52.6866311257055,
-                "hourly_sharpe": -262.4865541228979,
+                "hourly_sharpe": -187.51233555705244,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -162083.53813196463,
                 "net_mtm_pnl_usd": -162075.8848449024,
@@ -32974,7 +32974,7 @@
             "naive_mm": {
               "-0.2": {
                 "daily_sharpe": -50.33296456046122,
-                "hourly_sharpe": -150.7732463994993,
+                "hourly_sharpe": -173.99600662700095,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -72689.05425446498,
                 "net_mtm_pnl_usd": -72678.85190456579,
@@ -32994,7 +32994,7 @@
               },
               "0.5": {
                 "daily_sharpe": -54.70980300417074,
-                "hourly_sharpe": -240.19382958511895,
+                "hourly_sharpe": -193.07861664560178,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -148066.46511467334,
                 "net_mtm_pnl_usd": -148056.26276477415,
@@ -33004,7 +33004,7 @@
               },
               "1.0": {
                 "daily_sharpe": -55.941067850992994,
-                "hourly_sharpe": -274.5996661133554,
+                "hourly_sharpe": -197.29733025202566,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -201907.47287196503,
                 "net_mtm_pnl_usd": -201897.27052206587,
@@ -33018,7 +33018,7 @@
             "alpha_skew_mm": {
               "-0.2": {
                 "daily_sharpe": -47.2894373754191,
-                "hourly_sharpe": -134.32832688372628,
+                "hourly_sharpe": -159.3124849383478,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -54369.01844541401,
                 "net_mtm_pnl_usd": -54363.74626267514,
@@ -33038,7 +33038,7 @@
               },
               "0.5": {
                 "daily_sharpe": -49.72797301292184,
-                "hourly_sharpe": -214.7958402596592,
+                "hourly_sharpe": -167.7048746019689,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -110950.02086418725,
                 "net_mtm_pnl_usd": -110944.74868144839,
@@ -33048,7 +33048,7 @@
               },
               "1.0": {
                 "daily_sharpe": -50.377288468116916,
-                "hourly_sharpe": -245.25953825223854,
+                "hourly_sharpe": -169.48222337912136,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -151365.0225918824,
                 "net_mtm_pnl_usd": -151359.75040914357,
@@ -33060,7 +33060,7 @@
             "inventory_mm": {
               "-0.2": {
                 "daily_sharpe": -46.771109279573366,
-                "hourly_sharpe": -134.91200733099785,
+                "hourly_sharpe": -158.9007581803459,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -64644.01436025482,
                 "net_mtm_pnl_usd": -64637.03918779589,
@@ -33080,7 +33080,7 @@
               },
               "0.5": {
                 "daily_sharpe": -49.69470458386059,
-                "hourly_sharpe": -215.4376685435797,
+                "hourly_sharpe": -169.58648546020126,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -131669.91265839676,
                 "net_mtm_pnl_usd": -131662.93748593784,
@@ -33090,7 +33090,7 @@
               },
               "1.0": {
                 "daily_sharpe": -50.494020421282436,
-                "hourly_sharpe": -246.17541120404562,
+                "hourly_sharpe": -172.03763668322478,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -179545.55429992673,
                 "net_mtm_pnl_usd": -179538.57912746782,
@@ -33102,7 +33102,7 @@
             "naive_mm": {
               "-0.2": {
                 "daily_sharpe": -48.948749142748575,
-                "hourly_sharpe": -140.15221625809008,
+                "hourly_sharpe": -164.8235865012761,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -83681.36638962511,
                 "net_mtm_pnl_usd": -83665.21664882335,
@@ -33122,7 +33122,7 @@
               },
               "0.5": {
                 "daily_sharpe": -52.219433462049466,
-                "hourly_sharpe": -225.74693295222818,
+                "hourly_sharpe": -177.73696000251658,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -171769.51217430955,
                 "net_mtm_pnl_usd": -171753.36243350778,
@@ -33132,7 +33132,7 @@
               },
               "1.0": {
                 "daily_sharpe": -53.11682713441253,
-                "hourly_sharpe": -258.52814215503037,
+                "hourly_sharpe": -180.6020754284661,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -234689.61630622702,
                 "net_mtm_pnl_usd": -234673.46656542527,
@@ -34147,7 +34147,7 @@
             "alpha_skew_mm": {
               "-0.2": {
                 "daily_sharpe": -269.4957774956459,
-                "hourly_sharpe": -228.87893747237123,
+                "hourly_sharpe": -280.4021410100157,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -94335.31831363947,
                 "net_mtm_pnl_usd": -94329.75135724433,
@@ -34167,7 +34167,7 @@
               },
               "0.5": {
                 "daily_sharpe": -246.07530334511534,
-                "hourly_sharpe": -450.7780489411003,
+                "hourly_sharpe": -307.69344928874597,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -190390.29846453693,
                 "net_mtm_pnl_usd": -190384.7315081418,
@@ -34177,7 +34177,7 @@
               },
               "1.0": {
                 "daily_sharpe": -237.836837877288,
-                "hourly_sharpe": -594.9049129156898,
+                "hourly_sharpe": -312.2184347517592,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -259000.99857232088,
                 "net_mtm_pnl_usd": -258995.43161592574,
@@ -34189,7 +34189,7 @@
             "inventory_mm": {
               "-0.2": {
                 "daily_sharpe": -215.7287256303697,
-                "hourly_sharpe": -250.03864664902517,
+                "hourly_sharpe": -307.5165824746961,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -111521.72832605631,
                 "net_mtm_pnl_usd": -111511.21095252644,
@@ -34209,7 +34209,7 @@
               },
               "0.5": {
                 "daily_sharpe": -206.52101025439202,
-                "hourly_sharpe": -480.1280835808724,
+                "hourly_sharpe": -327.8161180496335,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -223054.1323807097,
                 "net_mtm_pnl_usd": -223043.6150071798,
@@ -34219,7 +34219,7 @@
               },
               "1.0": {
                 "daily_sharpe": -203.6800707735019,
-                "hourly_sharpe": -623.3329223896862,
+                "hourly_sharpe": -329.81254130105884,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -302720.1352768907,
                 "net_mtm_pnl_usd": -302709.61790336086,
@@ -34231,7 +34231,7 @@
             "naive_mm": {
               "-0.2": {
                 "daily_sharpe": -222.40599510680934,
-                "hourly_sharpe": -253.24853210437897,
+                "hourly_sharpe": -299.78229134345776,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -140726.29092374508,
                 "net_mtm_pnl_usd": -140704.17225193977,
@@ -34251,7 +34251,7 @@
               },
               "0.5": {
                 "daily_sharpe": -211.4801805162082,
-                "hourly_sharpe": -470.2968842410606,
+                "hourly_sharpe": -336.2521201700009,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -270852.4481991512,
                 "net_mtm_pnl_usd": -270830.32952734595,
@@ -34261,7 +34261,7 @@
               },
               "1.0": {
                 "daily_sharpe": -207.7646797278894,
-                "hourly_sharpe": -607.3469598099072,
+                "hourly_sharpe": -342.1743281568616,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -363799.70339586993,
                 "net_mtm_pnl_usd": -363777.58472406457,
@@ -34275,7 +34275,7 @@
             "alpha_skew_mm": {
               "-0.2": {
                 "daily_sharpe": -232.51398048142948,
-                "hourly_sharpe": -208.13171162810735,
+                "hourly_sharpe": -262.5550376112198,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -107064.78582644503,
                 "net_mtm_pnl_usd": -107062.37918978953,
@@ -34295,7 +34295,7 @@
               },
               "0.5": {
                 "daily_sharpe": -231.79048972924002,
-                "hourly_sharpe": -421.278883989115,
+                "hourly_sharpe": -276.9915482569805,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -221901.25883590503,
                 "net_mtm_pnl_usd": -221898.85219924952,
@@ -34305,7 +34305,7 @@
               },
               "1.0": {
                 "daily_sharpe": -229.96380605890815,
-                "hourly_sharpe": -561.3067376844965,
+                "hourly_sharpe": -278.4761349772605,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -303927.3109855193,
                 "net_mtm_pnl_usd": -303924.9043488638,
@@ -34317,7 +34317,7 @@
             "inventory_mm": {
               "-0.2": {
                 "daily_sharpe": -194.02925558639794,
-                "hourly_sharpe": -220.49031036470606,
+                "hourly_sharpe": -278.21480415541333,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -127796.38920049768,
                 "net_mtm_pnl_usd": -127785.8988949924,
@@ -34337,7 +34337,7 @@
               },
               "0.5": {
                 "daily_sharpe": -198.4807345949147,
-                "hourly_sharpe": -437.6547515810567,
+                "hourly_sharpe": -288.9368778989228,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -262973.8265368267,
                 "net_mtm_pnl_usd": -262963.3362313214,
@@ -34347,7 +34347,7 @@
               },
               "1.0": {
                 "daily_sharpe": -199.04400989152427,
-                "hourly_sharpe": -575.5555079405867,
+                "hourly_sharpe": -289.1341846697303,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -359529.1389199188,
                 "net_mtm_pnl_usd": -359518.6486144135,
@@ -34359,7 +34359,7 @@
             "naive_mm": {
               "-0.2": {
                 "daily_sharpe": -183.4104374551042,
-                "hourly_sharpe": -218.96581858698806,
+                "hourly_sharpe": -265.07782121812676,
                 "maker_fee_bps": -0.2,
                 "net_flattened_pnl_usd": -169433.7097713698,
                 "net_mtm_pnl_usd": -169403.4114107244,
@@ -34379,7 +34379,7 @@
               },
               "0.5": {
                 "daily_sharpe": -188.91769127247608,
-                "hourly_sharpe": -415.85933041537305,
+                "hourly_sharpe": -289.44727689708157,
                 "maker_fee_bps": 0.5,
                 "net_flattened_pnl_usd": -333182.034659332,
                 "net_mtm_pnl_usd": -333151.7362986866,
@@ -34389,7 +34389,7 @@
               },
               "1.0": {
                 "daily_sharpe": -190.05258901313454,
-                "hourly_sharpe": -541.7866161087429,
+                "hourly_sharpe": -293.4438560491293,
                 "maker_fee_bps": 1.0,
                 "net_flattened_pnl_usd": -450145.12386501936,
                 "net_mtm_pnl_usd": -450114.82550437393,
