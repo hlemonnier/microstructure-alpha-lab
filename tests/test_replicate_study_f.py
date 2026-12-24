@@ -67,7 +67,7 @@ def test_cached_window_matches_the_study_on_the_same_archives(
     assert port["hourly_hac"] == reference["hourly_hac"]
 
 
-def test_report_keeps_published_days_out_of_the_replication(replication: ModuleType) -> None:
+def test_report_keeps_published_days_out_of_the_replication(replication: ModuleType, tmp_path: Path) -> None:
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
 
     def _window(first: str, pnl: float) -> dict[str, object]:
@@ -89,4 +89,9 @@ def test_report_keeps_published_days_out_of_the_replication(replication: ModuleT
     assert primary["net_bps"] == -9.0
     assert primary["trades"] == 4
     assert report["primary_net_bps_by_month"] == {"2023-06": -3.0, "2023-10": -6.0}
+    assert report["primary_net_bps_by_day"] == {"2023-06-08": -3.0, "2023-10-09": -6.0}
     assert report["published_holdout_check"][report["primary_cell"]]["net_bps"] == 300.0
+
+    figure = tmp_path / "figures" / "replication.png"
+    replication.plot_report(report, [replication.make_windows()[26]], figure)
+    assert figure.stat().st_size > 0

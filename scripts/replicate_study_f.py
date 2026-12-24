@@ -33,6 +33,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 import yaml
@@ -243,23 +244,52 @@ def build_report(cfg: Mapping[str, Any], results: Sequence[Mapping[str, Any]]) -
     published = _published_days(cfg)
     holdout_days = {day for r in results for day in r["holdout_dates"]}
     inference = {"samples": int(cfg["inference"]["bootstrap_samples"]), "seed": int(cfg["inference"]["random_seed"])}
-    published_holdouts = {
-        str(day) for regime in cfg["regimes"].values() for day in regime["full"]["holdout_dates"]
-    }
+    published_holdouts = {str(day) for regime in cfg["regimes"].values() for day in regime["full"]["holdout_dates"]}
     mode, fee = PRIMARY_CELL
-    monthly: dict[str, float] = {}
     primary = pool_windows(results, days=holdout_days - published).get(PRIMARY_CELL, {"daily": {}})
-    for day, value in sorted(primary["daily"].items()):
-        monthly[day[:7]] = monthly.get(day[:7], 0.0) + float(value)
+    daily = {day: float(value) for day, value in sorted(primary["daily"].items())}
+    monthly: dict[str, float] = {}
+    for day, value in daily.items():
+        monthly[day[:7]] = monthly.get(day[:7], 0.0) + value
     return {
         "primary_cell": f"{mode}:{fee}",
         "windows": len(results),
-        "replication_days": sorted(holdout_days - published),
         "replication": summarize(pool_windows(results, days=holdout_days - published), **inference),
         "published_holdout_check": summarize(pool_windows(results, days=published_holdouts), **inference),
         "primary_net_bps_by_month": monthly,
+        "primary_net_bps_by_day": daily,
         "selected_thresholds_bps": {str(r["holdout_dates"][0]): r["selected_threshold_bps"] for r in results},
     }
+
+
+def plot_report(report: Mapping[str, Any], published_windows: Sequence[Sequence[str]], path: Path) -> None:
+    """Cumulative net PnL of the primary cell over the unused days, with the published windows marked."""
+    study._configure_matplotlib()
+    days = [np.datetime64(day) for day in report["primary_net_bps_by_day"]]
+    total = np.cumsum(list(report["primary_net_bps_by_day"].values()))
+    fig, ax = plt.subplots(figsize=(9.0, 4.2))
+    ax.plot(days, total, color=study.PALETTE["navy"], linewidth=2.0)
+    ax.axhline(0.0, color="#334155", linewidth=0.9)
+    for window in published_windows:
+        ax.axvspan(np.datetime64(window[0]), np.datetime64(window[-1]), color=study.PALETTE["light_gray"], zorder=0)
+        ax.text(
+            np.datetime64(window[0]) + np.timedelta64(5, "D"),
+            0.6,
+            "Published\nwindow",
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            va="center",
+            fontsize=8,
+            color="#334155",
+        )
+    ax.annotate(f"{total[-1]:+,.0f} bps", (days[-1], total[-1]), xytext=(6, 0), textcoords="offset points", va="center")
+    ax.set_xlim(days[0], days[-1] + np.timedelta64(36, "D"))
+    ax.set_ylabel("Cumulative net PnL (bps)")
+    ax.set_title(f"Study F timed_hybrid on {len(days)} unused days (1.0 bps taker, 0.0 bps maker)", loc="left")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+    plt.close(fig)
 
 
 def _evaluate_to_file(cfg: Mapping[str, Any], window: Sequence[str], work: Path, target: Path) -> str:
@@ -290,7 +320,7 @@ def run(cfg: Mapping[str, Any], windows: Sequence[Sequence[str]], work: Path, re
             for day in days:
                 if day in prepared or day < first_needed:
                     continue
-                if sum(1 for d in prepared if d >= first_needed) >= DEV_DAYS + HOLDOUT_DAYS + 3 * workers:
+                if sum(1 for d in prepared if d >= first_needed) >= DEV_DAYS + HOLDOUT_DAYS + 3:
                     break
                 prepared[day] = [pool.submit(prepare_symbol_day, cfg, s, day, work) for s in symbols]
             for window in list(waiting):
@@ -318,6 +348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=study.REPO_ROOT / "configs" / "study.yaml")
     parser.add_argument("--work-dir", type=Path, default=study.REPO_ROOT / "data" / "processed" / "study_f_replication")
     parser.add_argument("--output", type=Path, default=study.REPO_ROOT / "docs" / "study_f_replication.json")
+    parser.add_argument("--figure", type=Path, default=study.REPO_ROOT / "docs" / "figures" / "study_f_replication.png")
     parser.add_argument("--first-window", default=FIRST_WINDOW)
     parser.add_argument("--last-day", default=LAST_DAY)
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
@@ -331,6 +362,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = build_report(cfg, results)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    published = [[*r["full"]["dev_dates"], *r["full"]["holdout_dates"]] for r in cfg["regimes"].values()]
+    if report["primary_net_bps_by_day"]:
+        plot_report(report, published, args.figure)
     print(json.dumps(report["replication"].get(report["primary_cell"]), indent=2))
     return 0
 
