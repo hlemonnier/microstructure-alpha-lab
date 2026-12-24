@@ -48,7 +48,7 @@ from numpy.typing import NDArray
 from scipy import stats
 from sklearn.linear_model import Ridge
 
-from lob_forge.binance_vision import archive_key, download_archive, sha256_file
+from lob_forge.binance_vision import archive_key, download_key_with_status, sha256_file
 from lob_forge.cpp_book import benchmark_l2_replay
 from lob_forge.data_pipeline import (
     BASE_FEATURE_COLS,
@@ -291,19 +291,12 @@ def ensure_archives(
         day, market, dataset, sym = job
         key = archive_key(market=market, frequency="daily", dataset=dataset, symbol=sym, date_value=day)
         dest = raw_root / key
+        checksum_verified = False
         if skip_download:
             if not dest.is_file():
                 raise FileNotFoundError(f"Missing cached archive (--skip-download set): {dest}")
         elif not dest.is_file():
-            dest = download_archive(
-                market=market,
-                frequency="daily",
-                dataset=dataset,
-                symbol=sym,
-                date_value=day,
-                root=raw_root,
-                verify_checksum=verify_cs,
-            )
+            dest, checksum_verified = download_key_with_status(key, raw_root, verify_checksum=verify_cs)
         return {
             "date": day,
             "market": market,
@@ -312,6 +305,7 @@ def ensure_archives(
             "key": key,
             "bytes": int(dest.stat().st_size),
             "sha256": sha256_file(dest),
+            "checksum_verified": checksum_verified,
         }
 
     records: list[dict[str, Any]] = []
@@ -329,7 +323,8 @@ def ensure_archives(
         "file_count": len(records),
         "total_bytes": int(sum(r["bytes"] for r in records)),
         "manifest_sha256": manifest_sha256,
-        "checksums_verified": verify_cs,
+        # True only when this run compared every archive with its published digest. Cached files are not rechecked.
+        "checksums_verified": bool(records) and all(r["checksum_verified"] for r in records),
         "files": records,
     }
 
@@ -929,7 +924,7 @@ def run_study_a(
     boot_block = float(inf["expected_block_size"])
     seed = int(inf["random_seed"])
     all_dates = list(dev_dates) + list(holdout_dates)
-    ridge_alpha = 100.0
+    ridge_alpha = float(sa["ridge_alpha"])
     n_trials_total = max(1, len(symbols) * 2 * len(fee_grid) * len(thresholds))
 
     per_symbol: dict[str, Any] = {}
@@ -1404,7 +1399,10 @@ def run_study_b(
 
     all_dates = list(dev_dates) + list(holdout_dates)
     per_symbol: dict[str, Any] = {}
-    mm_trials_per_symbol = 6
+    skew_weights = [float(w) for w in sb["alpha_skew_weights"]]
+    # Multiples of the alpha's standard deviation on the calibration day, so the bps threshold adapts to each symbol.
+    threshold_mults = [float(m) for m in sb["alpha_cancel_threshold_std_mults"]]
+    mm_trials_per_symbol = len(skew_weights) * len(threshold_mults)
 
     for sym in symbols:
         t_sym = time.perf_counter()
@@ -1442,8 +1440,8 @@ def run_study_b(
 
         best_params = {"alpha_skew_weight": 1.0, "alpha_cancel_threshold_bps": round(alpha_std, 4)}
         best_score = -math.inf
-        for weight in (1.0, 2.0):
-            for mult in (0.5, 1.0, 1.5):
+        for weight in skew_weights:
+            for mult in threshold_mults:
                 thr = round(float(mult * alpha_std), 4)
                 cand_cfg = MarketMakerConfig(
                     strategy="alpha_skew_mm",

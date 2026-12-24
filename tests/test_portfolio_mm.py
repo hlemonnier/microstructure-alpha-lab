@@ -16,6 +16,7 @@ from lob_forge.market_maker import (
 )
 from lob_forge.portfolio_mm import (
     PortfolioMMConfig,
+    PortfolioMMResult,
     aggregate_portfolio_mm_sessions,
     compare_portfolio_mm_modes,
     estimate_causal_betas,
@@ -1157,3 +1158,118 @@ def test_end_of_gap_duplicate_timestamp_hedge_arrival_parity() -> None:
     assert float(res_coal.hedge_fills.exec_price[0]) == pytest.approx(50_000.0, abs=1e-12)
     assert res_coal.hedge_spread_cost_usd == pytest.approx(res_raw.hedge_spread_cost_usd, abs=1e-12)
     assert res_coal.total_net_flattened_pnl_usd == pytest.approx(res_raw.total_net_flattened_pnl_usd, abs=1e-12)
+
+
+def test_portfolio_maker_fee_repricing_matches_full_resimulation() -> None:
+    sessions = [
+        _build_correlated_macro_scenario(start_ts_ms=1_711_314_000_000 + day * 86_400_000, seed=7 + day) for day in (0, 1)
+    ]  # both start at 21:00 UTC, so each crosses midnight
+
+    def _run(fees: dict[str, float]) -> dict[str, list[PortfolioMMResult]]:
+        base = MarketMakerConfig(strategy="inventory_mm", quote_notional=8_000.0, max_inventory_notional=30_000.0)
+        cfg = PortfolioMMConfig(
+            base_config=base,
+            asset_configs={sym: replace(base, maker_fee_bps=fee) for sym, fee in fees.items()},
+            asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01, "SOLUSDT": 0.001},
+            asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001, "SOLUSDT": 1.0},
+            betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2, "SOLUSDT": 1.5},
+            hedge_trigger_usd=6_000.0,
+            hedge_target_usd=0.0,
+            hedge_cooldown_ms=1_000,
+        )
+        runs = [compare_portfolio_mm_modes(streams, signals, base_config=cfg) for streams, signals in sessions]
+        return {mode: [run[mode] for run in runs] for mode in runs[0]}
+
+    def _assert_same(repriced: PortfolioMMResult, resimulated: PortfolioMMResult) -> None:
+        assert repriced.portfolio_hourly_pnl == pytest.approx(resimulated.portfolio_hourly_pnl, abs=1e-6)
+        assert repriced.portfolio_daily_pnl == pytest.approx(resimulated.portfolio_daily_pnl, abs=1e-6)
+        assert repriced.sampled_equity_usd == pytest.approx(resimulated.sampled_equity_usd, abs=1e-6)
+        for name in (
+            "total_net_flattened_pnl_usd",
+            "portfolio_hourly_sharpe",
+            "portfolio_daily_sharpe",
+            "portfolio_hourly_pnl_std_usd",
+            "portfolio_max_drawdown_usd",
+            "portfolio_max_drawdown_bps_on_capital",
+        ):
+            assert getattr(repriced, name) == pytest.approx(getattr(resimulated, name), rel=1e-7, abs=1e-6), name
+        for sym, want in resimulated.asset_results.items():
+            got = repriced.asset_results[sym]
+            assert got.hourly_pnl == pytest.approx(want.hourly_pnl, abs=1e-6)
+            assert got.max_drawdown_usd == pytest.approx(want.max_drawdown_usd, abs=1e-6)
+
+    symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+    base_runs = _run({"BTCUSDT": 0.0, "ETHUSDT": 1.0, "SOLUSDT": -0.2})
+    target_runs = _run(dict.fromkeys(symbols, -2.0))
+    assert base_runs["portfolio_btc_hedge_mm"][0].hedge_trade_count > 0
+    for mode, base in base_runs.items():
+        target = target_runs[mode]
+        assert len(target[0].portfolio_hourly_pnl) > 4 and len(target[0].portfolio_daily_pnl) == 2
+        assert abs(base[0].portfolio_max_drawdown_usd - target[0].portfolio_max_drawdown_usd) > 1.0
+        repriced = [reprice_portfolio_with_maker_fee(res, -2.0) for res in base]
+        for got, want in zip(repriced, target, strict=True):
+            _assert_same(got, want)
+            assert got.drawdown_reduction_pct is None and got.pnl_variance_reduction_pct is None
+        total = aggregate_portfolio_mm_sessions(target)
+        _assert_same(aggregate_portfolio_mm_sessions(repriced), total)
+        _assert_same(reprice_portfolio_with_maker_fee(aggregate_portfolio_mm_sessions(base), -2.0), total)
+
+
+@pytest.mark.parametrize("mode", ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"])
+def test_portfolio_coalescing_keeps_the_fill_of_an_order_crossed_in_its_own_millisecond(mode: str) -> None:
+    def _stream(step: float, size: float) -> RawTickStream:
+        prices = [(0, 0.0), (0, step), (5, step), (46, step), (90, step)]
+        return _make_stream([(ts, 99.7 + dx, 99.8 + dx, size + i, size - i / 4) for i, (ts, dx) in enumerate(prices)])
+
+    streams = {"BTCUSDT": _stream(-0.1, 2.0), "ETHUSDT": _stream(0.1, 3.0)}
+    base = MarketMakerConfig(
+        strategy="inventory_mm", quote_notional=200.0, max_inventory_notional=1_000.0, order_latency_ms=0, cancel_latency_ms=25
+    )
+
+    def _run(coalesce: bool) -> PortfolioMMResult:
+        cfg = PortfolioMMConfig(
+            mode=mode,
+            hedge_symbol="BTCUSDT",
+            base_config=base,
+            betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
+            coalesce_same_price=coalesce,
+        )
+        return simulate_portfolio_market_maker(streams, cfg, return_fills=True)
+
+    raw, coalesced = _run(False), _run(True)
+    for sym in streams:
+        want, got = raw.asset_results[sym].fill_records, coalesced.asset_results[sym].fill_records
+        assert want is not None and got is not None and want.fill_ts_ms[0] == 5
+        assert np.array_equal(got.fill_ts_ms, want.fill_ts_ms) and np.array_equal(got.fill_price, want.fill_price)
+    assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)
+
+
+@pytest.mark.parametrize("trigger_ts", [40, 45])
+def test_zero_latency_hedge_uses_current_depth_when_quotes_are_coalesced(trigger_ts: int) -> None:
+    # BTC repeats its price with changing depth. An ETH fill triggers a hedge inside that coalesced gap.
+    btc = [(30, 99.9, 100.0, 0.054, 2.8), (35, 99.9, 100.0, 1.2, 0.6), (45, 99.9, 100.0, 4.8, 0.6), (75, 99.9, 100.0, 3.8, 0.1)]
+    streams = {
+        "BTCUSDT": _make_stream(btc),
+        "ETHUSDT": _make_stream([(10, 100.1, 100.2, 4.0, 4.0)], [(trigger_ts, 100.0, 1.0, True)]),
+    }
+    base = MarketMakerConfig(
+        strategy="inventory_mm", quote_notional=200.0, max_inventory_notional=1_000.0, order_latency_ms=0, cancel_latency_ms=0
+    )
+
+    def _run(coalesce: bool) -> PortfolioMMResult:
+        cfg = PortfolioMMConfig(
+            mode="portfolio_btc_hedge_mm",
+            hedge_symbol="BTCUSDT",
+            base_config=base,
+            betas={"BTCUSDT": 1.0, "ETHUSDT": 1.3},
+            hedge_trigger_usd=150.0,
+            hedge_target_usd=0.0,
+            coalesce_same_price=coalesce,
+        )
+        return simulate_portfolio_market_maker(streams, cfg, return_fills=True)
+
+    raw, coalesced = _run(False), _run(True)
+    assert raw.hedge_fills is not None and coalesced.hedge_fills is not None
+    assert raw.hedge_fills.exec_ts_ms.tolist() == [trigger_ts]
+    assert coalesced.hedge_fills.exec_price.tolist() == raw.hedge_fills.exec_price.tolist()
+    assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)

@@ -133,6 +133,20 @@ def download_key(
     checksum_retries: int = 3,
 ) -> Path:
     """Download a Binance Vision object to root/key and optionally verify SHA-256."""
+    return download_key_with_status(
+        key, root, overwrite=overwrite, verify_checksum=verify_checksum, checksum_retries=checksum_retries
+    )[0]
+
+
+def download_key_with_status(
+    key: str,
+    root: Path | str = Path("data/raw"),
+    *,
+    overwrite: bool = False,
+    verify_checksum: bool = True,
+    checksum_retries: int = 3,
+) -> tuple[Path, bool]:
+    """Download like `download_key` and report whether the file matched a published SHA-256."""
     root_path = Path(root)
     destination = root_path / key
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -152,20 +166,20 @@ def download_key(
             )
 
         if not expected:
-            return destination
+            return destination, False
 
         _log_download(f"archive_checksum_start attempt={attempt}/{attempts} key={key}")
         actual = sha256_file(destination)
         if actual.lower() == expected.lower():
             _log_download(f"archive_checksum_ok attempt={attempt}/{attempts} key={key}")
-            return destination
+            return destination, True
 
         if destination.exists():
             destination.unlink()
         if attempt == attempts:
             raise ValueError(f"Checksum mismatch for {destination}: expected {expected}, got {actual}")
 
-    return destination
+    return destination, False
 
 
 def download_archive(

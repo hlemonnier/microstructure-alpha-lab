@@ -12,11 +12,15 @@ from numpy.typing import NDArray
 
 from lob_forge.market_maker import (
     AlphaSignalStream,
+    MakerFeePath,
     MarketMakerConfig,
     MarketMakerFillArrays,
     MarketMakerResult,
     PreparedTickStream,
     RawTickStream,
+    _drawdown_across_hours,
+    _fee_rows,
+    _join_fee_paths,
     aggregate_market_maker_sessions,
     prepare_tick_stream,
     reprice_with_maker_fee,
@@ -156,6 +160,7 @@ class PortfolioMMResult:
     sampled_equity_usd: tuple[float, ...] = ()
     sampled_net_beta_delta_usd: tuple[float, ...] = ()
     sampled_gross_inventory_usd: tuple[float, ...] = ()
+    fee_path: MakerFeePath | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self, *, include_series: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -606,6 +611,7 @@ class _AssetState:
     it: int = 0
     isig: int = 0
     next_q_ts: int = _INF_TS
+    restored_raw_idx: int = -1  # dropped quote put back into the stream because an order is waiting to fill on it
     next_t_ts: int = _INF_TS
     next_s_ts: int = _INF_TS
 
@@ -684,16 +690,26 @@ class _AssetState:
     abs_inv_time_integral: float = 0.0
     first_ts: int = 0
     prev_ts: int = 0
-    peak_equity: float = 0.0
-    max_drawdown: float = 0.0
+    seg_fees: float = 0.0
+    seg_turnover: float = 0.0
+    seg_high: float = 0.0
+    seg_low: float = 0.0
+    seg_drawdown: float = 0.0
+    seg_rows: list[tuple[float, float, float, float, float]] = field(default_factory=list)
     cur_day_id: int = 0
     next_day_ts: int = 0
     day_start_equity: float = 0.0
+    day_start_fees: float = 0.0
+    day_start_turnover: float = 0.0
     daily_pnl_by_id: dict[int, float] = field(default_factory=dict)
+    daily_fees_by_id: dict[int, tuple[float, float]] = field(default_factory=dict)
     cur_hour_id: int = 0
     next_hour_ts: int = 0
     hour_start_equity: float = 0.0
+    hour_start_fees: float = 0.0
+    hour_start_turnover: float = 0.0
     hourly_pnl: list[float] = field(default_factory=list)
+    hourly_fees: list[tuple[float, float]] = field(default_factory=list)
 
     # Compact per-fill parallel lists
     f_ts: list[int] = field(default_factory=list)
@@ -884,7 +900,8 @@ def _init_asset_state(
         next_s_ts=buf.s_ts_list[0] if n_s > 0 else _INF_TS,
         first_ts=first_ts,
         prev_ts=first_ts,
-        peak_equity=init_cap,
+        seg_high=init_cap,
+        seg_low=init_cap,
         cur_day_id=first_ts // 86_400_000,
         next_day_ts=(first_ts // 86_400_000 + 1) * 86_400_000,
         day_start_equity=init_cap,
@@ -1506,6 +1523,32 @@ def _sample_variance(values: Sequence[float]) -> float:
     return sum((val - mean) ** 2 for val in values) / (n - 1)
 
 
+def _start_equity_stretch(st: _AssetState, equity: float) -> None:
+    """Close the equity stretch that a maker fill ends and start the next one."""
+    st.seg_rows.append((st.seg_fees, st.seg_turnover, st.seg_high, st.seg_low, st.seg_drawdown))
+    st.seg_fees = st.total_fees
+    st.seg_turnover = st.turnover
+    st.seg_high = st.seg_low = equity
+    st.seg_drawdown = 0.0
+
+
+def _build_fee_path(
+    hourly: Sequence[tuple[float, float]],
+    daily_by_id: Mapping[int, tuple[float, float]],
+    stretches: Sequence[tuple[float, float, float, float, float]],
+    sampled: Sequence[tuple[float, float]] = (),
+) -> MakerFeePath:
+    return MakerFeePath(
+        hourly=_fee_rows(hourly),
+        daily={
+            datetime.fromtimestamp(day_id * 86_400, tz=timezone.utc).date().isoformat(): booked
+            for day_id, booked in sorted(daily_by_id.items())
+        },
+        sessions=(_fee_rows(stretches, 5),),
+        sampled=_fee_rows(sampled),
+    )
+
+
 def _finalize_asset_result(
     st: _AssetState,
     *,
@@ -1533,12 +1576,19 @@ def _finalize_asset_result(
     net_flattened_pnl = net_mtm_pnl - flatten_cost
 
     final_equity = st.init_cap + net_flattened_pnl
-    peak_eq = st.peak_equity
-    max_dd = st.max_drawdown
-    if final_equity > peak_eq:
-        peak_eq = final_equity
-    elif peak_eq - final_equity > max_dd:
-        max_dd = peak_eq - final_equity
+    last_stretch = (
+        st.seg_fees,
+        st.seg_turnover,
+        max(st.seg_high, final_equity),
+        min(st.seg_low, final_equity),
+        max(st.seg_drawdown, st.seg_high - final_equity),
+    )
+    day_fees = (st.total_fees - st.day_start_fees, st.turnover - st.day_start_turnover)
+    hour_fees = (st.total_fees - st.hour_start_fees, st.turnover - st.hour_start_turnover)
+    fee_path = _build_fee_path(
+        [*st.hourly_fees, hour_fees], {**st.daily_fees_by_id, st.cur_day_id: day_fees}, [*st.seg_rows, last_stretch]
+    )
+    max_dd = fee_path.session_drawdown()
 
     daily_pnl_by_id = dict(st.daily_pnl_by_id)
     daily_pnl_by_id[st.cur_day_id] = daily_pnl_by_id.get(st.cur_day_id, 0.0) + (final_equity - st.day_start_equity)
@@ -1640,6 +1690,7 @@ def _finalize_asset_result(
         initial_capital=st.init_cap,
         session_duration_ms=session_duration_ms,
         fill_records=fill_records,
+        fee_path=fee_path,
     )
 
 
@@ -1780,16 +1831,25 @@ def _simulate_portfolio_with_buffers(
     # Synchronized portfolio-level exposure, equity, drawdown, and bucket PnL tracking.
     port_first_ts = min(st.first_ts for st in assets)
     port_prev_ts = port_first_ts
-    port_peak_equity = port_init_cap
-    port_max_drawdown = 0.0
+    # Equity extremes since the last maker fill on any asset.
+    port_seg_fees = 0.0
+    port_seg_turnover = 0.0
+    port_seg_high = port_init_cap
+    port_seg_low = port_init_cap
+    port_seg_drawdown = 0.0
+    port_seg_rows: list[tuple[float, float, float, float, float]] = []
     port_cur_day_id = port_first_ts // 86_400_000
     port_next_day_ts = (port_cur_day_id + 1) * 86_400_000
     port_day_start_equity = port_init_cap
+    port_day_start_booked = (0.0, 0.0)
     port_daily_pnl_by_id: dict[int, float] = {}
+    port_daily_fees_by_id: dict[int, tuple[float, float]] = {}
     port_cur_hour_id = port_first_ts // 3_600_000
     port_next_hour_ts = (port_cur_hour_id + 1) * 3_600_000
     port_hour_start_equity = port_init_cap
+    port_hour_start_booked = (0.0, 0.0)
     port_hourly_pnl: list[float] = []
+    port_hourly_fees: list[tuple[float, float]] = []
 
     peak_abs_gross_inv = 0.0
     abs_gross_inv_integral = 0.0
@@ -1804,6 +1864,7 @@ def _simulate_portfolio_with_buffers(
     sampled_eq: list[float] = [port_init_cap]
     sampled_delta: list[float] = [0.0]
     sampled_gross: list[float] = [0.0]
+    sampled_fees: list[tuple[float, float]] = [(0.0, 0.0)]
     next_sample_ts = port_first_ts + sample_step_ms
 
     events_processed = 0
@@ -1823,17 +1884,28 @@ def _simulate_portfolio_with_buffers(
                 gross_i += notional_k if notional_k >= 0.0 else -notional_k
         return net_d, gross_i, eq
 
+    def _maker_booked() -> tuple[float, float]:
+        """Maker fees paid and maker turnover so far, across all assets."""
+        return sum(st_k.total_fees for st_k in assets), sum(st_k.turnover for st_k in assets)
+
     def _update_portfolio_extrema() -> None:
-        nonlocal port_peak_equity, port_max_drawdown, peak_abs_gross_inv, peak_abs_net_beta
+        nonlocal port_seg_fees, port_seg_turnover, port_seg_high, port_seg_low, port_seg_drawdown
+        nonlocal peak_abs_gross_inv, peak_abs_net_beta
         if gross_inv_usd > peak_abs_gross_inv:
             peak_abs_gross_inv = gross_inv_usd
         abs_d = net_beta_delta if net_beta_delta >= 0.0 else -net_beta_delta
         if abs_d > peak_abs_net_beta:
             peak_abs_net_beta = abs_d
-        if port_equity > port_peak_equity:
-            port_peak_equity = port_equity
-        elif port_peak_equity - port_equity > port_max_drawdown:
-            port_max_drawdown = port_peak_equity - port_equity
+        fees, turnover = _maker_booked()
+        if turnover != port_seg_turnover:
+            port_seg_rows.append((port_seg_fees, port_seg_turnover, port_seg_high, port_seg_low, port_seg_drawdown))
+            port_seg_fees, port_seg_turnover = fees, turnover
+            port_seg_high = port_seg_low = port_equity
+            port_seg_drawdown = 0.0
+        else:
+            port_seg_drawdown = max(port_seg_drawdown, port_seg_high - port_equity)
+            port_seg_high = max(port_seg_high, port_equity)
+            port_seg_low = min(port_seg_low, port_equity)
 
     def _execute_due_hedge(ev_ts: int) -> bool:
         """Execute pending BTC taker hedge if due at `ev_ts`. Returns True if executed."""
@@ -1927,6 +1999,9 @@ def _simulate_portfolio_with_buffers(
         hedge_pend_sub_ts = ev_ts
         hedge_pend_act_ts = ev_ts + hedge_lat
         if hedge_lat == 0:
+            if best_asset not in (-1, hedge_idx):
+                # Another asset triggered this hedge, so first apply the coalesced depth updates it would have seen.
+                _sync_gap_for_cross_asset(hedge_st, ev_ts, inclusive=hedge_idx < best_asset)
             return _execute_due_hedge(ev_ts)
         return False
 
@@ -2030,6 +2105,7 @@ def _simulate_portfolio_with_buffers(
                     sampled_eq.append(port_equity)
                     sampled_delta.append(net_beta_delta)
                     sampled_gross.append(gross_inv_usd)
+                    sampled_fees.append(_maker_booked())
                     next_sample_ts += sample_step_ms
 
             if ev_ts >= port_next_day_ts:
@@ -2037,6 +2113,12 @@ def _simulate_portfolio_with_buffers(
                 port_daily_pnl_by_id[port_cur_day_id] = port_daily_pnl_by_id.get(port_cur_day_id, 0.0) + (
                     port_equity - port_day_start_equity
                 )
+                booked = _maker_booked()
+                port_daily_fees_by_id[port_cur_day_id] = (
+                    booked[0] - port_day_start_booked[0],
+                    booked[1] - port_day_start_booked[1],
+                )
+                port_day_start_booked = booked
                 port_day_start_equity = port_equity
                 port_cur_day_id = p_day
                 port_next_day_ts = (p_day + 1) * 86_400_000
@@ -2044,6 +2126,9 @@ def _simulate_portfolio_with_buffers(
             if ev_ts >= port_next_hour_ts:
                 p_hour = ev_ts // 3_600_000
                 port_hourly_pnl.append(port_equity - port_hour_start_equity)
+                booked = _maker_booked()
+                port_hourly_fees.append((booked[0] - port_hour_start_booked[0], booked[1] - port_hour_start_booked[1]))
+                port_hour_start_booked = booked
                 port_hour_start_equity = port_equity
                 port_cur_hour_id = p_hour
                 port_next_hour_ts = (p_hour + 1) * 3_600_000
@@ -2114,14 +2199,23 @@ def _simulate_portfolio_with_buffers(
                 st.daily_pnl_by_id[st.cur_day_id] = st.daily_pnl_by_id.get(st.cur_day_id, 0.0) + (
                     eq_now - st.day_start_equity
                 )
+                st.daily_fees_by_id[st.cur_day_id] = (
+                    st.total_fees - st.day_start_fees,
+                    st.turnover - st.day_start_turnover,
+                )
                 st.day_start_equity = eq_now
+                st.day_start_fees = st.total_fees
+                st.day_start_turnover = st.turnover
                 st.cur_day_id = day_id
                 st.next_day_ts = (day_id + 1) * 86_400_000
             if ev_ts >= st.next_hour_ts:
                 hour_id = ev_ts // 3_600_000
                 eq_now = st.init_cap + st.cash_delta + inv_n_now
                 st.hourly_pnl.append(eq_now - st.hour_start_equity)
+                st.hourly_fees.append((st.total_fees - st.hour_start_fees, st.turnover - st.hour_start_turnover))
                 st.hour_start_equity = eq_now
+                st.hour_start_fees = st.total_fees
+                st.hour_start_turnover = st.turnover
                 st.cur_hour_id = hour_id
                 st.next_hour_ts = (hour_id + 1) * 3_600_000
 
@@ -2262,10 +2356,7 @@ def _simulate_portfolio_with_buffers(
                         if abs_inv_now > st.peak_abs_inv_notional:
                             st.peak_abs_inv_notional = abs_inv_now
                         eq_now = st.init_cap + st.cash_delta + inv_n
-                        if eq_now > st.peak_equity:
-                            st.peak_equity = eq_now
-                        elif st.peak_equity - eq_now > st.max_drawdown:
-                            st.max_drawdown = st.peak_equity - eq_now
+                        _start_equity_stretch(st, eq_now)
                         run_decision = True
                         had_fill = True
 
@@ -2318,22 +2409,30 @@ def _simulate_portfolio_with_buffers(
                         if abs_inv_now > st.peak_abs_inv_notional:
                             st.peak_abs_inv_notional = abs_inv_now
                         eq_now = st.init_cap + st.cash_delta + inv_n
-                        if eq_now > st.peak_equity:
-                            st.peak_equity = eq_now
-                        elif st.peak_equity - eq_now > st.max_drawdown:
-                            st.max_drawdown = st.peak_equity - eq_now
+                        _start_equity_stretch(st, eq_now)
                         run_decision = True
                         had_fill = True
         elif best_kind == 2:
             iq = st.iq
-            new_bid = st.q_bid_list[iq]
-            new_ask = st.q_ask_list[iq]
-            new_bq = st.q_bq_list[iq]
-            new_aq = st.q_aq_list[iq]
-            is_gap = st.q_is_gap_list[iq]
-            raw_idx = st.q_kept_list[iq]
-            iq += 1
-            st.iq = iq
+            if st.restored_raw_idx >= 0:
+                raw_idx = st.restored_raw_idx
+                st.restored_raw_idx = -1
+                new_bid = st.cur_bid
+                new_ask = st.cur_ask
+                new_bq = float(st.raw_bq_arr[raw_idx])
+                new_aq = float(st.raw_aq_arr[raw_idx])
+                is_gap = True
+                same_ms = st.raw_q_ts[raw_idx : st.q_kept_list[iq]]
+                timer_post_raw_idx = raw_idx + int(same_ms.searchsorted(ev_ts, "right")) - 1
+            else:
+                new_bid = st.q_bid_list[iq]
+                new_ask = st.q_ask_list[iq]
+                new_bq = st.q_bq_list[iq]
+                new_aq = st.q_aq_list[iq]
+                is_gap = st.q_is_gap_list[iq]
+                raw_idx = st.q_kept_list[iq]
+                iq += 1
+                st.iq = iq
             nq = st.q_ts_list[iq] if iq < st.n_q else _INF_TS
             st.next_q_ts = nq
             ns = st.next_s_ts
@@ -2379,10 +2478,13 @@ def _simulate_portfolio_with_buffers(
                     if abs_inv_now > st.peak_abs_inv_notional:
                         st.peak_abs_inv_notional = abs_inv_now
                     eq_now = st.init_cap + st.cash_delta + inv_n
-                    if eq_now > st.peak_equity:
-                        st.peak_equity = eq_now
-                    elif st.peak_equity - eq_now > st.max_drawdown:
-                        st.max_drawdown = st.peak_equity - eq_now
+                    if eq_now > st.seg_high:
+                        st.seg_high = eq_now
+                    else:
+                        if st.seg_high - eq_now > st.seg_drawdown:
+                            st.seg_drawdown = st.seg_high - eq_now
+                        if eq_now < st.seg_low:
+                            st.seg_low = eq_now
                 tot_q_a = st.inv_qty + (hedge_inv_qty if best_asset == hedge_idx else 0.0)
                 if tot_q_a != 0.0 and was_has_quote:
                     d_mid = new_mid - old_mid
@@ -2399,10 +2501,13 @@ def _simulate_portfolio_with_buffers(
                         new_abs_delta = net_beta_delta if net_beta_delta >= 0.0 else -net_beta_delta
                         if new_abs_delta > peak_abs_net_beta:
                             peak_abs_net_beta = new_abs_delta
-                        if port_equity > port_peak_equity:
-                            port_peak_equity = port_equity
-                        elif port_peak_equity - port_equity > port_max_drawdown:
-                            port_max_drawdown = port_peak_equity - port_equity
+                        if port_equity > port_seg_high:
+                            port_seg_high = port_equity
+                        else:
+                            if port_seg_high - port_equity > port_seg_drawdown:
+                                port_seg_drawdown = port_seg_high - port_equity
+                            if port_equity < port_seg_low:
+                                port_seg_low = port_equity
                         if portfolio_aware and (
                             (prev_abs_delta < max_port_beta <= new_abs_delta)
                             or (prev_abs_delta >= max_port_beta > new_abs_delta)
@@ -2446,10 +2551,7 @@ def _simulate_portfolio_with_buffers(
                     if abs_inv_now > st.peak_abs_inv_notional:
                         st.peak_abs_inv_notional = abs_inv_now
                     eq_now = st.init_cap + st.cash_delta + inv_n
-                    if eq_now > st.peak_equity:
-                        st.peak_equity = eq_now
-                    elif st.peak_equity - eq_now > st.max_drawdown:
-                        st.max_drawdown = st.peak_equity - eq_now
+                    _start_equity_stretch(st, eq_now)
                     had_fill = True
                 elif raw_idx > st.bid_last_raw_idx:
                     diff_b = new_bid - bp
@@ -2517,10 +2619,7 @@ def _simulate_portfolio_with_buffers(
                     if abs_inv_now > st.peak_abs_inv_notional:
                         st.peak_abs_inv_notional = abs_inv_now
                     eq_now = st.init_cap + st.cash_delta + inv_n
-                    if eq_now > st.peak_equity:
-                        st.peak_equity = eq_now
-                    elif st.peak_equity - eq_now > st.max_drawdown:
-                        st.max_drawdown = st.peak_equity - eq_now
+                    _start_equity_stretch(st, eq_now)
                     had_fill = True
                 elif raw_idx > st.ask_last_raw_idx:
                     diff_a = new_ask - ap
@@ -2617,6 +2716,28 @@ def _simulate_portfolio_with_buffers(
                 improve_touch_on_port_skew=improve_port,
             )
 
+        # A zero-latency order can be crossed by a later quote in its own millisecond. It fills on the next quote
+        # after that millisecond, even one that repeats the price, so put that quote back if it was dropped.
+        if (
+            best_kind == 2
+            and st.config.order_latency_ms == 0
+            and st.iq < st.n_q
+            and st.q_is_gap_list[st.iq]
+            and (
+                (st.bid_active and st.cur_ask <= st.bid_price + 1e-12)
+                or (st.ask_active and st.cur_bid >= st.ask_price - 1e-12)
+            )
+        ):
+            next_kept = st.q_kept_list[st.iq]
+            lo = st.cur_raw_idx + 1
+            first_later = lo + int(st.raw_q_ts[lo:next_kept].searchsorted(ev_ts, "right"))
+            if first_later < next_kept:
+                st.restored_raw_idx = first_later
+                st.next_q_ts = int(st.raw_q_ts[first_later])
+                if st.next_q_ts < a_ext_ts[best_asset]:
+                    a_ext_ts[best_asset] = st.next_q_ts
+                    a_ext_kind[best_asset] = 2
+
         # Update pre-computed next candidate timestamp/kind for `best_asset`
         e_ts_cur = a_ext_ts[best_asset]
         if e_ts_cur >= _INF_TS:
@@ -2686,15 +2807,23 @@ def _simulate_portfolio_with_buffers(
 
     total_net_flattened = total_net_mtm - total_flatten_cost
     final_port_equity = port_init_cap + total_net_flattened
-    if final_port_equity > port_peak_equity:
-        port_peak_equity = final_port_equity
-    elif port_peak_equity - final_port_equity > port_max_drawdown:
-        port_max_drawdown = port_peak_equity - final_port_equity
+    port_seg_rows.append(
+        (
+            port_seg_fees,
+            port_seg_turnover,
+            max(port_seg_high, final_port_equity),
+            min(port_seg_low, final_port_equity),
+            max(port_seg_drawdown, port_seg_high - final_port_equity),
+        )
+    )
 
     port_daily_pnl_by_id[port_cur_day_id] = port_daily_pnl_by_id.get(port_cur_day_id, 0.0) + (
         final_port_equity - port_day_start_equity
     )
     port_hourly_pnl.append(final_port_equity - port_hour_start_equity)
+    booked = _maker_booked()
+    port_daily_fees_by_id[port_cur_day_id] = (booked[0] - port_day_start_booked[0], booked[1] - port_day_start_booked[1])
+    port_hourly_fees.append((booked[0] - port_hour_start_booked[0], booked[1] - port_hour_start_booked[1]))
 
     # Append terminal snapshot to downsampled curves.
     if port_prev_ts > sampled_ts[-1] or abs(final_port_equity - sampled_eq[-1]) > 1e-12:
@@ -2702,6 +2831,9 @@ def _simulate_portfolio_with_buffers(
         sampled_eq.append(final_port_equity)
         sampled_delta.append(net_beta_delta)
         sampled_gross.append(gross_inv_usd)
+        sampled_fees.append(booked)
+    fee_path = _build_fee_path(port_hourly_fees, port_daily_fees_by_id, port_seg_rows, sampled_fees)
+    port_max_drawdown = fee_path.session_drawdown()
 
     port_daily_pnl = {
         datetime.fromtimestamp(day_id * 86_400, tz=timezone.utc).date().isoformat(): pnl
@@ -2784,6 +2916,7 @@ def _simulate_portfolio_with_buffers(
         sampled_equity_usd=tuple(sampled_eq),
         sampled_net_beta_delta_usd=tuple(sampled_delta),
         sampled_gross_inventory_usd=tuple(sampled_gross),
+        fee_path=fee_path,
     )
 
 
@@ -2873,6 +3006,18 @@ def compare_portfolio_mm_modes(
     return {mode: annotate_portfolio_reductions(res, baseline) for mode, res in raw_results.items()}
 
 
+def _multi_day_drawdown(session_drawdown: float, hourly_pnl: Sequence[float], equity: Sequence[float]) -> float:
+    """Keep both the worst intraday loss and losses that build up over several days."""
+    max_dd = _drawdown_across_hours(session_drawdown, hourly_pnl)
+    peak = equity[0] if equity else 0.0
+    for value in equity:
+        if value > peak:
+            peak = value
+        elif peak - value > max_dd:
+            max_dd = peak - value
+    return max_dd
+
+
 def aggregate_portfolio_mm_sessions(
     sessions: list[PortfolioMMResult],
     *,
@@ -2924,17 +3069,6 @@ def aggregate_portfolio_mm_sessions(
         hourly_pnl.extend(s.portfolio_hourly_pnl)
     daily_pnl = dict(sorted(daily_pnl.items()))
 
-    # Multi-day drawdown preserves both intraday peak-to-trough and multi-day cumulative equity drops.
-    cum = 0.0
-    peak = 0.0
-    max_dd = max(s.portfolio_max_drawdown_usd for s in sessions)
-    for hpnl in hourly_pnl:
-        cum += hpnl
-        if cum > peak:
-            peak = cum
-        elif peak - cum > max_dd:
-            max_dd = peak - cum
-
     # Stitch continuous multi-day downsampled equity & exposure curves for plotting.
     stitched_ts: list[int] = []
     stitched_eq: list[float] = []
@@ -2956,13 +3090,7 @@ def aggregate_portfolio_mm_sessions(
                 stitched_delta.append(d_v)
                 stitched_gross.append(g_v)
             cum_offset += s.total_net_flattened_pnl_usd
-    if stitched_eq:
-        s_peak = stitched_eq[0]
-        for eq_v in stitched_eq:
-            if eq_v > s_peak:
-                s_peak = eq_v
-            elif s_peak - eq_v > max_dd:
-                max_dd = s_peak - eq_v
+    max_dd = _multi_day_drawdown(max(s.portfolio_max_drawdown_usd for s in sessions), hourly_pnl, stitched_eq)
 
     total_dur = sum(s.session_duration_ms for s in sessions)
     mean_gross = (
@@ -3042,6 +3170,7 @@ def aggregate_portfolio_mm_sessions(
         sampled_equity_usd=tuple(stitched_eq),
         sampled_net_beta_delta_usd=tuple(stitched_delta),
         sampled_gross_inventory_usd=tuple(stitched_gross),
+        fee_path=_join_fee_paths([s.fee_path for s in sessions]),
     )
     if baseline is not None:
         return annotate_portfolio_reductions(agg, baseline)
@@ -3057,13 +3186,16 @@ def reprice_portfolio_with_maker_fee(
     """Exact post-hoc maker fee tier repricing across all assets (passive fills & hedges are fee-invariant)."""
     if not math.isfinite(maker_fee_bps):
         raise ValueError("maker_fee_bps must be finite")
+    old_path = result.fee_path
+    if old_path is None:
+        raise ValueError("result has no fee_path; reprice results returned by the simulators")
+    fee_path = old_path.repriced(maker_fee_bps)
 
     new_assets = {
         sym: reprice_with_maker_fee(res, maker_fee_bps, periods_per_year=periods_per_year)
         for sym, res in result.asset_results.items()
     }
     new_total_maker_fees = sum(r.total_fees_usd for r in new_assets.values())
-    fee_delta = new_total_maker_fees - result.total_maker_fees_usd
 
     new_net_mtm = result.total_gross_mtm_pnl_usd - new_total_maker_fees - result.total_hedge_cost_usd
     new_net_flattened = new_net_mtm - result.total_flatten_cost_usd
@@ -3071,19 +3203,14 @@ def reprice_portfolio_with_maker_fee(
         (new_net_flattened / result.total_turnover_usd * 10_000.0) if result.total_turnover_usd > 0.0 else 0.0
     )
 
-    new_daily = dict(result.portfolio_daily_pnl)
-    if new_daily and fee_delta != 0.0:
-        for sym, new_res in new_assets.items():
-            old_res = result.asset_results[sym]
-            for day, new_dpnl in new_res.daily_pnl.items():
-                delta_day = new_dpnl - old_res.daily_pnl.get(day, 0.0)
-                new_daily[day] = new_daily.get(day, 0.0) + delta_day
-        new_daily = dict(sorted(new_daily.items()))
-
-    new_hourly = list(result.portfolio_hourly_pnl)
-    if new_hourly and fee_delta != 0.0:
-        per_hour = fee_delta / len(new_hourly)
-        new_hourly = [val - per_hour for val in new_hourly]
+    new_daily = {
+        day: pnl + old_path.daily[day][0] - fee_path.daily[day][0] for day, pnl in result.portfolio_daily_pnl.items()
+    }
+    new_hourly = (np.asarray(result.portfolio_hourly_pnl) + old_path.hourly[:, 0] - fee_path.hourly[:, 0]).tolist()
+    new_sampled = (np.asarray(result.sampled_equity_usd) + old_path.sampled[:, 0] - fee_path.sampled[:, 0]).tolist()
+    drawdown = fee_path.session_drawdown()
+    if len(fee_path.sessions) > 1:
+        drawdown = _multi_day_drawdown(drawdown, new_hourly, new_sampled)
 
     init_cap = result.initial_capital
     daily_returns = [pnl / init_cap for pnl in new_daily.values()]
@@ -3099,10 +3226,17 @@ def reprice_portfolio_with_maker_fee(
         total_net_flattened_pnl_usd=new_net_flattened,
         total_net_pnl_usd=new_net_flattened,
         total_net_pnl_bps_on_turnover=new_net_bps,
+        portfolio_max_drawdown_usd=drawdown,
+        portfolio_max_drawdown_bps_on_capital=drawdown / init_cap * 10_000.0,
+        # These compare with a baseline at the old fee. Annotate again against a repriced baseline.
+        pnl_variance_reduction_pct=None,
+        drawdown_reduction_pct=None,
         portfolio_daily_pnl=new_daily,
         portfolio_hourly_pnl=new_hourly,
         portfolio_daily_sharpe=_sharpe(daily_returns, periods_per_year=periods_per_year),
         portfolio_hourly_sharpe=_sharpe(hourly_returns, periods_per_year=24.0 * periods_per_year),
         portfolio_hourly_pnl_std_usd=hourly_std,
         portfolio_hourly_pnl_variance_usd2=hourly_var,
+        sampled_equity_usd=tuple(new_sampled),
+        fee_path=fee_path,
     )

@@ -17,6 +17,7 @@ import polars as pl
 import pytest
 import yaml
 
+from lob_forge import binance_vision
 from lob_forge.binance_vision import archive_key
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -273,7 +274,7 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "primary_horizon_ms": 2000,
             "primary_latency_ms": 25,
             "taker_fee_tiers_bps": [0.0, 2.0],
-            "ridge_alphas": [100.0],
+            "ridge_alpha": 100.0,
             "purge_gap_ms": 2000,
             "embargo_ms": 2000,
             "online_rls": {
@@ -297,6 +298,8 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
             "markout_horizons_ms": [100, 1000, 5000],
             "quote_notional_usd": 5000.0,
             "max_inventory_notional_usd": 20000.0,
+            "alpha_skew_weights": [1.0, 2.0],
+            "alpha_cancel_threshold_std_mults": [0.5, 1.0, 1.5],
         },
         "study_b2_mm_frontier": {
             "enabled": True,
@@ -479,3 +482,84 @@ def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Pa
     # The archive itself is an input too.
     _populate_synthetic_binance_vision_cache(raw_root, ["2024-03-24", day], [symbol])
     assert _build()[0] != third[0]
+
+
+def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_study_runner()
+    day, symbol = "2024-03-25", "BTCUSDT"
+    source, raw_root = tmp_path / "source", tmp_path / "raw"
+    _populate_synthetic_binance_vision_cache(source, [day], [symbol])
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    cfg["universe"]["symbols"] = [symbol]
+    unpublished: set[str] = set()
+
+    def _download(url: str, destination: Path, **_: object) -> None:
+        destination.write_bytes((source / url.removeprefix(binance_vision.PUBLIC_BASE_URL + "/")).read_bytes())
+
+    monkeypatch.setattr(binance_vision, "_download_url", _download)
+    monkeypatch.setattr(
+        binance_vision,
+        "fetch_checksum",
+        lambda key, **_: None if key in unpublished else binance_vision.sha256_file(source / key),
+    )
+
+    def _verified(**kwargs: object) -> bool:
+        return bool(runner.ensure_archives(cfg, dates=[day], raw_root=raw_root, **kwargs)["checksums_verified"])
+
+    assert _verified() is True  # every archive was downloaded and matched its published digest
+    assert _verified() is False  # all cached, so nothing was compared with a published digest
+    assert _verified(skip_download=True) is False
+    archives = sorted(raw_root.rglob("*.zip"))
+    archives[0].unlink()
+    assert _verified() is False  # one fresh archive does not vouch for the cached ones
+    for path in archives:
+        path.unlink()
+    unpublished.add(archives[0].relative_to(raw_root).as_posix())
+    assert _verified() is False  # Binance publishes no digest for one archive
+    for path in archives:
+        path.unlink()
+    unpublished.clear()
+    cfg["sampling"]["verify_checksums"] = False
+    assert _verified() is False
+
+
+def test_study_a_and_b_use_the_configured_model_settings(tmp_path: Path) -> None:
+    runner = _load_study_runner()
+    symbol, dev, holdout = "BTCUSDT", ["2024-03-25", "2024-03-26"], ["2024-03-27"]
+    raw_root, processed = tmp_path / "raw", tmp_path / "processed"
+    _populate_synthetic_binance_vision_cache(raw_root, dev + holdout, [symbol])
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    cfg["universe"]["symbols"] = [symbol]
+    cfg["study_a_horizon_taker"].update(horizons_ms=[1000, 5000], latencies_ms=[25], purge_gap_ms=2000, embargo_ms=2000)
+    cfg["inference"]["bootstrap_samples"] = 20
+    runner.build_or_load_daily_caches(cfg, dates=dev + holdout, raw_root=raw_root, processed_root=processed)
+
+    def _study_a(ridge_alpha: float) -> object:
+        cfg["study_a_horizon_taker"]["ridge_alpha"] = ridge_alpha
+        result = runner.run_study_a(cfg, processed_root=processed, dev_dates=dev, holdout_dates=holdout)
+        return result["symbols"][symbol]["decay_surface_holdout"]
+
+    assert _study_a(100.0) != _study_a(1e6)
+
+    cfg["study_b_market_making"].update(alpha_skew_weights=[3.0], alpha_cancel_threshold_std_mults=[0.7])
+    result = runner.run_study_b(
+        cfg, raw_root=raw_root, processed_root=processed, dev_dates=dev, holdout_dates=holdout, include_dev_wf=False
+    )
+    block = result["symbols"][symbol]
+    assert result["calibration_trials_total"] == 1
+    assert block["dev_calibrated_params"] == {
+        "alpha_skew_weight": 3.0,
+        "alpha_cancel_threshold_bps": round(0.7 * block["dev_alpha_std_bps"], 4),
+    }
+
+
+def test_published_study_config_states_the_calibration_grid_in_use() -> None:
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    published = json.loads((REPO_ROOT / "docs/study_summary.json").read_text())["study_b_market_making"]
+    study_b = cfg["study_b_market_making"]
+    weights, mults = study_b["alpha_skew_weights"], study_b["alpha_cancel_threshold_std_mults"]
+    assert len(weights) * len(mults) * len(published["symbols"]) == published["calibration_trials_total"]
+    for block in published["symbols"].values():
+        params = block["dev_calibrated_params"]
+        assert params["alpha_skew_weight"] in weights
+        assert params["alpha_cancel_threshold_bps"] in [round(m * block["dev_alpha_std_bps"], 4) for m in mults]
