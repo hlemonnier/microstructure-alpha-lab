@@ -14,9 +14,9 @@
 
 ## Executive Summary
 
-Short-horizon order-book and trade-flow signals in liquid cryptocurrency perpetuals exhibit substantial statistical predictability, yet routinely fail to generate positive net returns when monetized through naive fixed-horizon liquidity-taking execution. This study investigates both sides of that economic boundary across **six empirical studies**, **two contrasting market regimes (20 full 24h UTC days: 14 development + 6 untouched holdout)**, and **real 500-level exchange L2 feeds replayed natively in C++17**, under strict prefix causality (`t < d`), purged/embargoed chronological splits, and dependence-aware inference (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, and Benjamini-Hochberg FDR).
+Short-horizon order-book and trade-flow signals in liquid cryptocurrency perpetuals exhibit substantial statistical predictability, yet routinely fail to generate positive net returns when monetized through naive fixed-horizon liquidity-taking execution. This study investigates both sides of that economic boundary across **seven empirical studies**, **two contrasting market regimes (20 full 24h UTC days: 14 development + 6 untouched holdout)**, and **real 500-level exchange L2 feeds replayed natively in C++17**, under strict prefix causality (`t < d`), purged/embargoed chronological splits, and dependence-aware inference (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, and Benjamini-Hochberg FDR).
 
-Eight empirical findings anchor the study:
+Nine empirical findings anchor the study:
 
 1. **Taker profitability collapses below fees in both volatile and calm regimes (Study A).** On the volatile March 2024 holdout (`L = 25 ms`), 1s Ridge OOS $R^2$ reaches `+6.33%` (`BTCUSDT`), `+5.65%` (`ETHUSDT`), and `+3.59%` (`SOLUSDT`), dropping to `+3.59% / +3.54% / +2.99%` in the `2.28x`-calmer August 2023 holdout. At `0.0 bps` fees (`H = 5s`, `L = 25ms`), Ridge and HGB earn `+12.9k` to `+15.2k bps` in March 2024 (`HAC t = +25.6 to +52.4`, `DSR = 1.000`) and `+2.0k` to `+3.3k bps` in August 2023 (`HAC t = +7.5 to +30.5`). Across both regimes combined, Benjamini-Hochberg FDR (`q = 0.05`) rejects **12/12 zero-fee cells** and **0/48 positive-fee cells** (`>= 0.5 bps` one-way).
 2. **Strictly causal delayed-release Online RLS beats daily-retrained Batch Ridge on all 6 regime-asset holdouts, with largest gains during high-volatility drift (Study A-RLS).** Releasing labels strictly after `exit_ts_ms <= decision_time_ms` and selecting forgetting half-lives strictly on development data, Online RLS improves volatile March 2024 holdout 1s OOS $R^2$ from `6.79% -> 8.24%` on `BTCUSDT` (`dMSE = +1.561%`, `HAC t = +19.68`), `6.15% -> 7.20%` on `ETHUSDT` (`+1.123%`, `t = +28.18`), and `3.78% -> 3.92%` on `SOLUSDT` (`+0.142%`, `t = +5.83`). In the stationary August 2023 regime, gains naturally compress (`+0.283%` BTC, `+0.629%` ETH, `+0.137%` SOL), demonstrating regime-appropriate adaptation without overfitting calm markets.
@@ -26,6 +26,7 @@ Eight empirical findings anchor the study:
 6. **Real 500-level exchange L2 depth adds statistically significant OOS lift over L1-only, driven by price-distance-normalized book slope rather than raw L2..L5 level counts (Study D).** Replaying `3,455,112` real Bybit 500-level atomic events (`281,852,244` level updates) directly through our C++17 engine runs at **`17.28M` level updates/sec (`57.9 ns/level`)** with **`0` parity mismatches** vs Python on `2,000` sampled events per archive (`29.5x` real-exchange speedup), `0` sequence gaps, and `0` crossed books. On purged cross-day OOS (`2024-03-25 -> 2024-03-26`, `L = 25 ms`), adding multi-level `L2..L10` features improves 1s OOS $R^2$ by **`+37.59 bps` (`HAC t = +7.25`)** on `BTCUSDT` (`HGB +55.55 bps`, `t = +8.09`) and **`+48.83 bps` (`HAC t = +9.46`)** on `ETHUSDT` (`HGB +37.64 bps`, `t = +5.61`). On tight-tick BTC, unweighted `L2..L5` OFI alone adds noise (`-2.51 bps`), whereas `book_slope_imbalance` and `ofi_l6_l10_1s` deliver the full gain.
 7. **Synchronized portfolio beta-aware skewing cuts correlated peak net delta by 64–66% and hourly PnL variance by 25% at zero taker cost, outperforming explicit `2 bps` BTC taker hedging (Study E).** Across synchronized `BTCUSDT + ETHUSDT + SOLUSDT` holdout replay with strictly causal dev-estimated betas, `portfolio_beta_skew_mm` cuts peak net BTC-equivalent delta by **`64.3%`** in March 2024 (`$159.0k -> $56.8k`) and **`65.9%`** in August 2023 (`$156.2k -> $53.2k`), reduces max drawdown by **`10.9%`** (`+$26.8k`, `HAC t = +8.36`) and **`11.3%`** (`+$5.0k`, `t = +4.49`), and cuts hourly PnL variance by **`24.8%`** and **`24.7%`** with `$0` hedge cost. Adding thresholded `2 bps`-fee BTC taker hedges (`portfolio_btc_hedge_mm`) maintains near-identical `64.4%–66.0%` peak delta compression but incurs `$14,448` (volatile) and `$3,147` (calm) in explicit spread+fee drag, trailing passive beta-skewing (`-$10.9k`, `t = -7.79` volatile; `-$2.6k`, `t = -4.62` calm).
 8. **The two-horizon dislocation alpha of Study F cleared the taker fee wall on 6 holdout days and does not hold on 292 days it had never seen.** On the published holdout, `timed_hybrid` earns `+125.86 bps` (`HAC t = +2.88`, `77` trades) at `1.0 bps` taker and `0.0 bps` maker fees, and `13/16` pooled cells survive BH-FDR. A replication whose test was fixed in advance then rolled the same protocol through every other archived day (`2023-05-24..2024-03-20`): the same cell returns **`-2,774 bps`** (`HAC t = -1.16`, `16,145` trades, `160/292` positive days) and `0/16` cells pass. Section 7.3 has the details. Complementarily, the passive MM queue-rebate frontier shows continuous `L = 25 ms` touch MM flips net positive at front-of-queue (`q = 0.00`) on calm BTC (`+0.194 bps` at `-0.2` rebate, BE `-0.006 bps`), calm ETH (`+0.040 bps`), and volatile BTC (`+0.035 bps`), while back-of-queue (`q = 1.00`) calm BTC requires `-0.342 bps` DMM rebates (`+0.058 bps` at `-0.4`).
+9. **Buying SOL after a sharp fall passes one out-of-sample test at retail taker fees (Study G).** The rule buys `SOLUSDT` when its 15-minute return is `-300 bps` or lower and sells 15 minutes later. It was fixed on data up to March 2024 and run once on `2024-04-01..2026-12-23`: `139` trades earn **`+65.5 bps`** each after `5 bps` per side (daily `t = +3.05`), and `+56.0 bps` with a 60-second delay. Three cautions apply: the gains sit on `78` days, one of which holds `21%` of them; the yearly average falls from `+93.6` to `+60.8` to `+39.0 bps`; and the price went as low as `23.7%` below the entry during a trade. No live order has been sent. Section 8 has the details.
 
 ---
 
@@ -345,7 +346,47 @@ This closes the economic loop cleanly across the two execution paradigms: **cont
 
 ---
 
-## 8. Systems Architecture: C++17 Integer-Tick Atomic L2 Order-Book Benchmark
+## 8. Study G: Buying Sharp SOL Falls
+
+![Study G: cumulative net PnL on SOLUSDT and net bps per trade by coin](figures/rebound_study.png)
+
+Studies A and F pay taker fees on moves of a few basis points. Study G looks at rare moves that are far larger than the fees. It needs only one-minute bars and trades, which Binance Vision still publishes, so it can be tested after the end of the `bookTicker` archives.
+
+### 8.1 Rule and Test
+
+- **Rule:** when a one-minute bar closes with a 15-minute log return of `-300 bps` or lower and no position is open, buy the `SOLUSDT` perpetual and sell it 15 minutes later.
+- **Selection:** the highest daily `t` among 35 triggers with a 15-minute hold on `2020-10-01..2024-03-31` (5 look-backs, 4 fixed falls and 3 falls scaled by the volatility of the previous day). The chosen cell has `1,188` trades, `+29.5 bps` net and `t = +5.03`.
+- **Test:** `2024-04-01..2026-12-23`, run once, with the rule and the pass criterion written down before any of its archives was downloaded for this study. Pass means a positive mean net return and a one-sided daily `t` above `1.645` over all calendar days.
+- **Execution:** the entry starts 1 second after the bar closes and buys `$10,000` along the taker-buy trades that really followed. The exit does the same along taker-sell trades. Fees are `5 bps` per side, and funding is charged when a position spans a funding time (known until `2026-11-30`).
+
+`scripts/run_rebound_study.py` reproduces the selection, the test, the table and the figure from public archives. Results are in [rebound_study.json](rebound_study.json).
+
+| `SOLUSDT`, `2024-04-01..2026-12-23` | Trades | Net per Trade (bps) | Daily `t` |
+|---|---:|---:|---:|
+| **Main test: 1 s delay, `$10,000`, `5 bps` per side** | **139** | **+65.5** | **+3.05** |
+| `$100,000` per trade | 139 | +66.3 | +3.10 |
+| 5 s delay | 139 | +59.5 | +2.81 |
+| 60 s delay | 139 | +56.0 | +2.76 |
+| `1.7 bps` per side | 139 | +72.1 | +3.26 |
+| Second trigger: 5-minute fall of `150 bps` | 418 | +16.9 | +2.58 |
+
+- **Result:** the main test passes. `69%` of the trades win, the HAC `t` of daily PnL is `+2.90`, and a bootstrap over days puts the mean between `+30.8` and `+97.7 bps`.
+- **Other coins, on bars:** the same rule is positive on BTC (`+65.0 bps`, `29` trades, `t = +1.94`) and ETH (`+34.5 bps`, `112` trades, `t = +2.49`). It is also positive on ten more coins to `2026-11-30`, a check added after the test (`+10.8` to `+37.0 bps`, `t` from `+0.36` to `+2.93`). Crashes hit all coins together, so these are not independent confirmations.
+
+### 8.2 Reasons for Caution
+
+1. **The gains are concentrated.** The `139` trades fall on `78` days. `2024-08-05` alone has `13` trades and `21%` of the total, which drops from `+9,109` to `+4,619 bps` without the five best days. The first trade of each day earns `+36.2 bps` on its own, which is not significant (`t = +1.47`). This check was added after the test.
+2. **The gain per trade is shrinking.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`).
+3. **The risk inside a trade is large, and no live order was sent.** The lowest price during a trade is `1.1%` below the entry in the median and `23.7%` at worst, so a leveraged position can be liquidated before any rebound. The worst trade loses `1,088 bps` and the largest drawdown is `1,217 bps`. The fills assume that the exchange accepts orders normally during a crash.
+
+Two further points limit what the test shows:
+
+- **Fills are optimistic by a few bps.** On the `73` trades of August 2023 to March 2024, where quotes exist, buying the ask and selling the bid earns `81.5 bps` gross against `86.4 bps` along the trades (median absolute difference `1.1 bps`). That comparison is not part of the script.
+- **Small falls do not pay.** On test-period bars, `25` of the 35 triggers are positive after fees, but only `9` have a daily `t` above `1.645`, all on rare, large falls. A 15-minute fall of `100 bps` loses `5.7 bps` per trade over `4,108` trades. This period is now used, so a rule tuned on it needs data after `2026-12-23`.
+
+---
+
+## 9. Systems Architecture: C++17 Integer-Tick Atomic L2 Order-Book Benchmark
 
 ![C++17 Integer-Tick Atomic L2 Engine Benchmark](figures/cpp_replay_benchmark.png)
 
@@ -363,7 +404,7 @@ Depth scaling (`25,000` events/depth): `depth = 5` (`11.63M/s`, `86.0 ns/ev`, **
 
 ---
 
-## 9. Limitations & Reproducibility
+## 10. Limitations & Reproducibility
 
 1. **L1-only historical depth on Binance Vision:** Studies B, B2, E, and F's passive FIFO unwind use Binance Vision L1 `bookTicker` + `aggTrades` queues (top-of-book FIFO depth), whereas Study D establishes multi-level `L2..L10` predictive lift on Bybit 500-level L2 archives. Combining full 500-level L2 queue-position tracking with multi-asset passive MM and dislocation unwinds is a natural next production step.
 2. **Study F does not replicate:** the published 6-day holdout clears BH-FDR on `13/16` cells, and the same protocol fails on the `292` other archived days (section 7.3). Studies A to E still rest on 6 or fewer holdout days and have not been replicated in this way.

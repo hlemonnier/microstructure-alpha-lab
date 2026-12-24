@@ -3,7 +3,7 @@
 [![CI](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml/badge.svg?event=push)](https://github.com/hlemonnier/microstructure-alpha-lab/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Empirical crypto market microstructure research platform investigating six concrete quantitative trading questions on real exchange tick data: **why fixed-5s order-flow taker alpha fails across regimes (`0/48`), why a two-horizon dislocation alpha that cleared the taker fee wall on 6 holdout days (`13/16` BH-FDR survivors) does not hold on `292` days it had never seen, when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, and how portfolio beta-skewing compares against BTC-perp delta hedging.**
+Empirical crypto market microstructure research platform investigating seven concrete quantitative trading questions on real exchange tick data: **why fixed-5s order-flow taker alpha fails across regimes (`0/48`), why a two-horizon dislocation alpha that cleared the taker fee wall on 6 holdout days (`13/16` BH-FDR survivors) does not hold on `292` days it had never seen, when strictly causal Online RLS beats daily Batch Ridge, how event-driven alpha and queue-preserving hysteresis reshape passive FIFO market-making frontiers, where real 500-level L2 depth adds incremental OOS predictability, how portfolio beta-skewing compares against BTC-perp delta hedging, and whether buying sharp SOL falls survives retail taker fees out of sample (`139` trades, `t = +3.05`, with [three cautions](docs/research_report.md#82-reasons-for-caution)).**
 
 Built on a strictly causal Polars/NumPy pipeline, delayed-release Online RLS, dependence-aware econometric inference (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, Benjamini-Hochberg FDR), a continuous-time FIFO passive & multi-asset beta-neutral portfolio MM simulator, and a **zero-dependency C++17 integer-tick atomic L2 engine** achieving **`9.52M` events/sec (`94.5x` vs Python, `174.0x` at `depth=100`)** synthetically and **`17.28M` level updates/sec (`29.5x` vs Python, `0` parity mismatches in `2,000` sampled events per archive)** on real 500-level Bybit L2 archives.
 
@@ -58,7 +58,7 @@ flowchart LR
 
 ## Key Verified Empirical Findings
 
-All metrics below come directly from our pinned, SHA-256-verified **20-day multi-regime Binance Vision study** (`2024-03-21..2024-03-30` volatile bull + `2023-08-03..2023-08-12` calm range-bound: **14 dev + 6 untouched terminal holdout days, 612.00M raw events**) and **4-day real 500-level Bybit L2 C++17 study** (**281.85M level updates**). Full methodology & tables: [docs/research_report.md](docs/research_report.md) | Raw metrics: [docs/study_summary.json](docs/study_summary.json).
+Except for Study G, which covers `2020-10..2026-12`, all metrics below come directly from our pinned, SHA-256-verified **20-day multi-regime Binance Vision study** (`2024-03-21..2024-03-30` volatile bull + `2023-08-03..2023-08-12` calm range-bound: **14 dev + 6 untouched terminal holdout days, 612.00M raw events**) and **4-day real 500-level Bybit L2 C++17 study** (**281.85M level updates**). Full methodology & tables: [docs/research_report.md](docs/research_report.md) | Raw metrics: [docs/study_summary.json](docs/study_summary.json).
 
 | Study | Core Metric (Untouched Holdout / Purged OOS) | `BTCUSDT` | `ETHUSDT` | `SOLUSDT` | Key Takeaway |
 |---|---|---:|---:|---:|---|
@@ -72,6 +72,7 @@ All metrics below come directly from our pinned, SHA-256-verified **20-day multi
 | **E. Portfolio MM** | `portfolio_beta_skew_mm` vs `isolated_mm` (Vol / Calm) | Peak $\Delta$ **-64% / -66%** | MaxDD **-10.9% / -11.3%** | HrVar **-24.8% / -24.7%** | `$0` hedge cost beats `2 bps` BTC taker hedging (`+$10.9k`, `t = +7.79` vol) |
 | **F. Dislocation Hybrid** | Published 6d Holdout (`timed_hybrid`, `0.0bp` Maker, `L=25ms`) | `1.0bp`: +125.9 bps (`t=+2.88`) | `1.7bp`: +106.8 bps (`t=+2.47`) | `2.0bp`: +98.6 bps (`t=+2.29`) | **13/16** pooled BH-FDR pass on `77` trades, but see the next row |
 | **F. Replication** | Same Protocol on `292` Unused Days (`2023-05-24..2024-03-20`) | `1.0bp`: **-2,774 bps** (`t=-1.16`) | `1.7bp`: **-6,783 bps** (`t=-2.58`) | `2.0bp`: **-8,502 bps** (`t=-3.11`) | **0/16** cells pass; `16,145` trades: the 6-day result does not replicate |
+| **G. SOL Crash Rebound** | Buy a 15-min Fall of `300 bps`, Sell 15 min Later, `5 bps` per Side (`2024-04..2026-12`) | BTC, bars: +65.0 bps (`t=+1.94`) | ETH, bars: +34.5 bps (`t=+2.49`) | **+65.5 bps** (`t=+3.05`) | Passes its single test on `139` SOL trades, but the gains are concentrated, shrinking and exposed to deep drawdowns |
 | **B2. MM Queue Map** | Front-of-Queue (`q=0.00`) vs Back (`q=1.00`) Breakeven | Calm `-0.006` / `-0.342` | Calm `-0.160` / `-0.785` | Calm `-0.650` / `-0.891` | Front-of-queue flips net positive at `-0.2` VIP9 rebate on BTC (`+0.194` calm / `+0.035` vol) & calm ETH (`+0.040`) |
 | **C++17 L2 Engine** | Zero-Copy Batch (`100k` ev, `depth=20`, `0` mismatches) | **9.52M ev/s** (`105 ns`) | **94.5x** vs Python | **174.0x** at `depth=100` | Real Bybit 500-level parity `4/4` PASS on the first `2,000` events of each archive (`max_abs_diff = 0.0`) |
 
@@ -80,6 +81,8 @@ All metrics below come directly from our pinned, SHA-256-verified **20-day multi
 ## Empirical Highlights
 
 ![Study F replication: cumulative net PnL on 292 unused days](docs/figures/study_f_replication.png)
+
+![Study G: net PnL of buying sharp SOL falls, and the same rule on other coins](docs/figures/rebound_study.png)
 
 ![Study F: Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Breakeven Map](docs/figures/dislocation_alpha_hybrid.png)
 
@@ -156,11 +159,12 @@ src/lob_forge/
   cli.py                  11-subcommand CLI entry point
 scripts/
   replicate_study_f.py    Pre-specified replication of Study F on every other archived day
+  run_rebound_study.py    Study G: selection and single out-of-sample test of the SOL crash rebound
   run_market_study.py     One-command reproducible multi-regime + real L2 + portfolio MM + Study F runner & 9-figure generator
   build_cpp_l2_replay.sh  Cross-platform clang++/g++ C++17 shared library & binary build script
   check_repository.py     Repo hygiene, secret, link, workstation-path, and anti-slop verifier
 docs/
-  research_report.md      Full empirical quant research memo (Studies A, A-RLS, B, B2, C, D, E, F)
+  research_report.md      Full empirical quant research memo (Studies A, A-RLS, B, B2, C, D, E, F, G)
   study_summary.json      Compact verified metrics & SHA-256 archive provenance
   figures/*.png           9 publication-grade 300-DPI figures generated directly from real data
 ```

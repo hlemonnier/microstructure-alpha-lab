@@ -12,9 +12,10 @@ This directory contains the empirical research report, machine-readable study su
 
 The reproducible study runner (`scripts/run_market_study.py`, configured by `configs/study.yaml`) writes verified empirical outputs to this directory:
 
-- [Empirical Research Report](research_report.md): 20-day multi-regime Binance Vision study (`2024-03-21..30` volatile + `2023-08-03..12` calm) + real 500-level Bybit L2 C++17 study covering signal decay, delayed-release Online RLS vs Batch Ridge, FIFO passive MM & queue-preserving/rebate frontiers, cross-asset lead-lag, synchronized multi-asset beta-neutral portfolio MM, two-horizon dislocation alpha with its failed replication on 292 unused days, and C++17 replay benchmarks.
+- [Empirical Research Report](research_report.md): 20-day multi-regime Binance Vision study (`2024-03-21..30` volatile + `2023-08-03..12` calm) + real 500-level Bybit L2 C++17 study covering signal decay, delayed-release Online RLS vs Batch Ridge, FIFO passive MM & queue-preserving/rebate frontiers, cross-asset lead-lag, synchronized multi-asset beta-neutral portfolio MM, two-horizon dislocation alpha with its failed replication on 292 unused days, the SOL crash rebound, and C++17 replay benchmarks.
 - [Study Summary JSON](study_summary.json): compact machine-readable summary of verified Phase-2 metrics and `180` Binance Vision + `4` Bybit L2 SHA-256 archive checksums.
 - [Study F Replication JSON](study_f_replication.json): the 16 fee and mode cells on every archived day the study never used, with daily PnL.
+- [Study G JSON](rebound_study.json): the SOL crash rebound of `scripts/run_rebound_study.py`, with the trigger grid, every test trade and the same rule on 12 other coins.
 - Publication figures (`300 DPI`):
   - [Horizon & Latency Decay](figures/horizon_latency_decay.png)
   - [Multi-Regime Robustness & Causal Online RLS](figures/multi_regime_rls.png)
@@ -25,6 +26,7 @@ The reproducible study runner (`scripts/run_market_study.py`, configured by `con
   - [Multi-Asset Beta-Neutral Portfolio MM & BTC Hedging](figures/portfolio_mm_hedging.png)
   - [Two-Horizon Dislocation Alpha, Hybrid FIFO Unwind & MM Queue Boundary](figures/dislocation_alpha_hybrid.png)
   - [Study F Replication on Unused Days](figures/study_f_replication.png)
+  - [Study G: Buying Sharp SOL Falls](figures/rebound_study.png)
   - [C++17 Integer-Tick Atomic L2 Engine Benchmark](figures/cpp_replay_benchmark.png)
 
 ## Archived Exploratory History

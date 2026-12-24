@@ -9,6 +9,7 @@ The empirical studies use official historical archives from Binance Vision (`htt
 - **USD-M Futures Top-of-Book (`futures/um/daily/bookTicker`)**: tick-level best bid/ask quotes with millisecond exchange and event timestamps.
 - **USD-M Futures Aggregated Trades (`futures/um/daily/aggTrades`)**: signed aggressive trade flow (`is_buyer_maker`) with exact execution price and quantity.
 - **Spot Aggregated Trades (`spot/daily/aggTrades`)**: spot-market trade flow used for causal spot-to-perpetual basis and lead-lag attribution.
+- **USD-M Futures One-Minute Bars and Funding (`futures/um/{monthly,daily}/klines`, `futures/um/monthly/fundingRate`)**: used by Study G only. Its archives take about 3.6 GB.
 
 If `data.binance.vision` is not reachable, set `LOB_FORGE_BINANCE_BASE_URL` to another host that serves the same bucket, for example `https://s3-ap-northeast-1.amazonaws.com/data.binance.vision`. Archives and their `.CHECKSUM` files then come from that host, with the same SHA-256 verification.
 
