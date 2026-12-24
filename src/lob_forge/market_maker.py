@@ -698,13 +698,13 @@ def _simulate_with_buffers(
         buffers = _build_sim_buffers(prepared, cancel_frac)
 
     # Memoryviews return plain Python numbers, much faster than NumPy scalar access.
-    raw_q_ts = memoryview(buffers.raw_q_ts)
-    raw_bq = memoryview(buffers.raw_bq_arr)
-    raw_aq = memoryview(buffers.raw_aq_arr)
-    bid_zero = memoryview(buffers.bid_zero_prefix)
-    ask_zero = memoryview(buffers.ask_zero_prefix)
-    bid_log = memoryview(buffers.bid_log_prefix)
-    ask_log = memoryview(buffers.ask_log_prefix)
+    raw_q_ts = buffers.raw_q_ts.data
+    raw_bq = buffers.raw_bq_arr.data
+    raw_aq = buffers.raw_aq_arr.data
+    bid_zero = buffers.bid_zero_prefix.data
+    ask_zero = buffers.ask_zero_prefix.data
+    bid_log = buffers.bid_log_prefix.data
+    ask_log = buffers.ask_log_prefix.data
 
     q_ts_list = buffers.q_ts_list
     q_bid_list = buffers.q_bid_list
