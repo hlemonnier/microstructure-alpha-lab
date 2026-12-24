@@ -20,12 +20,12 @@ Eight empirical findings anchor the study:
 
 1. **Taker profitability collapses below fees in both volatile and calm regimes (Study A).** On the volatile March 2024 holdout (`L = 25 ms`), 1s Ridge OOS $R^2$ reaches `+6.33%` (`BTCUSDT`), `+5.65%` (`ETHUSDT`), and `+3.59%` (`SOLUSDT`), dropping to `+3.59% / +3.54% / +2.99%` in the `2.28x`-calmer August 2023 holdout. At `0.0 bps` fees (`H = 5s`, `L = 25ms`), Ridge and HGB earn `+12.9k` to `+15.2k bps` in March 2024 (`HAC t = +25.6 to +52.4`, `DSR = 1.000`) and `+2.0k` to `+3.3k bps` in August 2023 (`HAC t = +7.5 to +30.5`). Across both regimes combined, Benjamini-Hochberg FDR (`q = 0.05`) rejects **12/12 zero-fee cells** and **0/48 positive-fee cells** (`>= 0.5 bps` one-way).
 2. **Strictly causal delayed-release Online RLS beats daily-retrained Batch Ridge on all 6 regime-asset holdouts, with largest gains during high-volatility drift (Study A-RLS).** Releasing labels strictly after `exit_ts_ms <= decision_time_ms` and selecting forgetting half-lives strictly on development data, Online RLS improves volatile March 2024 holdout 1s OOS $R^2$ from `6.79% -> 8.24%` on `BTCUSDT` (`dMSE = +1.561%`, `HAC t = +19.68`), `6.15% -> 7.20%` on `ETHUSDT` (`+1.123%`, `t = +28.18`), and `3.78% -> 3.92%` on `SOLUSDT` (`+0.142%`, `t = +5.83`). In the stationary August 2023 regime, gains naturally compress (`+0.283%` BTC, `+0.629%` ETH, `+0.137%` SOL), demonstrating regime-appropriate adaptation without overfitting calm markets.
-3. **Causal alpha skewing cuts passive FIFO MM losses by 35–56% in both regimes, and calm-regime BTC approaches rebate breakeven (Study B).** At `25 ms` latency (`queue_position_scale = 1.0`), `alpha_skew_mm` cuts holdout dollar losses vs `naive_mm` by `35%–46%` in March 2024 (`+$38.3k` BTC `t = +9.72`, `+$38.3k` ETH `t = +9.60`, `+$76.3k` SOL `t = +17.06`) and by `53%–56%` in August 2023 (`+$8.5k` BTC `t = +3.64`, `+$9.1k` ETH `t = +3.92`, `+$33.8k` SOL `t = +7.85`), beating `inventory_mm` on all 6 regime-asset holdouts. In calm August 2023, BTC 1s adverse selection drops nearly in half (`0.302` vs `0.531 bps`), bringing `-0.2 bps` VIP9-rebate net PnL to `-0.120 bps/turnover` (`-$2,853` on `$237.4M` turnover).
-4. **Event-driven sub-second alpha + queue-preserving hysteresis strictly reduces cancel-flight pick-off and quantifies the passive MM Pareto frontier (Study B2).** Replacing 1Hz signals with strictly causal `50ms`-burst event-driven alpha (`590k–714k` signals/asset over 3 holdout days) improves BTC `0ms` net realized spread (with `-0.2 bps` rebate) from `-0.322` to `-0.211 bps`. Adding `queue_preserve_mm` hysteresis preserves `23.6k–36.0k` front-of-queue quotes at `25ms`, cutting cancel-flight fills from `16.9% -> 11.4%` on BTC, `28.2% -> 19.8%` on ETH, and `29.6% -> 25.9%` on SOL while dominating `alpha_skew_mm_event` across latencies `1ms–100ms`. On ETH and SOL, volatility-scaled spread widening (`vol_spread_mult = 0.50`) + queue preservation yields non-dominated Pareto improvements (`+0.096` to `+0.111 bps` realized spread, slashing dollar losses by `62%–80%`), whereas on ultra-tight-tick BTC (`0.014 bps` tick), deeper offsets expose sweep-selection bias.
+3. **Causal alpha skewing cuts passive FIFO MM losses by 35–57% in both regimes, and calm-regime BTC approaches rebate breakeven (Study B).** At `25 ms` latency (`queue_position_scale = 1.0`), `alpha_skew_mm` cuts holdout dollar losses vs `naive_mm` by `35%–57%` in March 2024 (`+$47.5k` BTC `t = +9.97`, `+$38.3k` ETH `t = +9.60`, `+$76.3k` SOL `t = +17.06`) and by `53%–56%` in August 2023 (`+$8.5k` BTC `t = +3.64`, `+$9.1k` ETH `t = +3.91`, `+$33.8k` SOL `t = +7.84`), beating `inventory_mm` on all 6 regime-asset holdouts. In calm August 2023, BTC 1s adverse selection is 41% lower than in March (`0.302` vs `0.514 bps`), bringing `-0.2 bps` VIP9-rebate net PnL to `-0.120 bps/turnover` (`-$2,853` on `$237.4M` turnover).
+4. **Event-driven sub-second alpha + queue-preserving hysteresis strictly reduces cancel-flight pick-off and quantifies the passive MM Pareto frontier (Study B2).** Replacing 1Hz signals with strictly causal `50ms`-burst event-driven alpha (`590k–714k` signals/asset over 3 holdout days) improves BTC `0ms` net realized spread (with `-0.2 bps` rebate) from `-0.322` to `-0.211 bps`. Adding `queue_preserve_mm` hysteresis preserves `23.6k–36.0k` front-of-queue quotes at `25ms`, cutting cancel-flight fills from `16.9% -> 11.4%` on BTC, `28.2% -> 19.8%` on ETH, and `29.6% -> 25.9%` on SOL while beating `alpha_skew_mm_event` on 1s realized spread at every tested latency from `1ms` to `100ms` except SOL at `5ms`. On ETH and SOL, volatility-scaled spread widening (`vol_spread_mult = 0.50`) + queue preservation yields non-dominated Pareto improvements (`+0.096` to `+0.111 bps` realized spread, slashing dollar losses by `61%–80%`), whereas on ultra-tight-tick BTC (`0.014 bps` tick), deeper offsets expose sweep-selection bias.
 5. **Cross-asset Spot-Perp and BTC lead-lag add significant OOS lift in both regimes (Study C).** Under strict `25 ms` cross-feed delay, Spot + BTC features raise 1s OOS $R^2$ by `+17.2 / +19.5 / +14.1 bps` in March 2024 (`HAC t = +6.35 / +4.56 / +3.37`) and `+11.8 / +59.2 / +6.7 bps` in August 2023 (`t = +1.26 / +3.03 / +3.30`), peaking in high-volatility bursts.
-6. **Real 500-level exchange L2 depth adds statistically significant OOS lift over L1-only, driven by price-distance-normalized book slope rather than raw L2..L5 level counts (Study D).** Replaying `3,455,112` real Bybit 500-level atomic events (`281,852,244` level updates) directly through our C++17 engine runs at **`10.31M` level updates/sec (`97.0 ns/level`)** with **`0` parity mismatches** vs Python on `2,000` sampled events per archive (`31.0x` real-exchange speedup), `0` sequence gaps, and `0` crossed books. On purged cross-day OOS (`2024-03-25 -> 2024-03-26`, `L = 25 ms`), adding multi-level `L2..L10` features improves 1s OOS $R^2$ by **`+37.59 bps` (`HAC t = +7.25`)** on `BTCUSDT` (`HGB +55.55 bps`, `t = +8.09`) and **`+48.83 bps` (`HAC t = +9.46`)** on `ETHUSDT` (`HGB +37.64 bps`, `t = +5.61`). On tight-tick BTC, unweighted `L2..L5` OFI alone adds noise (`-2.51 bps`), whereas `book_slope_imbalance` and `ofi_l6_l10_1s` deliver the full gain.
-7. **Synchronized portfolio beta-aware skewing cuts correlated peak net delta by 64–66% and hourly PnL variance by 25–27% at zero taker cost, outperforming explicit `2 bps` BTC taker hedging (Study E).** Across synchronized `BTCUSDT + ETHUSDT + SOLUSDT` holdout replay with strictly causal dev-estimated betas, `portfolio_beta_skew_mm` cuts peak net BTC-equivalent delta by **`64.3%`** in March 2024 (`$159.0k -> $56.8k`) and **`65.9%`** in August 2023 (`$156.2k -> $53.2k`), reduces max drawdown by **`11.9%`** (`+$30.3k`, `HAC t = +8.51`) and **`11.3%`** (`+$5.0k`, `t = +4.49`), and cuts hourly PnL variance by **`26.9%`** and **`24.7%`** with `$0` hedge cost. Adding thresholded `2 bps`-fee BTC taker hedges (`portfolio_btc_hedge_mm`) maintains identical `64.3%–66.0%` peak delta compression but incurs `$15,241` (volatile) and `$3,147` (calm) in explicit spread+fee drag, trailing passive beta-skewing (`-$11.2k`, `t = -6.95` volatile; `-$2.6k`, `t = -4.62` calm).
-8. **Two-horizon dislocation alpha + sub-second timing + back-of-queue FIFO passive unwind overcomes the taker fee wall across BOTH untouched holdout regimes (Study F).** Combining a compact 16-feature `60s` dislocation forecaster (Spot-Perp leverage basis deviation, exhaustion, and causal cross-asset relative-value) with Study A's `1s` timing gate (`sign(p_1s) == sign(p_60s)`), stateful hysteresis, and `$10k`-clip back-of-queue FIFO passive unwind (`92.8%` passive exit fills at `L = 25 ms`, thresholds selected strictly on dev) yields **12/16 BH-FDR positive-fee survivors** on the pooled 6-day untouched holdout (`8/8` for `timed_hybrid` from `0.5` through `2.0 bps` taker fees, `q <= 0.0294`): **`+125.05 bps`** (`6/6` positive days, `HAC t = +2.75`, `boot p = 0.0030`, `q = 0.0107`) at `1.0 bps` taker / `0.0 bps` zero-rebate maker (`+77.08 bps` volatile, `+47.97 bps` calm) and **`+92.16 bps`** (`5/6` days, `t = +2.07`, `q = 0.0294`; `+97.85 bps`, `t = +2.19` with `-0.2 bps` maker rebate) even at full `2.0 bps` taker fees. Complementarily, the passive MM queue-rebate frontier shows continuous `L = 25 ms` touch MM flips net positive at front-of-queue (`q = 0.00`) on calm BTC (`+0.194 bps` at `-0.2` rebate, BE `-0.006 bps`), calm ETH (`+0.040 bps`), and volatile BTC (`+0.035 bps`), while back-of-queue (`q = 1.00`) calm BTC requires `-0.342 bps` DMM rebates (`+0.058 bps` at `-0.4`).
+6. **Real 500-level exchange L2 depth adds statistically significant OOS lift over L1-only, driven by price-distance-normalized book slope rather than raw L2..L5 level counts (Study D).** Replaying `3,455,112` real Bybit 500-level atomic events (`281,852,244` level updates) directly through our C++17 engine runs at **`17.28M` level updates/sec (`57.9 ns/level`)** with **`0` parity mismatches** vs Python on `2,000` sampled events per archive (`29.5x` real-exchange speedup), `0` sequence gaps, and `0` crossed books. On purged cross-day OOS (`2024-03-25 -> 2024-03-26`, `L = 25 ms`), adding multi-level `L2..L10` features improves 1s OOS $R^2$ by **`+37.59 bps` (`HAC t = +7.25`)** on `BTCUSDT` (`HGB +55.55 bps`, `t = +8.09`) and **`+48.83 bps` (`HAC t = +9.46`)** on `ETHUSDT` (`HGB +37.64 bps`, `t = +5.61`). On tight-tick BTC, unweighted `L2..L5` OFI alone adds noise (`-2.51 bps`), whereas `book_slope_imbalance` and `ofi_l6_l10_1s` deliver the full gain.
+7. **Synchronized portfolio beta-aware skewing cuts correlated peak net delta by 64–66% and hourly PnL variance by 25% at zero taker cost, outperforming explicit `2 bps` BTC taker hedging (Study E).** Across synchronized `BTCUSDT + ETHUSDT + SOLUSDT` holdout replay with strictly causal dev-estimated betas, `portfolio_beta_skew_mm` cuts peak net BTC-equivalent delta by **`64.3%`** in March 2024 (`$159.0k -> $56.8k`) and **`65.9%`** in August 2023 (`$156.2k -> $53.2k`), reduces max drawdown by **`10.9%`** (`+$26.8k`, `HAC t = +8.36`) and **`11.3%`** (`+$5.0k`, `t = +4.49`), and cuts hourly PnL variance by **`24.8%`** and **`24.7%`** with `$0` hedge cost. Adding thresholded `2 bps`-fee BTC taker hedges (`portfolio_btc_hedge_mm`) maintains near-identical `64.4%–66.0%` peak delta compression but incurs `$14,448` (volatile) and `$3,147` (calm) in explicit spread+fee drag, trailing passive beta-skewing (`-$10.9k`, `t = -7.79` volatile; `-$2.6k`, `t = -4.62` calm).
+8. **Two-horizon dislocation alpha + sub-second timing + back-of-queue FIFO passive unwind overcomes the taker fee wall across BOTH untouched holdout regimes (Study F).** Combining a compact 16-feature `60s` dislocation forecaster (Spot-Perp leverage basis deviation, exhaustion, and causal cross-asset relative-value) with Study A's `1s` timing gate (`sign(p_1s) == sign(p_60s)`), stateful hysteresis, and `$10k`-clip back-of-queue FIFO passive unwind (`92.7%` passive exit fills at `L = 25 ms`, thresholds selected strictly on dev) yields **12/16 BH-FDR positive-fee survivors** on the pooled 6-day untouched holdout (`8/8` for `timed_hybrid` from `0.5` through `2.0 bps` taker fees, `q <= 0.0295`): **`+125.03 bps`** (`6/6` positive days, `HAC t = +2.75`, `boot p = 0.0030`, `q = 0.0107`) at `1.0 bps` taker / `0.0 bps` zero-rebate maker (`+77.08 bps` volatile, `+47.95 bps` calm) and **`+92.12 bps`** (`5/6` days, `t = +2.07`, `q = 0.0295`; `+97.81 bps`, `t = +2.19` with `-0.2 bps` maker rebate) even at full `2.0 bps` taker fees. Complementarily, the passive MM queue-rebate frontier shows continuous `L = 25 ms` touch MM flips net positive at front-of-queue (`q = 0.00`) on calm BTC (`+0.194 bps` at `-0.2` rebate, BE `-0.006 bps`), calm ETH (`+0.040 bps`), and volatile BTC (`+0.035 bps`), while back-of-queue (`q = 1.00`) calm BTC requires `-0.342 bps` DMM rebates (`+0.058 bps` at `-0.4`).
 
 ---
 
@@ -131,22 +131,22 @@ Replaying every raw `bookTicker` and `aggTrades` event under back-of-queue FIFO 
 
 | Regime | Symbol | Strategy | Fills | Turnover ($M) | Flight Fill % | AS 1s (bps) | Net PnL `0.0 bps` ($ / bps) | Net PnL `-0.2 bps` Rebate ($ / bps) | `alpha` vs `naive` (`HAC t`) |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Volatile (Mar 24)** | `BTCUSDT` | `naive_mm` | 245,968 | 1,630.7 | 3.8% | 0.427 | -$83,609 (-0.513) | -$50,995 (-0.313) | — |
-| **Volatile (Mar 24)** | `BTCUSDT` | `inventory_mm` | 136,892 | 1,101.7 | 10.7% | 0.578 | -$66,968 (-0.608) | -$44,933 (-0.408) | — |
-| **Volatile (Mar 24)** | `BTCUSDT` | **`alpha_skew_mm`** | 105,510 | 895.7 | 11.7% | **0.531** | **-$45,278 (-0.506)** | **-$27,364 (-0.306)** | **+$38.3k (-46%, t=+9.72)** |
-| **Volatile (Mar 24)** | `ETHUSDT` | `naive_mm` | 223,101 | 1,258.4 | 4.0% | 0.756 | -$108,849 (-0.865) | -$83,681 (-0.665) | — |
-| **Volatile (Mar 24)** | `ETHUSDT` | **`alpha_skew_mm`** | 100,025 | 808.4 | 15.5% | 0.884 | **-$70,540 (-0.873)** | **-$54,372 (-0.673)** | **+$38.3k (-35%, t=+9.60)** |
-| **Volatile (Mar 24)** | `SOLUSDT` | `naive_mm` | 385,366 | 2,339.3 | 17.1% | 0.794 | -$216,198 (-0.924) | -$169,412 (-0.724) | — |
-| **Volatile (Mar 24)** | `SOLUSDT` | **`alpha_skew_mm`** | 216,370 | 1,640.5 | 29.4% | 0.844 | **-$139,875 (-0.853)** | **-$107,065 (-0.653)** | **+$76.3k (-35%, t=+17.06)** |
-| **Calm (Aug 23)** | `BTCUSDT` | `naive_mm` | 106,854 | 507.0 | 1.4% | 0.214 | -$16,124 (-0.318) | -$5,984 (-0.118) | — |
-| **Calm (Aug 23)** | `BTCUSDT` | `inventory_mm` | 49,199 | 303.8 | 6.3% | 0.342 | -$11,892 (-0.391) | -$5,816 (-0.191) | — |
+| **Volatile (Mar 24)** | `BTCUSDT` | `naive_mm` | 245,958 | 1,630.7 | 3.8% | 0.427 | -$83,607 (-0.513) | -$50,993 (-0.313) | — |
+| **Volatile (Mar 24)** | `BTCUSDT` | `inventory_mm` | 136,886 | 1,101.8 | 10.7% | 0.578 | -$66,982 (-0.608) | -$44,945 (-0.408) | — |
+| **Volatile (Mar 24)** | `BTCUSDT` | **`alpha_skew_mm`** | 86,032 | 730.9 | 10.2% | **0.514** | **-$36,065 (-0.493)** | **-$21,447 (-0.293)** | **+$47.5k (-57%, t=+9.97)** |
+| **Volatile (Mar 24)** | `ETHUSDT` | `naive_mm` | 223,109 | 1,258.4 | 4.0% | 0.756 | -$108,849 (-0.865) | -$83,681 (-0.665) | — |
+| **Volatile (Mar 24)** | `ETHUSDT` | **`alpha_skew_mm`** | 100,003 | 808.3 | 15.5% | 0.883 | **-$70,535 (-0.873)** | **-$54,369 (-0.673)** | **+$38.3k (-35%, t=+9.60)** |
+| **Volatile (Mar 24)** | `SOLUSDT` | `naive_mm` | 385,353 | 2,339.3 | 17.1% | 0.794 | -$216,219 (-0.924) | -$169,434 (-0.724) | — |
+| **Volatile (Mar 24)** | `SOLUSDT` | **`alpha_skew_mm`** | 216,375 | 1,640.5 | 29.4% | 0.844 | **-$139,875 (-0.853)** | **-$107,065 (-0.653)** | **+$76.3k (-35%, t=+17.06)** |
+| **Calm (Aug 23)** | `BTCUSDT` | `naive_mm` | 106,864 | 507.0 | 1.4% | 0.214 | -$16,124 (-0.318) | -$5,983 (-0.118) | — |
+| **Calm (Aug 23)** | `BTCUSDT` | `inventory_mm` | 49,306 | 304.3 | 6.3% | 0.341 | -$11,819 (-0.388) | -$5,733 (-0.188) | — |
 | **Calm (Aug 23)** | `BTCUSDT` | **`alpha_skew_mm`** | 38,488 | 237.4 | 6.1% | **0.302** | **-$7,602 (-0.320)** | **-$2,853 (-0.120)** | **+$8.5k (-53%, t=+3.64)** |
-| **Calm (Aug 23)** | `ETHUSDT` | `naive_mm` | 111,301 | 261.8 | 1.4% | 0.390 | -$16,388 (-0.626) | -$11,153 (-0.426) | — |
-| **Calm (Aug 23)** | `ETHUSDT` | **`alpha_skew_mm`** | 30,870 | 115.6 | 6.9% | **0.509** | **-$7,263 (-0.628)** | **-$4,950 (-0.428)** | **+$9.1k (-56%, t=+3.92)** |
-| **Calm (Aug 23)** | `SOLUSDT` | `naive_mm` | 130,642 | 656.7 | 14.2% | 0.874 | -$63,489 (-0.967) | -$50,355 (-0.767) | — |
-| **Calm (Aug 23)** | `SOLUSDT` | **`alpha_skew_mm`** | 52,240 | 343.9 | 27.3% | **0.912** | **-$29,690 (-0.863)** | **-$22,813 (-0.663)** | **+$33.8k (-53%, t=+7.85)** |
+| **Calm (Aug 23)** | `ETHUSDT` | `naive_mm` | 111,270 | 261.8 | 1.4% | 0.390 | -$16,367 (-0.625) | -$11,132 (-0.425) | — |
+| **Calm (Aug 23)** | `ETHUSDT` | **`alpha_skew_mm`** | 30,903 | 115.5 | 6.8% | **0.509** | **-$7,278 (-0.630)** | **-$4,968 (-0.430)** | **+$9.1k (-56%, t=+3.91)** |
+| **Calm (Aug 23)** | `SOLUSDT` | `naive_mm` | 130,640 | 656.7 | 14.2% | 0.874 | -$63,521 (-0.967) | -$50,387 (-0.767) | — |
+| **Calm (Aug 23)** | `SOLUSDT` | **`alpha_skew_mm`** | 52,254 | 343.9 | 27.3% | **0.913** | **-$29,732 (-0.864)** | **-$22,854 (-0.664)** | **+$33.8k (-53%, t=+7.84)** |
 
-`alpha_skew_mm` also beats `inventory_mm` on **all 6 regime-asset holdouts** (`+$21.7k / +$13.3k / +$26.5k` in March 2024, `HAC t = +8.88 to +16.33`; `+$4.3k / +$3.8k / +$16.6k` in August 2023, `HAC t = +3.07 to +7.93`). Notably, calm-regime `BTCUSDT` cuts adverse selection in half (`0.302` vs `0.531 bps`), narrowing the gap to `-0.2 bps` VIP9 rebate breakeven to just `0.120 bps`.
+`alpha_skew_mm` also beats `inventory_mm` on **all 6 regime-asset holdouts** (`+$30.9k / +$13.3k / +$26.5k` in March 2024, `HAC t = +8.84 to +16.54`; `+$4.2k / +$3.8k / +$16.6k` in August 2023, `HAC t = +3.09 to +7.92`). Notably, calm-regime `BTCUSDT` has 41% lower adverse selection than March (`0.302` vs `0.514 bps`), narrowing the gap to `-0.2 bps` VIP9 rebate breakeven to just `0.120 bps`.
 
 ### 3.2 Study B2: Event-Driven Alpha, Queue-Preserving Hysteresis & Pareto Frontier
 
@@ -156,32 +156,32 @@ To directly attack the three bottlenecks diagnosed in Study B (1Hz clock lag, FI
 
 | Symbol | Strategy (`25ms` / `0ms` Holdout) | Net 1s RS w/ `-0.2 bps` (`0ms`) | Net 1s RS w/ `-0.2 bps` (`5ms`) | Net 1s RS w/ `-0.2 bps` (`25ms`) | Net 1s RS w/ `-0.2 bps` (`100ms`) | Cancel-Flight Fill % (`25ms` / `100ms`) | Hysteresis Holds (`25ms`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `BTCUSDT` | `inventory_mm` | -0.405 bps | -0.405 bps | -0.364 bps | -0.365 bps | 8.8% / 10.2% | 0 |
+| `BTCUSDT` | `inventory_mm` | -0.405 bps | -0.404 bps | -0.364 bps | -0.365 bps | 8.8% / 10.2% | 0 |
 | `BTCUSDT` | `alpha_skew_mm (1Hz)` | -0.322 bps | -0.334 bps | -0.289 bps | -0.292 bps | 9.4% / 15.6% | 0 |
-| `BTCUSDT` | `alpha_skew_mm (Event)` | **-0.211 bps** | -0.260 bps | -0.261 bps | -0.292 bps | 16.9% / 27.4% | 0 |
-| `BTCUSDT` | **`queue_preserve_mm` (Event+Hyst)** | -0.216 bps | **-0.256 bps** | **-0.251 bps** | **-0.275 bps** | **11.4% / 18.6%** | **23,559** |
+| `BTCUSDT` | `alpha_skew_mm (Event)` | **-0.211 bps** | -0.260 bps | -0.261 bps | -0.293 bps | 16.9% / 27.4% | 0 |
+| `BTCUSDT` | **`queue_preserve_mm` (Event+Hyst)** | -0.216 bps | **-0.256 bps** | **-0.251 bps** | **-0.275 bps** | **11.4% / 18.6%** | **23,556** |
 | `ETHUSDT` | `alpha_skew_mm (1Hz)` | -0.643 bps | -0.643 bps | -0.618 bps | -0.626 bps | 16.9% / 24.6% | 0 |
-| `ETHUSDT` | `alpha_skew_mm (Event)` | -0.611 bps | -0.632 bps | -0.619 bps | -0.629 bps | 28.2% / 39.1% | 0 |
-| `ETHUSDT` | **`queue_preserve_mm` (Event+Hyst)** | **-0.601 bps** | **-0.619 bps** | **-0.607 bps** | **-0.613 bps** | **19.8% / 27.9%** | **27,112** |
+| `ETHUSDT` | `alpha_skew_mm (Event)` | -0.611 bps | -0.632 bps | -0.619 bps | -0.630 bps | 28.2% / 39.1% | 0 |
+| `ETHUSDT` | **`queue_preserve_mm` (Event+Hyst)** | **-0.601 bps** | **-0.619 bps** | **-0.606 bps** | **-0.613 bps** | **19.8% / 27.9%** | **27,110** |
 | `SOLUSDT` | `alpha_skew_mm (1Hz)` | -0.691 bps | -0.638 bps | -0.615 bps | -0.647 bps | 26.8% / 31.0% | 0 |
-| `SOLUSDT` | `alpha_skew_mm (Event)` | **-0.653 bps** | -0.621 bps | -0.614 bps | -0.648 bps | 29.6% / 34.1% | 0 |
-| `SOLUSDT` | **`queue_preserve_mm` (Event+Hyst)** | -0.657 bps | **-0.621 bps** | **-0.612 bps** | **-0.645 bps** | **25.9% / 29.0%** | **35,983** |
+| `SOLUSDT` | `alpha_skew_mm (Event)` | **-0.654 bps** | -0.621 bps | -0.614 bps | -0.648 bps | 29.6% / 34.1% | 0 |
+| `SOLUSDT` | **`queue_preserve_mm` (Event+Hyst)** | -0.657 bps | **-0.621 bps** | **-0.612 bps** | **-0.645 bps** | **25.9% / 29.0%** | **35,982** |
 
 Selected `25ms` Pareto frontier grid points illustrating queue-preservation dominance and volatility-spread trade-offs (`3-day holdout`):
 
 | Symbol | `(offset, vol_mult, qpf)` | Pareto Opt | Fills | Turnover ($M) | Gross Spread (bps) | AS 1s (bps) | Net 1s RS w/ `-0.2` (bps) | Holdout PnL w/ `-0.2` ($) |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| `BTCUSDT` | `(0, 0.0, 0.00)` | No | 92,202 | 774.1 | +0.026 | 0.487 | -0.261 | -$22,410 |
-| `BTCUSDT` | **`(0, 0.0, 0.70)`** | **Yes** | 119,844 | 912.7 | +0.020 | **0.470** | **-0.250** | -$26,872 |
+| `BTCUSDT` | `(0, 0.0, 0.00)` | No | 92,206 | 774.1 | +0.026 | 0.487 | -0.261 | -$22,411 |
+| `BTCUSDT` | **`(0, 0.0, 0.70)`** | **Yes** | 119,838 | 912.7 | +0.020 | **0.470** | **-0.250** | -$26,866 |
 | `BTCUSDT` | `(0, 0.5, 0.70)` | No | 37,330 | 310.9 | **+0.178** | 0.731 | -0.354 | **-$13,517** |
-| `ETHUSDT` | `(0, 0.0, 0.00)` | No | 113,394 | 975.1 | +0.074 | 0.893 | -0.619 | -$71,159 |
-| `ETHUSDT` | **`(0, 0.0, 0.70)`** | **Yes** | 135,714 | 1,034.4 | +0.060 | **0.860** | -0.599 | -$73,730 |
-| `ETHUSDT` | **`(0, 0.5, 0.70)`** | **Yes** | 54,256 | 462.8 | **+0.266** | 0.989 | **-0.523** | **-$27,414** |
-| `SOLUSDT` | `(0, 0.0, 0.00)` | No | 211,433 | 1,634.3 | +0.001 | 0.815 | -0.614 | -$115,741 |
-| `SOLUSDT` | **`(0, 0.0, 0.35)`** | **Yes** | 228,367 | 1,678.5 | -0.001 | **0.811** | -0.612 | -$118,132 |
-| `SOLUSDT` | **`(2, 0.5, 0.70)`** | **Yes** | 45,457 | 419.6 | **+0.397** | 1.100 | **-0.503** | **-$22,848** |
+| `ETHUSDT` | `(0, 0.0, 0.00)` | No | 113,400 | 975.1 | +0.074 | 0.893 | -0.619 | -$71,159 |
+| `ETHUSDT` | **`(0, 0.0, 0.70)`** | **Yes** | 135,722 | 1,034.3 | +0.060 | **0.860** | -0.599 | -$73,723 |
+| `ETHUSDT` | **`(0, 0.5, 0.70)`** | **Yes** | 54,254 | 462.8 | **+0.266** | 0.989 | **-0.523** | **-$27,416** |
+| `SOLUSDT` | `(0, 0.0, 0.00)` | No | 211,448 | 1,634.4 | +0.001 | 0.815 | -0.614 | -$115,676 |
+| `SOLUSDT` | **`(0, 0.0, 0.35)`** | **Yes** | 228,351 | 1,678.4 | -0.001 | **0.811** | -0.612 | -$118,142 |
+| `SOLUSDT` | **`(2, 0.5, 0.70)`** | **Yes** | 45,455 | 419.6 | **+0.397** | 1.100 | **-0.503** | **-$22,848** |
 
-**Microstructure insight:** Two sharp empirical mechanics govern the frontier. First, **queue-preserving hysteresis strictly improves both realized spread and turnover at touch** (`qpf = 0.0 -> 0.35 -> 0.70` cuts cancel-flight fills by `3.7–8.8 pp` and drops BTC/ETH adverse selection at every non-zero latency). Second, **tick width dictates whether passive spread widening is Pareto-optimal in per-fill realized spread:** on `ETHUSDT` (`4` frontier points) and `SOLUSDT` (`11` frontier points), `vol_spread_mult = 0.50` widens spreads enough (`+0.27` to `+0.40 bps` gross captured) to beat touch quoting in both realized spread (`+0.096` to `+0.111 bps`) and total dollar loss (`-62%` to `-80%`). On `BTCUSDT` (`1` frontier point, `0.014 bps` tick), widening to `vol = 0.50` slashes dollar loss by `50%` (`-$26.9k -> -$13.5k`), yet conditional per-fill adverse selection rises faster (`0.470 -> 0.731 bps`) than captured spread (`+0.020 -> +0.178 bps`) because quotes behind ultra-tight touch get filled disproportionately by large directional sweeps. Even at `L = 0 ms`, high-vol March 2024 L1-only quoting stops `0.21 bps` short of `-0.2 bps` rebate breakeven, motivating real multi-level L2 signals (Study D).
+**Microstructure insight:** Two sharp empirical mechanics govern the frontier. First, **queue-preserving hysteresis strictly improves both realized spread and turnover at touch** (`qpf = 0.0 -> 0.35 -> 0.70` cuts cancel-flight fills by `5.1–11.3 pp` and drops BTC/ETH adverse selection at every non-zero latency). Second, **tick width dictates whether passive spread widening is Pareto-optimal in per-fill realized spread:** on `ETHUSDT` (`4` frontier points) and `SOLUSDT` (`11` frontier points), `vol_spread_mult = 0.50` widens spreads enough (`+0.27` to `+0.40 bps` gross captured) to beat touch quoting in both realized spread (`+0.096` to `+0.111 bps`) and total dollar loss (`-61%` to `-80%`). On `BTCUSDT` (`1` frontier point, `0.014 bps` tick), widening to `vol = 0.50` slashes dollar loss by `50%` (`-$26.9k -> -$13.5k`), yet conditional per-fill adverse selection rises faster (`0.470 -> 0.731 bps`) than captured spread (`+0.020 -> +0.178 bps`) because quotes behind ultra-tight touch get filled disproportionately by large directional sweeps. Even at `L = 0 ms`, high-vol March 2024 L1-only quoting stops `0.21 bps` short of `-0.2 bps` rebate breakeven, motivating real multi-level L2 signals (Study D).
 
 ---
 
@@ -216,9 +216,9 @@ Four full 24h deterministic zero-auth Bybit linear perpetual 500-level snapshot+
 |---|---:|---:|---:|
 | Atomic 500-Level Exchange Events Applied (`Rejected`) | 1,727,934 (`0`) | 1,727,178 (`0`) | **3,455,112 (`0`)** |
 | Total Price-Level Updates Replayed | 163,310,506 | 118,541,738 | **281,852,244** |
-| C++17 Native Throughput (`Events/s` / `Levels/s`) | 98,386 / 9.30M | 176,699 / 12.13M | **126,387 ev/s / 10.31M lvl/s** |
-| C++17 Latency (`us/event` / `ns/level`) | 10.16 / 107.5 | 5.66 / 82.5 | **7.91 us/ev / 97.0 ns/lvl** |
-| Real-Exchange C++17 vs Python Parity (`Speedup`) | **PASS, `0.0` diff (`30.5x`)** | **PASS, `0.0` diff (`31.6x`)** | **4/4 PASS, `0.0` diff (`31.0x`)** |
+| C++17 Native Throughput (`Events/s` / `Levels/s`) | 173,249 / 16.37M | 272,539 / 18.71M | **211,826 ev/s / 17.28M lvl/s** |
+| C++17 Latency (`us/event` / `ns/level`) | 5.77 / 61.1 | 3.67 / 53.5 | **4.72 us/ev / 57.9 ns/lvl** |
+| Real-Exchange C++17 vs Python Parity (`Speedup`) | **PASS, `0.0` diff (`23.5x`)** | **PASS, `0.0` diff (`35.4x`)** | **4/4 PASS, `0.0` diff (`29.5x`)** |
 | Snapshot Resets / Seq Gaps / Crossed Books | 5 / 0 / 0 | 5 / 0 / 0 | **10 / 0 / 0** (500/500 median depth) |
 
 ### 5.2 Strictly Causal Multi-Level Depth-Band Attribution (`2024-03-25 -> 2024-03-26`, `L = 25 ms`)
@@ -255,16 +255,16 @@ Untouched 3-day holdout comparison (`max_portfolio_beta_delta = $35k`, BTC hedge
 
 | Regime | Portfolio Mode | Net Flattened PnL ($) | Max Drawdown ($ / Red%) | Peak Net Beta $\Delta$ ($ / Red%) | Mean Net Beta $\Delta$ ($ / Red%) | Hourly PnL Std ($ / VarRed%) | BTC Hedges / Cost ($) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Volatile (Mar 24)** | `isolated_mm` | -$255,739 (-0.765 bps) | $255,739 (base) | $159,047 (base) | $23,483 (base) | $1,646 (base) | 0 / $0 |
-| **Volatile (Mar 24)** | **`portfolio_beta_skew_mm`** | **-$225,427 (-0.744 bps)** | **$225,427 (+11.9%)** | **$56,775 (+64.3%)** | $15,069 (+35.8%) | **$1,408 (+26.9%)** | **0 / $0** |
-| **Volatile (Mar 24)** | `portfolio_btc_hedge_mm` | -$236,632 (-0.760 bps) | $236,632 (+7.5%) | $56,834 (+64.3%) | **$14,770 (+37.1%)** | $1,507 (+16.2%) | 2,972 / $15,241 |
+| **Volatile (Mar 24)** | `isolated_mm` | -$246,476 (-0.775 bps) | $246,476 (base) | $159,047 (base) | $23,331 (base) | $1,587 (base) | 0 / $0 |
+| **Volatile (Mar 24)** | **`portfolio_beta_skew_mm`** | **-$219,644 (-0.756 bps)** | **$219,644 (+10.9%)** | **$56,780 (+64.3%)** | $15,124 (+35.2%) | **$1,376 (+24.8%)** | **0 / $0** |
+| **Volatile (Mar 24)** | `portfolio_btc_hedge_mm` | -$230,580 (-0.773 bps) | $230,580 (+6.4%) | $56,673 (+64.4%) | **$14,792 (+36.6%)** | $1,459 (+15.5%) | 2,799 / $14,448 |
 | **Calm (Aug 23)** | `isolated_mm` | -$44,612 (-0.640 bps) | $44,612 (base) | $156,156 (base) | $22,209 (base) | $582 (base) | 0 / $0 |
 | **Calm (Aug 23)** | **`portfolio_beta_skew_mm`** | **-$39,577 (-0.615 bps)** | **$39,577 (+11.3%)** | **$53,193 (+65.9%)** | **$12,662 (+43.0%)** | **$505 (+24.7%)** | **0 / $0** |
 | **Calm (Aug 23)** | `portfolio_btc_hedge_mm` | -$42,202 (-0.639 bps) | $42,202 (+5.4%) | $53,146 (+66.0%) | $12,696 (+42.8%) | $544 (+12.5%) | 644 / $3,147 |
 
 **Desk-level takeaway (paired hourly HAC inference):**
-1. **`portfolio_beta_skew_mm` strongly dominates `isolated_mm` in BOTH regimes:** `+$30,311` (`HAC t = +8.51`, `p = 1.75e-12`) in March 2024 and `+$5,035` (`HAC t = +4.49`, `p = 2.63e-5`) in August 2023, slashing peak correlated beta delta by **`64.3%–65.9%`**, mean beta delta by **`35.8%–43.0%`**, max drawdown by **`11.3%–11.9%`**, and hourly PnL variance by **`24.7%–26.9%`**—purely through passive cross-asset skewing at **`$0` taker cost**.
-2. **Explicit `2 bps` BTC taker hedging is cost-dominated by passive beta skewing:** `portfolio_btc_hedge_mm` still significantly beats `isolated_mm` (`+$19,106`, `t = +8.27` volatile; `+$2,411`, `t = +3.26` calm), but paying `$15,241` across `2,972` taker hedges (`$70.2M` hedge turnover) in March 2024 and `$3,147` across `644` hedges (`$14.8M` turnover) in August 2023 underperforms pure passive `portfolio_beta_skew_mm` (`-$11,205`, `t = -6.95` volatile; `-$2,624`, `t = -4.62` calm). Aggressive hedging should therefore be reserved for tail-risk hard limits (`>= 3x` passive skew caps) or ultra-low-fee VIP taker tiers.
+1. **`portfolio_beta_skew_mm` strongly dominates `isolated_mm` in BOTH regimes:** `+$26,831` (`HAC t = +8.36`, `p = 3.21e-12`) in March 2024 and `+$5,035` (`HAC t = +4.49`, `p = 2.63e-5`) in August 2023, slashing peak correlated beta delta by **`64.3%–65.9%`**, mean beta delta by **`35.2%–43.0%`**, max drawdown by **`10.9%–11.3%`**, and hourly PnL variance by **`24.7%–24.8%`**—purely through passive cross-asset skewing at **`$0` taker cost**.
+2. **Explicit `2 bps` BTC taker hedging is cost-dominated by passive beta skewing:** `portfolio_btc_hedge_mm` still significantly beats `isolated_mm` (`+$15,895`, `t = +7.22` volatile; `+$2,411`, `t = +3.26` calm), but paying `$14,448` across `2,799` taker hedges (`$66.2M` hedge turnover) in March 2024 and `$3,147` across `644` hedges (`$14.8M` turnover) in August 2023 underperforms pure passive `portfolio_beta_skew_mm` (`-$10,936`, `t = -7.79` volatile; `-$2,624`, `t = -4.62` calm). Aggressive hedging should therefore be reserved for tail-risk hard limits (`>= 3x` passive skew caps) or ultra-low-fee VIP taker tiers.
 
 ---
 
@@ -284,24 +284,24 @@ Thresholds (`candidate_thresholds = {2.5, 3.0, 3.5, 4.0, 4.5 bps}`) are selected
 
 | Strategy Stage | Taker / Maker Fee (bps) | Trades | Passive Exit % | Gross (bps) | **Net (bps)** | Max DD (bps) | Ann. Sharpe | DSR (`M=60`) | **HAC `t` (`p_1`)** | Boot `p_1` | BH-FDR `q` | Pos. Days |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `hysteresis_taker` | `0.5 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | **+135.40** | 25.9 | +17.95 | 0.482 | **+2.35** (0.0099) | 0.0125 | **0.0199 ✓** | 5 / 6 |
+| `hysteresis_taker` | `0.5 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | **+135.40** | 25.9 | +17.98 | 0.484 | **+2.35** (0.0100) | 0.0125 | **0.0199 ✓** | 5 / 6 |
 | `hysteresis_taker` | `1.0 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | **+101.73** | 27.4 | +13.66 | 0.278 | **+1.80** (0.0367) | 0.0330 | **0.0489 ✓** | 5 / 6 |
-| `hysteresis_taker` | `2.0 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | +34.40 | 37.0 | +4.65 | 0.043 | +0.62 (0.2681) | 0.2664 | 0.2681 | 4 / 6 |
-| `timed_taker` | `0.5 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | **+135.90** | **20.6** | +21.42 | 0.698 | **+3.07** (0.0013) | 0.0015 | **0.0069 ✓** | **6 / 6** |
+| `hysteresis_taker` | `2.0 / 0.0` (2c RT) | 101 | 0.0% | +169.07 | +34.40 | 37.0 | +4.63 | 0.043 | +0.62 (0.2680) | 0.2674 | 0.2680 | 4 / 6 |
+| `timed_taker` | `0.5 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | **+135.90** | **20.6** | +21.48 | 0.702 | **+3.07** (0.0013) | 0.0015 | **0.0069 ✓** | **6 / 6** |
 | `timed_taker` | `1.0 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | **+105.24** | 23.6 | +17.02 | 0.424 | **+2.46** (0.0076) | 0.0085 | **0.0199 ✓** | **6 / 6** |
-| `timed_taker` | `2.0 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | +43.91 | 30.1 | +7.30 | 0.073 | +1.06 (0.1459) | 0.1364 | 0.1667 | 4 / 6 |
-| **`timed_hybrid`** | **`0.5 / 0.0`** (Zero Reb.) | 92 | **92.8%** | +157.95 | **+141.50** | 22.9 | +21.93 | **0.718** | **+3.07** (0.0013) | 0.0015 | **0.0069 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`0.5 / -0.2`** (VIP9 Reb.) | 92 | **92.8%** | +157.95 | **+147.19** | 22.3 | **+22.69** | **0.761** | **+3.17** (0.0009) | 0.0015 | **0.0069 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`1.0 / 0.0`** (Zero Reb.) | 92 | **92.8%** | +157.95 | **+125.05** | 24.5 | +19.66 | 0.582 | **+2.75** (0.0033) | 0.0030 | **0.0107 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`1.0 / -0.2`** (VIP9 Reb.) | 92 | **92.8%** | +157.95 | **+130.74** | 24.0 | +20.45 | 0.630 | **+2.86** (0.0024) | 0.0015 | **0.0097 ✓** | **6 / 6** |
-| **`timed_hybrid`** | **`1.7 / 0.0`** (VIP9 Tak.) | 92 | **92.8%** | +157.95 | **+102.03** | 26.9 | +16.31 | 0.389 | **+2.28** (0.0121) | 0.0120 | **0.0214 ✓** | 5 / 6 |
-| **`timed_hybrid`** | **`2.0 / 0.0`** (Full Tak.) | 92 | **92.8%** | +157.95 | **+92.16** | 27.9 | +14.81 | 0.315 | **+2.07** (0.0202) | 0.0190 | **0.0294 ✓** | 5 / 6 |
-| **`timed_hybrid`** | **`2.0 / -0.2`** (Full+Reb.) | 92 | **92.8%** | +157.95 | **+97.85** | 27.3 | +15.67 | 0.356 | **+2.19** (0.0152) | 0.0155 | **0.0243 ✓** | 5 / 6 |
+| `timed_taker` | `2.0 / 0.0` (2c RT) | 92 | 0.0% | +166.56 | +43.91 | 30.1 | +7.27 | 0.072 | +1.06 (0.1458) | 0.1374 | 0.1666 | 4 / 6 |
+| **`timed_hybrid`** | **`0.5 / 0.0`** (Zero Reb.) | 92 | **92.7%** | +157.94 | **+141.49** | 22.9 | +21.99 | **0.721** | **+3.07** (0.0013) | 0.0015 | **0.0069 ✓** | **6 / 6** |
+| **`timed_hybrid`** | **`0.5 / -0.2`** (VIP9 Reb.) | 92 | **92.7%** | +157.94 | **+147.17** | 22.3 | **+22.74** | **0.764** | **+3.17** (0.0009) | 0.0015 | **0.0069 ✓** | **6 / 6** |
+| **`timed_hybrid`** | **`1.0 / 0.0`** (Zero Reb.) | 92 | **92.7%** | +157.94 | **+125.03** | 24.5 | +19.66 | 0.582 | **+2.75** (0.0033) | 0.0030 | **0.0107 ✓** | **6 / 6** |
+| **`timed_hybrid`** | **`1.0 / -0.2`** (VIP9 Reb.) | 92 | **92.7%** | +157.94 | **+130.72** | 24.0 | +20.45 | 0.629 | **+2.86** (0.0024) | 0.0015 | **0.0097 ✓** | **6 / 6** |
+| **`timed_hybrid`** | **`1.7 / 0.0`** (VIP9 Tak.) | 92 | **92.7%** | +157.94 | **+102.00** | 26.9 | +16.24 | 0.385 | **+2.28** (0.0121) | 0.0120 | **0.0215 ✓** | 5 / 6 |
+| **`timed_hybrid`** | **`2.0 / 0.0`** (Full Tak.) | 92 | **92.7%** | +157.94 | **+92.12** | 27.9 | +14.72 | 0.310 | **+2.07** (0.0203) | 0.0190 | **0.0295 ✓** | 5 / 6 |
+| **`timed_hybrid`** | **`2.0 / -0.2`** (Full+Reb.) | 92 | **92.7%** | +157.94 | **+97.81** | 27.3 | +15.57 | 0.351 | **+2.19** (0.0152) | 0.0155 | **0.0243 ✓** | 5 / 6 |
 
 - **Per-regime untouched holdout consistency (`timed_hybrid`, zero maker rebate):**
   - **Volatile March 2024 (`dev_thr = 4.5 bps`, `55` trades, `94.6%` passive exits):** **`+77.08 bps`** (`HAC t = +2.01`, `p = 0.0242`; `BTC +6.5`, `ETH +34.5`, `SOL +190.2`) at `1.0 bps` taker and **`+57.75 bps`** (`t = +1.49`; `BTC +5.5`, `ETH +29.5`, `SOL +138.2`) at `2.0 bps` taker.
-  - **Calm August 2023 (`dev_thr = 3.0 bps`, `37` trades, `90.1%` passive exits):** **`+47.97 bps`** (`HAC t = +1.89`, `p = 0.0315`; `BTC 0` trades, `ETH +12.2`, `SOL +131.8`) at `1.0 bps` taker and **`+34.42 bps`** (`t = +1.50`; `ETH +11.2`, `SOL +92.1`) at `2.0 bps` taker.
-- **Honest scope & sample-power caveats:** Every active asset-regime cell (`5/5`) is net positive at all fee tiers up to `2.0 bps`, and **12/16 pooled positive-fee cells** survive BH-FDR (`8/8` for `timed_hybrid`). However, activity concentrates heavily in higher-dislocation `SOLUSDT` (`85/92` holdout trades vs `6` ETH and `1` BTC, since BTC's Spot-Perp basis rarely exceeds `3.0–4.5 bps`), and on 3-day single-regime slices (`72` hours each) statistical power is bounded (`0/32` per-regime BH-FDR vs `12/16` pooled 6-day BH-FDR; pooled `DSR = 0.315–0.761` under `M = 60` trials). Scaling this architecture into a live multi-week portfolio naturally expands across mid-cap perpetuals where leverage dislocations occur more frequently.
+  - **Calm August 2023 (`dev_thr = 3.0 bps`, `37` trades, `89.9%` passive exits):** **`+47.95 bps`** (`HAC t = +1.89`, `p = 0.0315`; `BTC 0` trades, `ETH +12.2`, `SOL +131.7`) at `1.0 bps` taker and **`+34.38 bps`** (`t = +1.50`; `ETH +11.2`, `SOL +92.0`) at `2.0 bps` taker.
+- **Honest scope & sample-power caveats:** Every active asset-regime cell (`5/5`) is net positive at all fee tiers up to `2.0 bps`, and **12/16 pooled positive-fee cells** survive BH-FDR (`8/8` for `timed_hybrid`). However, activity concentrates heavily in higher-dislocation `SOLUSDT` (`85/92` holdout trades vs `6` ETH and `1` BTC, since BTC's Spot-Perp basis rarely exceeds `3.0–4.5 bps`), and on 3-day single-regime slices (`72` hours each) statistical power is bounded (`0/32` per-regime BH-FDR vs `12/16` pooled 6-day BH-FDR; pooled `DSR = 0.310–0.764` under `M = 60` trials). Scaling this architecture into a live multi-week portfolio naturally expands across mid-cap perpetuals where leverage dislocations occur more frequently.
 
 ### 7.2 Passive MM Queue-Priority vs. Maker-Rebate Profitability Boundary (`L = 25 ms`, Holdout)
 
@@ -309,12 +309,12 @@ To quantify the exact desk economics required for continuous two-sided passive m
 
 | Regime | Symbol | `q = 0.00` BE Fee (Net `-0.2` / `-0.4`) | `q = 0.25` BE Fee (`-0.2` / `-0.4`) | `q = 0.50` BE Fee (`-0.2` / `-0.4`) | `q = 1.00` BE Fee (`-0.2` / `-0.4`) |
 |---|---|---:|---:|---:|---:|
-| **Calm (Aug 23)** | `BTCUSDT` | **-0.006 bps** (**+0.194** / **+0.394**) | -0.242 bps (-0.042 / **+0.158**) | -0.302 bps (-0.102 / **+0.098**) | -0.342 bps (-0.142 / **+0.058**) |
-| **Calm (Aug 23)** | `ETHUSDT` | **-0.160 bps** (**+0.040** / **+0.240**) | -0.622 bps (-0.422 / -0.222) | -0.714 bps (-0.514 / -0.314) | -0.785 bps (-0.585 / -0.385) |
-| **Calm (Aug 23)** | `SOLUSDT` | -0.650 bps (-0.450 / -0.250) | -0.790 bps (-0.590 / -0.390) | -0.847 bps (-0.647 / -0.447) | -0.894 bps (-0.694 / -0.494) |
-| **Volatile (Mar 24)** | `BTCUSDT` | **-0.165 bps** (**+0.035** / **+0.235**) | -0.450 bps (-0.250 / -0.050) | -0.508 bps (-0.308 / -0.108) | -0.547 bps (-0.347 / -0.147) |
+| **Calm (Aug 23)** | `BTCUSDT` | **-0.006 bps** (**+0.194** / **+0.394**) | -0.243 bps (-0.043 / **+0.157**) | -0.302 bps (-0.102 / **+0.098**) | -0.342 bps (-0.142 / **+0.058**) |
+| **Calm (Aug 23)** | `ETHUSDT` | **-0.160 bps** (**+0.040** / **+0.240**) | -0.623 bps (-0.423 / -0.223) | -0.714 bps (-0.514 / -0.314) | -0.785 bps (-0.585 / -0.385) |
+| **Calm (Aug 23)** | `SOLUSDT` | -0.650 bps (-0.450 / -0.250) | -0.790 bps (-0.590 / -0.390) | -0.847 bps (-0.647 / -0.447) | -0.891 bps (-0.691 / -0.491) |
+| **Volatile (Mar 24)** | `BTCUSDT` | **-0.165 bps** (**+0.035** / **+0.235**) | -0.450 bps (-0.250 / -0.050) | -0.507 bps (-0.307 / -0.107) | -0.547 bps (-0.347 / -0.147) |
 | **Volatile (Mar 24)** | `ETHUSDT` | -0.484 bps (-0.284 / -0.084) | -0.809 bps (-0.609 / -0.409) | -0.880 bps (-0.680 / -0.480) | -0.937 bps (-0.737 / -0.537) |
-| **Volatile (Mar 24)** | `SOLUSDT` | -0.775 bps (-0.575 / -0.375) | -0.861 bps (-0.661 / -0.461) | -0.891 bps (-0.691 / -0.491) | -0.915 bps (-0.715 / -0.515) |
+| **Volatile (Mar 24)** | `SOLUSDT` | -0.775 bps (-0.575 / -0.375) | -0.862 bps (-0.662 / -0.462) | -0.891 bps (-0.691 / -0.491) | -0.915 bps (-0.715 / -0.515) |
 
 This closes the economic loop cleanly across the two execution paradigms: **continuous touch passive MM** turns net-positive on liquid low-adverse-selection majors (`BTCUSDT`, calm `ETHUSDT`) once colocated queue priority (`q -> 0`) or DMM maker rebates (`-0.35 to -0.40 bps`) are available, whereas higher-volatility alts (`SOLUSDT`) suffer `~0.8–0.9 bps` passive pick-off and are instead monetized profitably through **Study F's event-selective dislocation + FIFO passive-unwind strategy**.
 
@@ -330,11 +330,11 @@ Deterministic synthetic benchmark (`100,000` events, `depth = 20`, `ofi_levels =
 
 | Engine | Throughput (Events/sec) | Latency (ns/event) | Speedup vs Python | Exact Parity |
 |---|---:|---:|---:|---|
-| Pure Python `AtomicOrderBookReplayer` | 78,457 | 12,745.8 | 1.0x | Reference |
-| C++17 Per-Event `ctypes` FFI | 200,578 | 4,985.6 | 2.56x | 0 mismatches (`max_abs_diff = 0.0`) |
-| **C++17 Zero-Copy Batch Stream** | **9,142,439** | **109.38** | **116.5x** | **0 mismatches (`max_abs_diff = 0.0`)** |
+| Pure Python `AtomicOrderBookReplayer` | 100,704 | 9,930.0 | 1.0x | Reference |
+| C++17 Per-Event `ctypes` FFI | 233,442 | 4,283.7 | 2.32x | 0 mismatches (`max_abs_diff = 0.0`) |
+| **C++17 Zero-Copy Batch Stream** | **9,519,541** | **105.05** | **94.5x** | **0 mismatches (`max_abs_diff = 0.0`)** |
 
-Depth scaling (`25,000` events/depth): `depth = 5` (`10.58M/s`, `94.5 ns/ev`, **74.5x**), `depth = 20` (`9.32M/s`, `107.3 ns/ev`, **85.3x**), `depth = 50` (`8.35M/s`, `119.7 ns/ev`, **117.2x**), `depth = 100` (`7.43M/s`, `134.7 ns/ev`, **183.3x**). Paired with the real-exchange 500-level Bybit benchmark in Study D (`10.31M` level updates/sec, `0` parity drift), the same C++17 engine powers both microbenchmarks and live-format empirical L2 research.
+Depth scaling (`25,000` events/depth): `depth = 5` (`11.63M/s`, `86.0 ns/ev`, **82.4x**), `depth = 20` (`10.74M/s`, `93.1 ns/ev`, **92.4x**), `depth = 50` (`8.39M/s`, `119.2 ns/ev`, **110.3x**), `depth = 100` (`7.95M/s`, `125.8 ns/ev`, **174.0x**). Paired with the real-exchange 500-level Bybit benchmark in Study D (`17.28M` level updates/sec, `0` parity drift), the same C++17 engine powers both microbenchmarks and live-format empirical L2 research.
 
 ---
 
@@ -343,6 +343,7 @@ Depth scaling (`25,000` events/depth): `depth = 5` (`10.58M/s`, `94.5 ns/ev`, **
 1. **L1-only historical depth on Binance Vision:** Studies B, B2, E, and F's passive FIFO unwind use Binance Vision L1 `bookTicker` + `aggTrades` queues (top-of-book FIFO depth), whereas Study D establishes multi-level `L2..L10` predictive lift on Bybit 500-level L2 archives. Combining full 500-level L2 queue-position tracking with multi-asset passive MM and dislocation unwinds is a natural next production step.
 2. **Sample length & symbol concentration in Study F:** While Study F clears BH-FDR on `12/16` pooled 6-day positive-fee cells (`8/8` for `timed_hybrid`) and is positive on `5/5` active symbol-regime holdouts, `85/92` holdout trades occur on higher-volatility `SOLUSDT`, and single-regime 3-day windows (`72h`) remain statistically power-limited. Multi-month live validation across a broader mid-cap perpetual universe is required before live capital deployment.
 3. **Sub-millisecond colocation vs `50ms` Python event-alpha cadence:** Study B2 and the Queue-Rebate Frontier show that while event-driven alpha and queue-preserving hysteresis materially reduce cancel-flight pick-off, continuous touch MM on `$0.10`-tick BTC requires either colocated front-of-queue priority (`q = 0.00`, BE `-0.006` to `-0.165 bps`) or DMM-tier maker rebates (`-0.34` to `-0.55 bps`).
+4. **Revision of 2026-12-24:** Results were regenerated from the same archives after three replay corrections: traded volume no longer also counts as queue cancellation in Study F's unwind, repriced fees are booked in the hours where they accrue, and queue position is taken from the first of several quotes sharing a millisecond. Studies A, C and D and calm-regime Study E are unchanged. Study B now selects a lower BTC cancel threshold in March 2024 (`0.2503` instead of `0.3754`), which Study E inherits. Of `494` HAC tests in the summary, one changed sign: in March 2024 BTC market making, adding Spot features to the alpha now underperforms the perp-only alpha (`t = -2.76`, previously `+2.95`). No BH-FDR decision in Study F changed.
 
 ```bash
 # 1. Full verification gate (C++17 build, repo hygiene, ruff, strict mypy, 0-skip pytest)
