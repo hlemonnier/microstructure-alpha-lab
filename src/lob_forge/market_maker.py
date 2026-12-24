@@ -217,9 +217,9 @@ class MakerFeePath:
         """Largest peak-to-trough equity loss within any one session."""
         worst = 0.0
         for rows in self.sessions:
-            worst = max(worst, float(rows[:, 4].max()))
+            worst = max(worst, float(np.max(rows[:, 4])))
             if len(rows) > 1:
-                worst = max(worst, float((np.maximum.accumulate(rows[:, 2])[:-1] - rows[1:, 3]).max()))
+                worst = max(worst, float(np.max(np.maximum.accumulate(rows[:, 2])[:-1] - rows[1:, 3])))
         return worst
 
 
