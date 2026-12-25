@@ -6,6 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from numpy.typing import NDArray
+from streams import make_stream as _make_stream
 
 from lob_forge.market_maker import (
     AlphaSignalStream,
@@ -24,38 +25,6 @@ from lob_forge.portfolio_mm import (
     resolve_asset_config,
     simulate_portfolio_market_maker,
 )
-
-
-def _make_stream(
-    quotes: list[tuple[int, float, float, float, float]],
-    trades: list[tuple[int, float, float, bool]] | None = None,
-) -> RawTickStream:
-    q_ts = np.array([q[0] for q in quotes], dtype=np.int64)
-    bid = np.array([q[1] for q in quotes], dtype=np.float64)
-    ask = np.array([q[2] for q in quotes], dtype=np.float64)
-    bid_qty = np.array([q[3] for q in quotes], dtype=np.float64)
-    ask_qty = np.array([q[4] for q in quotes], dtype=np.float64)
-    if trades:
-        t_ts = np.array([t[0] for t in trades], dtype=np.int64)
-        t_px = np.array([t[1] for t in trades], dtype=np.float64)
-        t_qty = np.array([t[2] for t in trades], dtype=np.float64)
-        t_sell = np.array([t[3] for t in trades], dtype=np.bool_)
-    else:
-        t_ts = np.empty(0, dtype=np.int64)
-        t_px = np.empty(0, dtype=np.float64)
-        t_qty = np.empty(0, dtype=np.float64)
-        t_sell = np.empty(0, dtype=np.bool_)
-    return RawTickStream(
-        quote_ts_ms=q_ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=bid_qty,
-        ask_qty=ask_qty,
-        trade_ts_ms=t_ts,
-        trade_price=t_px,
-        trade_qty=t_qty,
-        trade_is_sell=t_sell,
-    )
 
 
 def _build_correlated_macro_scenario(
