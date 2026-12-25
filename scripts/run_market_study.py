@@ -3573,7 +3573,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         ax1.set_xlabel("Order & Cancel Round-Trip Flight Latency")
         ax1.set_ylabel("Net 1s Realized Spread w/ -0.2 bps Rebate (bps)")
         ax1.set_title(f"A. {b2_sym} Passive MM Latency Frontier (0ms to 100ms)")
-        ax1.legend(loc="lower left", fontsize=8.0, ncol=2)
+        ax1.legend(loc="best", fontsize=8.0, ncol=2)
 
         # Panel B: Realized Spread vs Turnover ($M) Pareto Frontier at L = pareto_latency_ms
         offset_colors = {0: PALETTE["crimson"], 1: PALETTE["amber"], 2: PALETTE["teal"]}
@@ -3604,15 +3604,14 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             ax2.scatter(fx, fy, facecolors="none", edgecolors=PALETTE["navy"], s=110, linewidth=1.8, zorder=5)
             # Annotate at most 3 non-overlapping representative points (low, mid, high turnover)
             pick_idxs = sorted({0, len(pf_sorted) // 2, len(pf_sorted) - 1})
-            for k_idx, pi in enumerate(pick_idxs):
+            for pi in pick_idxs:
                 pt = pf_sorted[pi]
                 lbl = f"off={pt['passive_offset_ticks']}, v={pt['vol_spread_mult']}, q={pt['queue_preserve_fraction']}"
                 dx = -28 if pi == len(pf_sorted) - 1 else 0
-                dy = 13 if k_idx % 2 == 0 else -18
                 ax2.annotate(
                     lbl,
                     xy=(fx[pi], fy[pi]),
-                    xytext=(dx, dy),
+                    xytext=(dx, 13),
                     textcoords="offset points",
                     ha="center",
                     fontsize=7.7,
@@ -3627,7 +3626,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         ax2.set_xlabel(f"Holdout Maker Turnover ($ Millions, L={int(sb2['pareto_latency_ms'])}ms)")
         ax2.set_ylabel("Net 1s Realized Spread w/ -0.2 bps Rebate (bps)")
         ax2.set_title(f"B. {b2_sym} Realized Spread vs Turnover Pareto Frontier (27 Configs)")
-        ax2.legend(loc="lower right", fontsize=8.0)
+        ax2.legend(loc="best", fontsize=8.0)
 
         fig.suptitle(
             f"Study B2: Event-Driven Alpha, Queue-Preserving Hysteresis & Passive MM Pareto Frontier\n{date_subtitle}",
