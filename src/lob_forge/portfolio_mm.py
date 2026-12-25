@@ -1215,9 +1215,9 @@ def _decide_asset_quotes(
                 and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
             ):
                 raw_bid = cur_bid + tick_size
-            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) * tick_size
+            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) / tick_inv
             if snapped_bid >= cur_ask - 1e-12:
-                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) / tick_inv
             desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
         desired_ask: float | None
@@ -1235,9 +1235,9 @@ def _decide_asset_quotes(
                 and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
             ):
                 raw_ask = cur_ask - tick_size
-            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) * tick_size
+            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) / tick_inv
             if snapped_ask <= cur_bid + 1e-12:
-                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) / tick_inv
             desired_ask = snapped_ask
 
         bid_room = max_inv - inv_notional
@@ -1306,9 +1306,9 @@ def _decide_asset_quotes(
                 or (improve_touch_on_port_skew and q_frac <= -0.5 and not adverse_bid)
             ):
                 raw_bid = cur_bid + tick_size
-            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) * tick_size
+            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) / tick_inv
             if snapped_bid >= cur_ask - 1e-12:
-                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) / tick_inv
             desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
         if inv_notional <= -max_inv or port_ask_capped or (adverse_ask and st.pull_adverse):
@@ -1325,9 +1325,9 @@ def _decide_asset_quotes(
                 or (improve_touch_on_port_skew and q_frac >= 0.5 and not adverse_ask)
             ):
                 raw_ask = cur_ask - tick_size
-            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) * tick_size
+            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) / tick_inv
             if snapped_ask <= cur_bid + 1e-12:
-                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) / tick_inv
             desired_ask = snapped_ask
 
     refresh_ms = st.quote_refresh_ms

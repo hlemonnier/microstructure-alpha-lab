@@ -744,6 +744,8 @@ def _simulate_with_buffers(
     quote_notional = config.quote_notional
     max_inv_notional = config.max_inventory_notional
     tick_size = config.tick_size
+    # Snapped prices are ticks / tick_inv, not ticks * tick_size: 290001 / 10.0 is the 29000.1 of the
+    # archive, while 290001 * 0.1 is one float above it and turns a trade at our bid into a trade-through.
     tick_inv = 1.0 / tick_size
     half_tick = 0.5 * tick_size
     lot_size = config.lot_size
@@ -1636,9 +1638,9 @@ def _simulate_with_buffers(
                     and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
                 ):
                     raw_bid = cur_bid + tick_size
-                snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) * tick_size
+                snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) / tick_inv
                 if snapped_bid >= cur_ask - 1e-12:
-                    snapped_bid = math.floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                    snapped_bid = math.floor((cur_ask - tick_size) * tick_inv + 1e-9) / tick_inv
                 desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
             # Reconcile BID side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
@@ -1763,9 +1765,9 @@ def _simulate_with_buffers(
                     and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
                 ):
                     raw_ask = cur_ask - tick_size
-                snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) * tick_size
+                snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) / tick_inv
                 if snapped_ask <= cur_bid + 1e-12:
-                    snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                    snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) / tick_inv
                 desired_ask = snapped_ask
 
             # Reconcile ASK side (preserve queue priority if price unchanged or front-of-queue hysteresis active)

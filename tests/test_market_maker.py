@@ -239,6 +239,32 @@ def test_trade_through_and_opposite_touch_cross_fill_guarantees() -> None:
     assert res_cross.final_inventory_qty == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("first_tick", [290_000, 415_000, 600_000, 700_000])
+def test_small_trades_at_bitcoin_prices_wait_behind_the_queue(first_tick: int) -> None:
+    # Prices are read like those of the archives ("29000.1"). An order price that is one float away from
+    # them makes a trade at our price look like a trade through it, which fills us ahead of the queue.
+    cfg = MarketMakerConfig(
+        strategy="naive_mm",
+        quote_notional=100.0,
+        max_inventory_notional=1_000.0,
+        tick_size=0.1,
+        lot_size=0.001,
+        order_latency_ms=0,
+        cancel_latency_ms=0,
+    )
+    for tick in range(first_tick, first_tick + 40):
+        below, bid, ask, above = (float(f"{t // 10}.{t % 10}") for t in range(tick - 1, tick + 3))
+        quotes = [(ts, bid, ask, 100.0, 100.0) for ts in (0, 100, 200)]
+
+        def _fills(price: float, is_sell: bool, quotes: list[tuple[int, float, float, float, float]] = quotes) -> tuple[int, int]:
+            res = simulate_market_maker(_make_stream(quotes, [(100, price, 0.001, is_sell)]), cfg)
+            assert res.post_only_rejections == 0
+            return res.bid_fills, res.ask_fills
+
+        assert (_fills(bid, True), _fills(ask, False)) == ((0, 0), (0, 0)), bid
+        assert (_fills(below, True), _fills(above, False)) == ((1, 0), (0, 1)), bid
+
+
 def test_cancel_latency_allows_adverse_pickoff_during_flight_window() -> None:
     # Resting ask at 100.2 placed at t=0 (queue=0 for clarity).
     # At t=100: causal bullish alpha=+5.0 bps triggers urgent ask cancel!
