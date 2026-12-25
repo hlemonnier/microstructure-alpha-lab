@@ -100,8 +100,6 @@ _CACHE_SCHEMA_VERSIONS = {"bybit": "v1", "tardis": "v2"}
 
 @dataclass(frozen=True)
 class L2StudyConfig:
-    """Configuration for the reproducible real multi-level L2 empirical study."""
-
     source_id: str = "bybit"
     symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
     session_dates: tuple[str, ...] = ("2024-03-25", "2024-03-26")
@@ -129,25 +127,17 @@ class L2StudyConfig:
 
 @dataclass(frozen=True)
 class L2ParityCheckResult:
-    """Exact real-exchange C++17 vs Python AtomicOrderBookReplayer parity and speed metrics."""
-
     sample_events: int
-    sample_levels: int
     passed: bool
-    mismatch_count: int
-    first_mismatch: str
-    max_abs_diff: float
-    cpp_seconds: float
-    python_seconds: float
-    cpp_events_per_sec: float
-    python_events_per_sec: float
-    speedup_vs_python: float
+    first_mismatch: str = ""
+    max_abs_diff: float = 0.0
+    cpp_events_per_sec: float = 0.0
+    python_events_per_sec: float = 0.0
+    speedup_vs_python: float = 0.0
 
 
 @dataclass(frozen=True)
 class L2ReplayTelemetry:
-    """Real-exchange C++17 L2 replay engineering and data-quality telemetry."""
-
     source_id: str
     symbol: str
     session_date: str
@@ -227,8 +217,6 @@ class L2BandEvalResult:
 
 @dataclass(frozen=True)
 class L2SymbolStudyResult:
-    """Empirical real-L2 replay and depth-band attribution summary for one symbol."""
-
     symbol: str
     source_id: str
     session_dates: tuple[str, ...]
@@ -260,8 +248,6 @@ class L2MultiLevelStudyResult:
 
 @dataclass(frozen=True)
 class L2ReplayOutput:
-    """Combined per-day feature/target Polars DataFrame and C++17 replay telemetry."""
-
     features_df: pl.DataFrame
     telemetry: L2ReplayTelemetry
 
@@ -565,19 +551,7 @@ def iter_tardis_csr_chunks(
 
         _flush_event()
         if ev_types:
-            if max_events is not None and emitted + len(ev_types) > max_events:
-                keep = max_events - emitted
-                ev_types = ev_types[:keep]
-                ev_ts = ev_ts[:keep]
-                ev_local_ts = ev_local_ts[:keep]
-                ev_seq = ev_seq[:keep]
-                offsets_list = offsets_list[: keep + 1]
-                last_off = offsets_list[-1]
-                lvl_sides = lvl_sides[:last_off]
-                lvl_px = lvl_px[:last_off]
-                lvl_sz = lvl_sz[:last_off]
-            if ev_types:
-                yield _build_chunk()
+            yield _build_chunk()
 
 
 def verify_real_l2_cpp_python_parity(
@@ -593,21 +567,6 @@ def verify_real_l2_cpp_python_parity(
 ) -> L2ParityCheckResult:
     """Verify bit-level integer and float parity between C++17 CppOrderBook and Python AtomicOrderBookReplayer."""
     n = int(len(headers))
-    if n == 0:
-        return L2ParityCheckResult(
-            sample_events=0,
-            sample_levels=0,
-            passed=True,
-            mismatch_count=0,
-            first_mismatch="",
-            max_abs_diff=0.0,
-            cpp_seconds=0.0,
-            python_seconds=0.0,
-            cpp_events_per_sec=0.0,
-            python_events_per_sec=0.0,
-            speedup_vs_python=1.0,
-        )
-
     headers_c = np.ascontiguousarray(headers, dtype=EVENT_HEADER_DTYPE)
     offsets_c = np.ascontiguousarray(offsets, dtype=np.uintp)
     levels_c = np.ascontiguousarray(levels, dtype=LEVEL_TICKS_DTYPE)
@@ -630,28 +589,10 @@ def verify_real_l2_cpp_python_parity(
 
     assert processed == n
 
-    py_events: list[tuple[int, int, int, int, int, list[tuple[int, int, int]]]] = []
-    for i in range(n):
-        start = int(offsets_c[i])
-        end = int(offsets_c[i + 1])
-        lvls = [
-            (
-                int(levels_c[j]["side"]),
-                int(levels_c[j]["price_ticks"]),
-                int(levels_c[j]["size_ticks"]),
-            )
-            for j in range(start, end)
-        ]
-        py_events.append(
-            (
-                int(headers_c[i]["event_type"]),
-                int(headers_c[i]["exchange_timestamp"]),
-                int(headers_c[i]["local_timestamp"]),
-                int(headers_c[i]["sequence"]),
-                int(headers_c[i]["update_id"]),
-                lvls,
-            )
-        )
+    header_rows = headers_c[["event_type", "exchange_timestamp", "local_timestamp", "sequence", "update_id"]].tolist()
+    level_rows = levels_c[["side", "price_ticks", "size_ticks"]].tolist()
+    bounds = offsets_c.tolist()
+    py_events = [(*row, level_rows[bounds[i] : bounds[i + 1]]) for i, row in enumerate(header_rows)]
 
     py_book = AtomicOrderBookReplayer(
         price_scale=price_scale,
@@ -687,7 +628,6 @@ def verify_real_l2_cpp_python_parity(
         "depth_imbalance_k",
     )
 
-    mismatches = 0
     first_mismatch = ""
     max_abs_diff = 0.0
 
@@ -697,39 +637,30 @@ def verify_real_l2_cpp_python_parity(
         for fname in int_fields:
             c_val = int(cm[fname])
             p_val = int(getattr(pm, fname))
-            if c_val != p_val:
-                mismatches += 1
-                if not first_mismatch:
-                    first_mismatch = f"event {i} {fname}: cpp={c_val} != py={p_val}"
+            if c_val != p_val and not first_mismatch:
+                first_mismatch = f"event {i} {fname}: cpp={c_val} != py={p_val}"
         for fname in float_fields:
             c_f = float(cm[fname])
             p_f = float(getattr(pm, fname))
             if math.isnan(c_f) and math.isnan(p_f):
                 continue
             if math.isnan(c_f) != math.isnan(p_f):
-                mismatches += 1
                 if not first_mismatch:
                     first_mismatch = f"event {i} {fname}: cpp={c_f} != py={p_f}"
                 continue
             diff = abs(c_f - p_f)
             if diff > max_abs_diff:
                 max_abs_diff = diff
-            if diff > tolerance:
-                mismatches += 1
-                if not first_mismatch:
-                    first_mismatch = f"event {i} {fname}: cpp={c_f} != py={p_f} (diff={diff:.3e})"
+            if diff > tolerance and not first_mismatch:
+                first_mismatch = f"event {i} {fname}: cpp={c_f} != py={p_f} (diff={diff:.3e})"
 
     cpp_eps = n / cpp_dt
     py_eps = n / py_dt
     return L2ParityCheckResult(
         sample_events=n,
-        sample_levels=int(len(levels_c)),
-        passed=(mismatches == 0),
-        mismatch_count=mismatches,
+        passed=not first_mismatch,
         first_mismatch=first_mismatch,
         max_abs_diff=float(max_abs_diff),
-        cpp_seconds=float(cpp_dt),
-        python_seconds=float(py_dt),
         cpp_events_per_sec=float(cpp_eps),
         python_events_per_sec=float(py_eps),
         speedup_vs_python=float(cpp_eps / max(py_eps, 1e-9)),
@@ -931,7 +862,6 @@ def replay_l2_chunks_to_features(
                     out=m10,
                 )
 
-            # Accumulate telemetry statistics.
             total_atomic_events += m
             total_level_updates += int(len(levels_c))
             snapshot_count += int(np.sum(headers_c["event_type"] == int(L2EventType.SNAPSHOT)))
@@ -979,7 +909,6 @@ def replay_l2_chunks_to_features(
     bid_depths = np.concatenate(bid_depth_chunks)
     ask_depths = np.concatenate(ask_depth_chunks)
 
-    # Build strictly causal (t < d) multi-level feature table on the regular decision grid.
     features_df = _build_causal_l2_feature_frame(
         session_date=session_date,
         symbol=symbol,
@@ -1030,19 +959,7 @@ def replay_l2_chunks_to_features(
     }
     other_errors = sum(v for k, v in err_counts.items() if k not in known_err_keys)
 
-    p_res = parity_result or L2ParityCheckResult(
-        sample_events=0,
-        sample_levels=0,
-        passed=True,
-        mismatch_count=0,
-        first_mismatch="",
-        max_abs_diff=0.0,
-        cpp_seconds=0.0,
-        python_seconds=0.0,
-        cpp_events_per_sec=0.0,
-        python_events_per_sec=0.0,
-        speedup_vs_python=0.0,
-    )
+    p_res = parity_result or L2ParityCheckResult(sample_events=0, passed=True)
 
     first_ts = first_ts_ms if first_ts_ms is not None else 0
     telemetry = L2ReplayTelemetry(
@@ -1407,8 +1324,6 @@ def _select_purged_split(
     train_fraction: float,
     purge_ms: int,
     embargo_ms: int,
-    train_dates: Sequence[str] | None,
-    test_dates: Sequence[str] | None,
 ) -> tuple[NDArray[np.int64], NDArray[np.int64], int, str]:
     """Build strictly chronological purged + embargoed train/test indices."""
     target_valid_col = f"target_valid_{horizon_ms}"
@@ -1422,23 +1337,11 @@ def _select_purged_split(
         df["valid"].to_numpy().astype(np.bool_)
         & df[target_valid_col].to_numpy().astype(np.bool_)
         & np.isfinite(y_all)
-        & (exit_all >= ts_all)
     )
     dates_all = df["session_date"].to_list()
     unique_dates = sorted({str(d) for d in dates_all})
 
-    if train_dates is not None and test_dates is not None:
-        tr_set = set(train_dates)
-        te_set = set(test_dates)
-        if tr_set & te_set:
-            raise ValueError("train_dates and test_dates must be disjoint")
-        if max(tr_set) >= min(te_set):
-            raise ValueError("train_dates must strictly precede test_dates chronologically")
-        date_arr = np.asarray(dates_all, dtype=object)
-        raw_train = np.flatnonzero(row_valid & np.isin(date_arr, list(tr_set))).astype(np.int64)
-        test_idx = np.flatnonzero(row_valid & np.isin(date_arr, list(te_set))).astype(np.int64)
-        split_desc = f"cross_day_purged(train={sorted(tr_set)}, test={sorted(te_set)}, purge={purge_ms}ms, embargo={embargo_ms}ms)"
-    elif len(unique_dates) >= 2:
+    if len(unique_dates) >= 2:
         tr_dates = unique_dates[:-1]
         te_dates = [unique_dates[-1]]
         date_arr = np.asarray(dates_all, dtype=object)
@@ -1543,8 +1446,6 @@ def evaluate_l2_feature_panel(
     train_fraction: float = 0.6,
     purge_ms: int = 60_000,
     embargo_ms: int = 60_000,
-    train_dates: Sequence[str] | None = None,
-    test_dates: Sequence[str] | None = None,
     random_seed: int = 42,
 ) -> tuple[list[L2BandEvalResult], dict[str, float], str]:
     """Run strictly out-of-sample purged depth-band evaluation (L1 vs L1+L2..L5 vs L1+L2..L10)."""
@@ -1568,8 +1469,6 @@ def evaluate_l2_feature_panel(
             train_fraction=train_fraction,
             purge_ms=purge_ms,
             embargo_ms=embargo_ms,
-            train_dates=train_dates,
-            test_dates=test_dates,
         )
         if not split_description:
             split_description = split_desc
