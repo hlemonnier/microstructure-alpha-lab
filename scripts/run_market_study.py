@@ -2769,7 +2769,6 @@ def run_study_f_dislocation_alpha(
 
             raw_by_sym_day[sym] = raw_day_map
             eq_by_sym[sym] = ExecutableQuoteGrid(
-                decision_time_ms=np.concatenate([p.decision_time_ms for p in q_parts]),
                 bid=np.concatenate([p.bid for p in q_parts]),
                 ask=np.concatenate([p.ask for p in q_parts]),
                 bid_qty=np.concatenate([p.bid_qty for p in q_parts]),
@@ -2832,7 +2831,6 @@ def run_study_f_dislocation_alpha(
                 "p1": p1_dev_oof[oof_mask],
                 "p60": p60_dev_oof[oof_mask],
                 "eq": ExecutableQuoteGrid(
-                    decision_time_ms=eq.decision_time_ms[oof_sub],
                     bid=eq.bid[oof_sub],
                     ask=eq.ask[oof_sub],
                     bid_qty=eq.bid_qty[oof_sub],
@@ -2860,7 +2858,6 @@ def run_study_f_dislocation_alpha(
                 "p1": p1_ho,
                 "p60": p60_ho,
                 "eq": ExecutableQuoteGrid(
-                    decision_time_ms=eq.decision_time_ms[ho_idx],
                     bid=eq.bid[ho_idx],
                     ask=eq.ask[ho_idx],
                     bid_qty=eq.bid_qty[ho_idx],
