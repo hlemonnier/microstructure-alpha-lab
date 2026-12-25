@@ -226,9 +226,6 @@ int32_t AtomicOrderBook::validate_header(const L2EventHeader &header) const noex
 }
 
 int32_t AtomicOrderBook::validate_staged_levels(const L2LevelTicks *&levels, size_t num_levels) noexcept {
-    if (num_levels == 0) {
-        return L2_ERR_EMPTY_EVENT;
-    }
     if (levels == nullptr) {
         return L2_ERR_NULL_POINTER;
     }
@@ -505,13 +502,8 @@ void AtomicOrderBook::build_metrics(
         out.spread_ticks = out.best_ask_ticks - out.best_bid_ticks;
         out.mid = 0.5 * (out.best_bid + out.best_ask);
         const double top_total = out.best_bid_size + out.best_ask_size;
-        if (top_total > 0.0) {
-            out.microprice = (out.best_bid * out.best_ask_size + out.best_ask * out.best_bid_size) / top_total;
-            out.top_imbalance = (out.best_bid_size - out.best_ask_size) / top_total;
-        } else {
-            out.microprice = nan;
-            out.top_imbalance = nan;
-        }
+        out.microprice = (out.best_bid * out.best_ask_size + out.best_ask * out.best_bid_size) / top_total;
+        out.top_imbalance = (out.best_bid_size - out.best_ask_size) / top_total;
 
         const size_t k = static_cast<size_t>(config_.ofi_levels);
         const size_t nb = std::min(k, bids_.size());
@@ -745,10 +737,6 @@ size_t AtomicOrderBook::copy_asks(L2BookLevelOut *out_levels, size_t max_levels)
 
 }  // namespace lob_forge
 
-// ============================================================================
-// C ABI Wrapper Implementation
-// ============================================================================
-
 struct L2BookHandle {
     lob_forge::AtomicOrderBook book;
     explicit L2BookHandle(const lob_forge::Config &cfg) : book(cfg) {}
@@ -762,12 +750,8 @@ L2BookHandle *l2_book_create(
     int64_t max_sequence_step,
     int32_t ofi_levels
 ) {
-    lob_forge::Config cfg;
-    cfg.price_scale = price_scale > 0 ? price_scale : lob_forge::kDefaultPriceScale;
-    cfg.size_scale = size_scale > 0 ? size_scale : lob_forge::kDefaultSizeScale;
-    cfg.max_sequence_step = max_sequence_step;
-    cfg.ofi_levels = ofi_levels;
-    if (price_scale <= 0 || size_scale <= 0 || !lob_forge::AtomicOrderBook::is_valid_config(cfg)) {
+    const lob_forge::Config cfg{price_scale, size_scale, max_sequence_step, ofi_levels};
+    if (!lob_forge::AtomicOrderBook::is_valid_config(cfg)) {
         return nullptr;
     }
     return new (std::nothrow) L2BookHandle(cfg);

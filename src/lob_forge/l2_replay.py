@@ -591,12 +591,8 @@ class AtomicOrderBookReplayer:
             spread_ticks = best_ask_ticks - best_bid_ticks
             mid = 0.5 * (best_bid + best_ask)
             top_total = best_bid_size + best_ask_size
-            if top_total > 0.0:
-                microprice = (best_bid * best_ask_size + best_ask * best_bid_size) / top_total
-                top_imbalance = (best_bid_size - best_ask_size) / top_total
-            else:
-                microprice = nan
-                top_imbalance = nan
+            microprice = (best_bid * best_ask_size + best_ask * best_bid_size) / top_total
+            top_imbalance = (best_bid_size - best_ask_size) / top_total
             # Add level by level in double precision, as C++ does. An exact integer sum rounds differently above 2**53.
             bid_depth = 0.0
             for _, sz in top_bids:

@@ -15,7 +15,7 @@ import pytest
 from numpy.typing import NDArray
 
 from lob_forge import l2_study
-from lob_forge.cpp_book import EVENT_HEADER_DTYPE, LEVEL_TICKS_DTYPE, is_cpp_available
+from lob_forge.cpp_book import EVENT_HEADER_DTYPE, LEVEL_TICKS_DTYPE, find_library_path
 from lob_forge.l2_replay import L2EventType, L2Side
 from lob_forge.l2_study import (
     ALL_L2_FEATURE_COLS,
@@ -175,7 +175,7 @@ def _generate_synthetic_multilevel_stream(
 
 
 def test_cpp_vs_python_parity_on_synthetic_multilevel_stream() -> None:
-    assert is_cpp_available(), "Compiled C++17 libl2_replay shared library is required"
+    assert find_library_path() is not None, "Compiled C++17 libl2_replay shared library is required"
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=40,
         events_per_sec=5,

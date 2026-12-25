@@ -93,49 +93,9 @@ class _L2EventMetricsC(ctypes.Structure):
     ]
 
 
-EVENT_HEADER_DTYPE = np.dtype(
-    [
-        ("event_type", "u1"),
-        ("_pad", "u1", (7,)),
-        ("exchange_timestamp", "=i8"),
-        ("local_timestamp", "=i8"),
-        ("sequence", "=i8"),
-        ("update_id", "=i8"),
-    ]
-)
-
-LEVEL_TICKS_DTYPE = np.dtype(
-    [
-        ("side", "u1"),
-        ("_pad", "u1", (7,)),
-        ("price_ticks", "=i8"),
-        ("size_ticks", "=i8"),
-    ]
-)
-
-EVENT_METRICS_DTYPE = np.dtype(
-    [
-        ("error_code", "=i4"),
-        ("bid_levels", "=i4"),
-        ("ask_levels", "=i4"),
-        ("segment", "=i4"),
-        ("initialized", "=i4"),
-        ("needs_resnapshot", "=i4"),
-        ("best_bid_ticks", "=i8"),
-        ("best_ask_ticks", "=i8"),
-        ("spread_ticks", "=i8"),
-        ("best_bid", "=f8"),
-        ("best_ask", "=f8"),
-        ("best_bid_size", "=f8"),
-        ("best_ask_size", "=f8"),
-        ("mid", "=f8"),
-        ("microprice", "=f8"),
-        ("top_imbalance", "=f8"),
-        ("ofi_l1", "=f8"),
-        ("multi_level_ofi", "=f8"),
-        ("depth_imbalance_k", "=f8"),
-    ]
-)
+EVENT_HEADER_DTYPE = np.dtype(_L2EventHeaderC)
+LEVEL_TICKS_DTYPE = np.dtype(_L2LevelTicksC)
+EVENT_METRICS_DTYPE = np.dtype(_L2EventMetricsC)
 
 
 # Packed views of the ctypes structs above. One pack call is faster than setting each field and, unlike a
@@ -165,8 +125,6 @@ def _default_shared_lib_name() -> str:
     system = platform.system()
     if system == "Darwin":
         return "libl2_replay.dylib"
-    if system == "Windows":
-        return "l2_replay.dll"
     return "libl2_replay.so"
 
 
@@ -186,7 +144,6 @@ def find_library_path(library_path: Path | str | None = None) -> Path | None:
     candidates = [
         module_root / "cpp" / lib_name,
         Path.cwd() / "cpp" / lib_name,
-        module_root / "build" / lib_name,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -266,28 +223,22 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     abi_size = int(lib.l2_book_abi_metrics_size())
     py_size = ctypes.sizeof(_L2EventMetricsC)
-    if abi_size != py_size or EVENT_METRICS_DTYPE.itemsize != py_size:
-        raise RuntimeError(
-            f"C++ ABI struct size mismatch: C++={abi_size}, ctypes={py_size}, numpy={EVENT_METRICS_DTYPE.itemsize}"
-        )
+    if abi_size != py_size:
+        raise RuntimeError(f"C++ ABI struct size mismatch: C++={abi_size}, ctypes={py_size}")
     return lib
 
 
-def load_cpp_library(library_path: Path | str | None = None) -> tuple[ctypes.CDLL, Path] | None:
+def load_cpp_library(library_path: Path | str | None = None) -> ctypes.CDLL | None:
     resolved = find_library_path(library_path)
     if resolved is None:
         return None
     cached = _LIB_CACHE.get(resolved)
     if cached is not None:
-        return cached, resolved
+        return cached
     # The loader searches system directories for a bare file name, so pass an absolute path.
     lib = _configure_library(ctypes.CDLL(str(resolved.resolve())))
     _LIB_CACHE[resolved] = lib
-    return lib, resolved
-
-
-def is_cpp_available(library_path: Path | str | None = None) -> bool:
-    return find_library_path(library_path) is not None
+    return lib
 
 
 class CppOrderBook:
@@ -303,11 +254,8 @@ class CppOrderBook:
         library_path: Path | str | None = None,
         allow_fallback: bool = True,
     ) -> None:
-        self.max_sequence_step = max_sequence_step
-        self.ofi_levels = ofi_levels
         self._identity: tuple[str | None, str | None] | None = None
         self._lib: ctypes.CDLL | None = None
-        self._lib_path: Path | None = None
         self._handle: int | None = None
         self._fallback: AtomicOrderBookReplayer | None = None
         self._ticks_buf = (_L2LevelTicksC * 64)()
@@ -315,14 +263,12 @@ class CppOrderBook:
         self._hdr_buf = _L2EventHeaderC()
         self._metrics_buf = _L2EventMetricsC()
 
-        loaded = load_cpp_library(library_path)
-        if loaded is not None:
-            lib, resolved_path = loaded
+        lib = load_cpp_library(library_path)
+        if lib is not None:
             handle = lib.l2_book_create(price_scale, size_scale, max_sequence_step, ofi_levels)
             if not handle:
                 raise ValueError("invalid order book configuration")
             self._lib = lib
-            self._lib_path = resolved_path
             self._handle = int(handle)
         elif allow_fallback:
             self._fallback = AtomicOrderBookReplayer(
@@ -339,10 +285,6 @@ class CppOrderBook:
     @property
     def backend(self) -> str:
         return "cpp" if self._handle is not None else "python"
-
-    @property
-    def library_path(self) -> Path | None:
-        return self._lib_path
 
     @property
     def events_applied(self) -> int:
@@ -626,15 +568,12 @@ class CppOrderBook:
 
 @dataclass(frozen=True)
 class SyntheticL2Stream:
-    num_events: int
-    depth: int
     price_scale: int
     size_scale: int
     headers: np.ndarray
     offsets: np.ndarray
     levels: np.ndarray
     py_events: list[tuple[int, int, int, int, int, list[tuple[int, int, int]]]]
-    injected_fault_events: int
 
 
 def generate_synthetic_l2_stream(
@@ -690,7 +629,6 @@ def generate_synthetic_l2_stream(
     pool_pos = 0
     seq = 1
     ts_base = 1_700_000_000_000
-    injected_faults = 0
 
     def _build_snapshot_levels(mid_px: int) -> list[tuple[int, int, int]]:
         snap: list[tuple[int, int, int]] = []
@@ -712,17 +650,14 @@ def generate_synthetic_l2_stream(
             ev_type = int(L2EventType.DELTA)
             ev_seq = seq + 5  # Sequence gap!
             ev_levels = [(int(L2Side.BID), bid_cap - 1, 25_000)]
-            injected_faults += 1
         elif i in post_gap_indices:
             ev_type = int(L2EventType.DELTA)
             ev_seq = seq + 1  # Valid next sequence, but MUST fail closed with NEEDS_RESNAPSHOT!
             ev_levels = [(int(L2Side.ASK), ask_floor + 1, 22_000)]
-            injected_faults += 1
         elif i in dup_seq_indices:
             ev_type = int(L2EventType.DELTA)
             ev_seq = seq  # Duplicate sequence!
             ev_levels = [(int(L2Side.BID), bid_cap - 2, 18_000)]
-            injected_faults += 1
         else:
             ev_type = int(L2EventType.DELTA)
             seq += 1
@@ -741,36 +676,29 @@ def generate_synthetic_l2_stream(
                 if key not in used_keys:
                     used_keys.add(key)
                     ev_levels.append((side, px, sz))
-            if not ev_levels:
-                ev_levels.append((int(L2Side.BID), bid_cap, 15_000))
 
         headers[i]["event_type"] = ev_type
         headers[i]["exchange_timestamp"] = ts
         headers[i]["local_timestamp"] = local_ts
         headers[i]["sequence"] = ev_seq
         headers[i]["update_id"] = ev_seq
-        offsets[i] = len(level_rows)
         level_rows.extend(ev_levels)
         offsets[i + 1] = len(level_rows)
         py_events.append((ev_type, ts, local_ts, ev_seq, ev_seq, ev_levels))
 
     levels_arr = np.zeros(len(level_rows), dtype=LEVEL_TICKS_DTYPE)
-    if level_rows:
-        arr_2d = np.asarray(level_rows, dtype=np.int64)
-        levels_arr["side"] = arr_2d[:, 0].astype(np.uint8)
-        levels_arr["price_ticks"] = arr_2d[:, 1]
-        levels_arr["size_ticks"] = arr_2d[:, 2]
+    arr_2d = np.asarray(level_rows, dtype=np.int64)
+    levels_arr["side"] = arr_2d[:, 0].astype(np.uint8)
+    levels_arr["price_ticks"] = arr_2d[:, 1]
+    levels_arr["size_ticks"] = arr_2d[:, 2]
 
     return SyntheticL2Stream(
-        num_events=num_events,
-        depth=depth,
         price_scale=price_scale,
         size_scale=size_scale,
         headers=headers,
         offsets=offsets,
         levels=levels_arr,
         py_events=py_events,
-        injected_fault_events=injected_faults,
     )
 
 
@@ -975,7 +903,6 @@ def benchmark_l2_replay(
         allow_fallback=False,
     ) as cpp_ev_book:
         t0 = time.perf_counter()
-        last_ev_metrics: BookMetrics | None = None
         for ev_type, ts, local_ts, seq, upd_id, lvls in stream.py_events:
             last_ev_metrics = cpp_ev_book.apply_event_ticks(
                 event_type=ev_type,
@@ -986,16 +913,7 @@ def benchmark_l2_replay(
                 levels=lvls,
             )
         cpp_ev_seconds = time.perf_counter() - t0
-        if (
-            last_ev_metrics != py_metrics[-1]
-            and (
-                last_ev_metrics is None
-                or last_ev_metrics.error_code != py_metrics[-1].error_code
-                or last_ev_metrics.best_bid_ticks != py_metrics[-1].best_bid_ticks
-                or last_ev_metrics.best_ask_ticks != py_metrics[-1].best_ask_ticks
-                or _float_diff(last_ev_metrics.multi_level_ofi, py_metrics[-1].multi_level_ofi) > 1e-9
-            )
-        ):
+        if repr(last_ev_metrics) != repr(py_metrics[-1]):
             mismatches += 1
 
     cpp_batch_eps = num_events / cpp_batch_seconds

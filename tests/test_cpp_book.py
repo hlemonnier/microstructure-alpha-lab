@@ -19,7 +19,6 @@ from lob_forge.cpp_book import (
     benchmark_l2_replay,
     find_library_path,
     generate_synthetic_l2_stream,
-    is_cpp_available,
 )
 from lob_forge.data_sources import NormalizedL2Row
 from lob_forge.l2_replay import (
@@ -67,12 +66,9 @@ def _make_book(
 
 
 def test_cpp_shared_library_is_built_and_loadable() -> None:
-    assert is_cpp_available(), "Run `bash scripts/build_cpp_l2_replay.sh` before running tests."
-    lib_path = find_library_path()
-    assert lib_path is not None and lib_path.is_file()
+    assert find_library_path() is not None, "Run `bash scripts/build_cpp_l2_replay.sh` before running tests."
     with CppOrderBook(allow_fallback=False) as book:
         assert book.backend == "cpp"
-        assert book.library_path == lib_path
 
 
 def test_fallback_behavior_when_library_missing() -> None:
