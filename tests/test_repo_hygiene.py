@@ -3,23 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import io
 import re
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import ModuleType
+
+import check_repository
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_check_repository_module() -> ModuleType:
-    script_path = REPO_ROOT / "scripts" / "check_repository.py"
-    spec = importlib.util.spec_from_file_location("_check_repository_contract", script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _populate_minimal_clean_repo(root: Path, required: tuple[str, ...]) -> None:
@@ -30,12 +21,11 @@ def _populate_minimal_clean_repo(root: Path, required: tuple[str, ...]) -> None:
 
 
 def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) -> None:
-    module = _load_check_repository_module()
-    _populate_minimal_clean_repo(tmp_path, module.REQUIRED)
+    _populate_minimal_clean_repo(tmp_path, check_repository.REQUIRED)
     instructions = tmp_path / "AGENTS.md"
     instructions.write_text("# Project instructions\n", encoding="utf-8")
 
-    clean = module.inspect_repository(tmp_path)
+    clean = check_repository.inspect_repository(tmp_path)
     assert clean["status"] == "passed", clean["errors"]
     assert clean["errors"] == []
 
@@ -67,7 +57,7 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
     (tmp_path / "docs" / "AGENTS.md").write_text("# Local instructions\n", encoding="utf-8")
     (tmp_path / "src" / "lob_forge" / "secret_sample.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
 
-    bad = module.inspect_repository(tmp_path)
+    bad = check_repository.inspect_repository(tmp_path)
     assert bad["status"] == "failed"
     reasons_by_path: dict[str, set[str]] = {}
     for entry in bad["errors"]:

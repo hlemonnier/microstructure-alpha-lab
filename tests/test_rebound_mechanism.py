@@ -1,26 +1,13 @@
 from __future__ import annotations
 
-import sys
 import zipfile
 from concurrent.futures import Future
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 import polars as pl
 import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture
-def mechanism(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    for name in ("run_rebound_mechanism", "run_rebound_study", "run_market_study"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    import run_rebound_mechanism
-
-    return run_rebound_mechanism
+import run_rebound_mechanism as mechanism
 
 
 def _bars(log_price_bps: np.ndarray) -> dict[str, object]:
@@ -48,7 +35,7 @@ def _archive(folder: Path, name: str, text: str) -> Path:
     return path
 
 
-def test_archives_are_read_with_and_without_a_header(mechanism: ModuleType, tmp_path: Path) -> None:
+def test_archives_are_read_with_and_without_a_header(tmp_path: Path) -> None:
     def bar(minute: int, price: float) -> str:
         return f"{minute * 60_000},{price},{price},{price},{price + 0.5},1.0,0,900.5,3,0.4,300.25,0"
 
@@ -69,7 +56,7 @@ def test_archives_are_read_with_and_without_a_header(mechanism: ModuleType, tmp_
     assert contracts.tolist() == [1_250.5]
 
 
-def test_events_ignore_the_future_and_wait_for_the_open_trade(mechanism: ModuleType) -> None:
+def test_events_ignore_the_future_and_wait_for_the_open_trade() -> None:
     path = _quiet_path()
     path[1_600:] -= 400.0
     events = mechanism.find_events(_bars(path), -1)
@@ -84,7 +71,7 @@ def test_events_ignore_the_future_and_wait_for_the_open_trade(mechanism: ModuleT
     assert same["reversal"][0] > 800.0 > events["reversal"][0]
 
 
-def test_rises_mirror_falls(mechanism: ModuleType) -> None:
+def test_rises_mirror_falls() -> None:
     path = _quiet_path()
     path[1_550:] -= 50.0
     path[1_600:] -= 400.0
@@ -99,7 +86,7 @@ def test_rises_mirror_falls(mechanism: ModuleType) -> None:
     assert fall["reversal"][0] == pytest.approx(rise["reversal"][0], abs=5.0)
 
 
-def test_open_interest_uses_no_snapshot_after_the_signal(mechanism: ModuleType) -> None:
+def test_open_interest_uses_no_snapshot_after_the_signal() -> None:
     minute = 60_000
     times = np.arange(0, 60, 5) * minute
     contracts = np.where(times >= 30 * minute, 90.0, 100.0)
@@ -110,7 +97,7 @@ def test_open_interest_uses_no_snapshot_after_the_signal(mechanism: ModuleType) 
     assert np.isnan(cut[3])
 
 
-def test_clustered_slope_matches_a_direct_computation(mechanism: ModuleType) -> None:
+def test_clustered_slope_matches_a_direct_computation() -> None:
     rng = np.random.default_rng(1)
     day = rng.integers(0, 40, 800)
     x = np.column_stack([rng.normal(size=800), rng.normal(size=800)]) + rng.normal(size=40)[day][:, None]
@@ -132,12 +119,12 @@ def test_clustered_slope_matches_a_direct_computation(mechanism: ModuleType) -> 
     assert shifted["slope"] == pytest.approx(mechanism.clustered_ols(y, x, day, effects=day)["slope"])
 
 
-def test_path_rule_drops_moves_that_give_back_an_earlier_one(mechanism: ModuleType) -> None:
+def test_path_rule_drops_moves_that_give_back_an_earlier_one() -> None:
     events = pl.DataFrame({"before45": [120.0, 0.0, -80.0]})
     assert mechanism.path_rule(events).tolist() == [True, True, False]
 
 
-def test_period_change_compares_the_same_coins(mechanism: ModuleType) -> None:
+def test_period_change_compares_the_same_coins() -> None:
     day = mechanism.DAY_MS
     old, new = mechanism.epoch_ms("2023-01-01"), mechanism.epoch_ms("2025-01-01")
     rows = [("SOLUSDT", old + i * day, 20.0 + i % 2) for i in range(40)]
@@ -151,7 +138,7 @@ def test_period_change_compares_the_same_coins(mechanism: ModuleType) -> None:
     assert change["study_g_coins"]["after"]["events"] == 40
 
 
-def test_a_failed_part_does_not_lose_the_others(mechanism: ModuleType) -> None:
+def test_a_failed_part_does_not_lose_the_others() -> None:
     jobs: dict[Future[dict[str, str]], str] = {Future(): name for name in ("perp A", "perp B", "perp C")}
     for job, name in jobs.items():
         if name == "perp B":
@@ -164,7 +151,7 @@ def test_a_failed_part_does_not_lose_the_others(mechanism: ModuleType) -> None:
     assert sorted(recorded) == ["perp A", "perp C"]
 
 
-def test_fading_is_measured_inside_each_coin(mechanism: ModuleType) -> None:
+def test_fading_is_measured_inside_each_coin() -> None:
     rng = np.random.default_rng(1)
     size, t0 = 400, mechanism.epoch_ms("2021-01-01")
     half = np.arange(size) // (size // 2)  # The second coin appears later and reverses less, without any trend.

@@ -83,6 +83,7 @@ show_error_codes = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 markers = [
   "unit: fast deterministic unit checks",
   "integration: multi-module synthetic integration checks",

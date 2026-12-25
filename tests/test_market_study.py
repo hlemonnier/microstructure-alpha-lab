@@ -4,32 +4,22 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import importlib.util
 import io
 import json
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 import polars as pl
 import pytest
+import run_market_study as runner
 import yaml
 
 from lob_forge import binance_vision
 from lob_forge.binance_vision import archive_key
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_study_runner() -> ModuleType:
-    script_path = REPO_ROOT / "scripts" / "run_market_study.py"
-    spec = importlib.util.spec_from_file_location("_run_market_study_test", script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _write_zip_csv(zip_path: Path, inner_name: str, header: list[str] | None, rows: list[list[object]]) -> None:
@@ -145,7 +135,6 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
 
 
 def test_fast_windows_respect_full_development_across_regimes() -> None:
-    runner = _load_study_runner()
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
     for mode in ("full", "fast"):
         assert len(runner._extract_regimes(cfg, mode)) == 2
@@ -174,7 +163,6 @@ def test_fast_windows_respect_full_development_across_regimes() -> None:
     ["2024-3-1"],
 ])
 def test_bad_dates_fail_before_market_data_access(tmp_path: Path, days: list[str]) -> None:
-    runner = _load_study_runner()
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
     cfg["regimes"]["volatile_2024q1"]["full"]["dev_dates"] = days
     path = tmp_path / "study.yaml"
@@ -185,7 +173,6 @@ def test_bad_dates_fail_before_market_data_access(tmp_path: Path, days: list[str
 
 
 def test_study_refresh_rejects_mixed_windows_before_writes(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     cfg = REPO_ROOT / "configs/study.yaml"
     pinned = json.loads((REPO_ROOT / "docs/study_summary.json").read_text())
     path = tmp_path / "summary.json"
@@ -203,7 +190,6 @@ def test_study_refresh_rejects_mixed_windows_before_writes(tmp_path: Path) -> No
 
 
 def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     symbols = ["BTCUSDT", "ETHUSDT"]
     vol_dev = ["2024-03-25", "2024-03-26"]
     vol_ho = ["2024-03-27"]
@@ -440,7 +426,6 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
 
 
 def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     day, symbol = "2024-03-25", "BTCUSDT"
     raw_root, processed = tmp_path / "raw", tmp_path / "processed"
     _populate_synthetic_binance_vision_cache(raw_root, [day], [symbol])
@@ -468,7 +453,6 @@ def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Pa
 
 
 def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = _load_study_runner()
     day, symbol = "2024-03-25", "BTCUSDT"
     source, raw_root = tmp_path / "source", tmp_path / "raw"
     _populate_synthetic_binance_vision_cache(source, [day], [symbol])
@@ -508,7 +492,6 @@ def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path,
 
 
 def test_study_a_and_b_use_the_configured_model_settings(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     symbol, dev, holdout = "BTCUSDT", ["2024-03-25", "2024-03-26"], ["2024-03-27"]
     raw_root, processed = tmp_path / "raw", tmp_path / "processed"
     _populate_synthetic_binance_vision_cache(raw_root, dev + holdout, [symbol])

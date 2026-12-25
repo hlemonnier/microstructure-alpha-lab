@@ -2,29 +2,18 @@ from __future__ import annotations
 
 import json
 import shutil
-import sys
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 import pytest
+import replicate_study_f as replication
 import yaml
 from test_market_study import _populate_synthetic_binance_vision_cache
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def replication(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    for name in ("replicate_study_f", "run_market_study"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    import replicate_study_f
-
-    return replicate_study_f
-
-
-def test_windows_hold_out_each_day_once_and_contain_the_published_ones(replication: ModuleType) -> None:
+def test_windows_hold_out_each_day_once_and_contain_the_published_ones() -> None:
     windows = replication.make_windows()
     holdouts = [day for window in windows for day in window[replication.DEV_DAYS :]]
     assert len(windows) == 104
@@ -34,9 +23,9 @@ def test_windows_hold_out_each_day_once_and_contain_the_published_ones(replicati
         assert regime["full"]["dev_dates"] + regime["full"]["holdout_dates"] in windows
 
 
-def test_cached_window_matches_the_study_on_the_same_archives(
-    replication: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cached_window_matches_the_study_on_the_same_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("read_book_ticker", "read_agg_trades", "_load_symbol_frames"):  # evaluate_window replaces them for good
+        monkeypatch.setattr(replication.study, name, getattr(replication.study, name))
     window = replication.make_windows()[0]
     source, processed, work = tmp_path / "source", tmp_path / "processed", tmp_path / "work"
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
@@ -68,7 +57,7 @@ def test_cached_window_matches_the_study_on_the_same_archives(
     assert port["hourly_hac"] == reference["hourly_hac"]
 
 
-def test_packed_columns_return_the_original_values(replication: ModuleType) -> None:
+def test_packed_columns_return_the_original_values() -> None:
     pack = replication.PackedColumn.pack
     prices = np.asarray([float(text) for text in ("39567.1", "0.0001", "102.35", "7", "39567.1")])
     packed = pack(prices)
@@ -90,7 +79,7 @@ def test_packed_columns_return_the_original_values(replication: ModuleType) -> N
         assert pack(unpackable) is None
 
 
-def test_report_keeps_published_days_out_of_the_replication(replication: ModuleType, tmp_path: Path) -> None:
+def test_report_keeps_published_days_out_of_the_replication(tmp_path: Path) -> None:
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
 
     def _window(first: str, pnl: float) -> dict[str, object]:
