@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import http.client
 import os
 import re
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -67,23 +65,6 @@ def archive_key(
     return f"data/{market}/{frequency}/{dataset}/{symbol}/{symbol}-{dataset}-{date_value}.zip"
 
 
-def dataset_prefix(
-    *,
-    market: str,
-    frequency: str,
-    dataset: str,
-    symbol: str | None = None,
-    interval: str | None = None,
-) -> str:
-    market = market.strip("/")
-    prefix = f"data/{market}/{frequency}/{dataset}/"
-    if symbol:
-        prefix += f"{symbol.upper()}/"
-    if interval:
-        prefix += f"{interval}/"
-    return prefix
-
-
 def list_objects(prefix: str, limit: int | None = None) -> list[VisionObject]:
     """List Binance Vision S3 objects under a prefix."""
     objects: list[VisionObject] = []
@@ -119,13 +100,7 @@ def list_objects(prefix: str, limit: int | None = None) -> list[VisionObject]:
         if not truncated:
             return objects
 
-        next_marker = root.findtext("s3:NextMarker", default="", namespaces=ns)
-        if next_marker:
-            marker = next_marker
-        elif contents:
-            marker = _text(contents[-1], "Key", ns)
-        else:
-            return objects
+        marker = _text(contents[-1], "Key", ns)
 
 
 def download_key(
@@ -156,32 +131,23 @@ def download_key_with_status(
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     attempts = max(1, checksum_retries)
-    _log_download(f"archive_prepare key={key} verify_checksum={int(verify_checksum)}")
     expected = fetch_checksum(key) if verify_checksum else None
     if destination.exists() and not overwrite:
         # A bad cached file is replaced here, so it does not use up a download attempt.
         if expected:
             if sha256_file(destination).lower() == expected.lower():
-                _log_download(f"archive_cached_checksum_ok key={key}")
                 return destination, True
-        elif not _looks_like_bad_zip(destination):
+        elif zipfile.is_zipfile(destination):
             return destination, False
-        _log_download(f"archive_cached_bad_file_removed key={key} path={destination}")
         destination.unlink()
     for attempt in range(1, attempts + 1):
-        _log_download(f"archive_download_start attempt={attempt}/{attempts} key={key}")
         _download_url(url_for_key(key), destination)
-        _log_download(
-            f"archive_download_done attempt={attempt}/{attempts} key={key} bytes={destination.stat().st_size}"
-        )
 
         if not expected:
             return destination, False
 
-        _log_download(f"archive_checksum_start attempt={attempt}/{attempts} key={key}")
         actual = sha256_file(destination)
         if actual.lower() == expected.lower():
-            _log_download(f"archive_checksum_ok attempt={attempt}/{attempts} key={key}")
             return destination, True
 
         destination.unlink()
@@ -221,26 +187,17 @@ def download_archive(
 
 def fetch_checksum(key: str, *, retries: int = 3) -> str | None:
     checksum_url = url_for_key(f"{key}.CHECKSUM")
-    last_error: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            _log_download(f"checksum_fetch_start attempt={attempt}/{retries} key={key}")
             with urllib.request.urlopen(checksum_url, timeout=30) as response:
                 body = response.read().decode("utf-8").strip()
-            _log_download(f"checksum_fetch_done attempt={attempt}/{retries} key={key}")
             break
         except (OSError, http.client.HTTPException) as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
-                _log_download(f"checksum_missing key={key}")
                 return None
-            last_error = exc
-            _log_download(f"checksum_fetch_retry attempt={attempt}/{retries} key={key} error={exc!r}")
             if attempt == retries or not _is_transient(exc):
                 raise
             time.sleep(2 * attempt)
-    else:
-        assert last_error is not None
-        raise last_error
     if not body:
         return None
     digest = body.split()[0]
@@ -282,17 +239,11 @@ def iter_dates(start: str, end: str) -> Iterator[str]:
         current += timedelta(days=1)
 
 
-def infer_date_from_key(key: str) -> str | None:
-    match = re.search(r"(\d{4}-\d{2}-\d{2}|\d{4}-\d{2})\.zip$", key)
-    return match.group(1) if match else None
-
-
 def _download_url(url: str, destination: Path, *, retries: int = 3) -> None:
     if os.environ.get("LOB_FORGE_DOWNLOAD_BACKEND", "urllib") == "curl":
         _download_url_curl(url, destination, retries=retries)
         return
 
-    last_error: Exception | None = None
     temp_destination = destination.with_name(destination.name + ".download")
     for attempt in range(1, retries + 1):
         try:
@@ -302,19 +253,15 @@ def _download_url(url: str, destination: Path, *, retries: int = 3) -> None:
             temp_destination.replace(destination)
             return
         except (OSError, http.client.HTTPException) as exc:
-            last_error = exc
-            _log_download(f"archive_download_retry attempt={attempt}/{retries} url={url} error={exc!r}")
-            _remove_if_exists(temp_destination)
+            temp_destination.unlink(missing_ok=True)
             if attempt == retries or not _is_transient(exc):
-                break
+                raise
             time.sleep(2 * attempt)
-    assert last_error is not None
-    raise last_error
 
 
 def _download_url_curl(url: str, destination: Path, *, retries: int = 3) -> None:
     temp_destination = destination.with_name(destination.name + ".download")
-    _remove_if_exists(temp_destination)
+    temp_destination.unlink(missing_ok=True)
     cmd = [
         "curl",
         "--fail",
@@ -341,7 +288,7 @@ def _download_url_curl(url: str, destination: Path, *, retries: int = 3) -> None
             temp_destination.replace(destination)
             return
         except (OSError, subprocess.CalledProcessError) as exc:
-            _remove_if_exists(temp_destination)
+            temp_destination.unlink(missing_ok=True)
             # curl's own --retry does not cover a transfer that was cut (18) or reset (56).
             if attempt == retries or getattr(exc, "returncode", None) not in {18, 56}:
                 raise
@@ -358,22 +305,6 @@ def _text(element: ET.Element, tag: str, ns: dict[str, str]) -> str:
     if value is None:
         raise ValueError(f"Missing S3 XML tag: {tag}")
     return value
-
-
-def _log_download(message: str) -> None:
-    if os.environ.get("LOB_FORGE_DOWNLOAD_VERBOSE", "0") == "1":
-        print(message, file=sys.stderr, flush=True)
-
-
-def _looks_like_bad_zip(path: Path) -> bool:
-    if path.suffix.lower() != ".zip":
-        return False
-    return not zipfile.is_zipfile(path)
-
-
-def _remove_if_exists(path: Path) -> None:
-    with contextlib.suppress(FileNotFoundError):
-        path.unlink()
 
 
 def _parse_date(value: str) -> date:
