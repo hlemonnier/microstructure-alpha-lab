@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import copy
 import hashlib
 import json
 import multiprocessing
@@ -413,7 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     windows = make_windows(args.first_window, args.last_day)
     results_dir = args.work_dir / "windows"
-    run(copy.deepcopy(cfg), windows, args.work_dir, results_dir, args.workers)
+    run(cfg, windows, args.work_dir, results_dir, args.workers)
     results = [json.loads((results_dir / f"{w[0]}.json").read_text(encoding="utf-8")) for w in windows]
     report = build_report(cfg, results)
     report["config_sha256"] = hashlib.sha256(args.config.read_bytes()).hexdigest()
