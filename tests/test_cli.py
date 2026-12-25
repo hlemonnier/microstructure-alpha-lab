@@ -5,13 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import json
-import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
+from test_market_study import _populate_synthetic_bybit_l2_cache
 
 from lob_forge.cli import build_parser, main
 
@@ -73,63 +74,12 @@ def _write_synthetic_quotes_and_trades(
     return quotes_path, trades_path
 
 
-def _write_synthetic_bybit_l2_zip(raw_root: Path, *, symbol: str, session_date: str, start_ts_ms: int, seed: int) -> Path:
-    rng = np.random.default_rng(seed)
-    zip_path = raw_root / "l2" / "bybit" / symbol / f"{session_date}_{symbol}_ob500.data.zip"
-    zip_path.parent.mkdir(parents=True, exist_ok=True)
-    mid = 60_000.0 if symbol == "BTCUSDT" else 3_200.0
-    tick = 0.1 if symbol == "BTCUSDT" else 0.01
-    lines: list[str] = []
-    uid = 100
-    seq = 1000
-    ts = start_ts_ms
-
-    def _ladder(center: float) -> tuple[list[list[str]], list[list[str]]]:
-        bs = [[f"{center - (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 3.0):.4f}"] for k in range(12)]
-        aks = [[f"{center + (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 3.0):.4f}"] for k in range(12)]
-        return bs, aks
-
-    bids, asks = _ladder(mid)
-    lines.append(
-        json.dumps(
-            {
-                "topic": f"orderbook.500.{symbol}",
-                "type": "snapshot",
-                "ts": ts + 2,
-                "cts": ts,
-                "data": {"s": symbol, "b": bids, "a": asks, "seq": seq, "u": uid},
-            }
-        )
-    )
-
-    for step in range(1, 200):
-        ts += 500
-        seq += 5
-        uid += 1
-        if step % 10 == 0:
-            mid = round(mid + float(rng.choice([-1, 1])) * tick, 2)
-            b_u, a_u = _ladder(mid)
-            ev_type = "snapshot"
-        else:
-            k = int(rng.integers(0, 10))
-            b_u = [[f"{mid - (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 4.0):.4f}"]]
-            a_u = [[f"{mid + (k + 1) * tick:.2f}", f"{rng.uniform(0.5, 4.0):.4f}"]]
-            ev_type = "delta"
-        lines.append(
-            json.dumps(
-                {
-                    "topic": f"orderbook.500.{symbol}",
-                    "type": ev_type,
-                    "ts": ts + 2,
-                    "cts": ts,
-                    "data": {"s": symbol, "b": b_u, "a": a_u, "seq": seq, "u": uid},
-                }
-            )
-        )
-
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{session_date}_{symbol}_ob500.data", "\n".join(lines) + "\n")
-    return zip_path
+def _run_json(*args: object) -> Any:
+    """Run a command that must succeed and return what it prints for --json."""
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert main([*map(str, args), "--json"]) == 0
+    return json.loads(buf.getvalue())
 
 
 def test_cli_registers_exactly_eleven_concise_subcommands() -> None:
@@ -153,92 +103,26 @@ def test_cli_registers_exactly_eleven_concise_subcommands() -> None:
 def test_cli_build_features_horizon_decay_taker_and_mm_offline(tmp_path: Path) -> None:
     quotes_path, trades_path = _write_synthetic_quotes_and_trades(tmp_path, n_seconds=180)
     feat_path = tmp_path / "features.parquet"
-
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "build-features",
-                "--quotes",
-                str(quotes_path),
-                "--trades",
-                str(trades_path),
-                "--grid-ms",
-                "1000",
-                "--horizon-ms",
-                "2000",
-                "--latency-ms",
-                "25",
-                "--min-tick",
-                "0.1",
-                "--source-date",
-                "2024-03-28",
-                "--output",
-                str(feat_path),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    feat_meta = json.loads(buf.getvalue())
+    feat_meta = _run_json(
+        "build-features", "--quotes", quotes_path, "--trades", trades_path, "--grid-ms", 1000, "--horizon-ms", 2000,
+        "--latency-ms", 25, "--min-tick", 0.1, "--source-date", "2024-03-28", "--output", feat_path,
+    )
     assert feat_meta["rows"] >= 150
     assert feat_path.is_file()
 
-    # Horizon decay
     decay_out = tmp_path / "decay.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "horizon-decay",
-                "--features",
-                str(feat_path),
-                "--quotes",
-                str(quotes_path),
-                "--horizons-ms",
-                "500,2000",
-                "--latencies-ms",
-                "0,25",
-                "--embargo-ms",
-                "2000",
-                "--no-decomposition",
-                "--output",
-                str(decay_out),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    decay_rows = json.loads(buf.getvalue())
+    decay_rows = _run_json(
+        "horizon-decay", "--features", feat_path, "--quotes", quotes_path, "--horizons-ms", "500,2000",
+        "--latencies-ms", "0,25", "--embargo-ms", 2000, "--no-decomposition", "--output", decay_out,
+    )
     assert len(decay_rows) == 4
     assert decay_out.is_file()
 
-    # Taker walk-forward backtest
     taker_out = tmp_path / "taker.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "backtest-taker",
-                "--features",
-                str(feat_path),
-                "--model",
-                "ridge",
-                "--fee-grid",
-                "0.0,1.0",
-                "--thresholds",
-                "0.0,0.5",
-                "--purge-ms",
-                "2000",
-                "--embargo-ms",
-                "2000",
-                "--bootstrap-samples",
-                "50",
-                "--output",
-                str(taker_out),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    taker_rows = json.loads(buf.getvalue())
+    taker_rows = _run_json(
+        "backtest-taker", "--features", feat_path, "--model", "ridge", "--fee-grid", "0.0,1.0", "--thresholds", "0.0,0.5",
+        "--purge-ms", 2000, "--embargo-ms", 2000, "--bootstrap-samples", 50, "--output", taker_out,
+    )
     assert len(taker_rows) == 2
     assert taker_out.is_file()
 
@@ -254,30 +138,11 @@ def test_cli_build_features_horizon_decay_taker_and_mm_offline(tmp_path: Path) -
     ).write_parquet(sig_path)
 
     mm_out = tmp_path / "mm.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "backtest-mm",
-                "--quotes",
-                str(quotes_path),
-                "--trades",
-                str(trades_path),
-                "--signals",
-                str(sig_path),
-                "--strategies",
-                "naive_mm,inventory_mm,alpha_skew_mm,queue_preserve_mm",
-                "--quote-notional",
-                "5000",
-                "--max-inventory-notional",
-                "20000",
-                "--output",
-                str(mm_out),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    mm_data = json.loads(buf.getvalue())
+    mm_data = _run_json(
+        "backtest-mm", "--quotes", quotes_path, "--trades", trades_path, "--signals", sig_path,
+        "--strategies", "naive_mm,inventory_mm,alpha_skew_mm,queue_preserve_mm",
+        "--quote-notional", 5000, "--max-inventory-notional", 20000, "--output", mm_out,
+    )
     assert set(mm_data.keys()) == {"naive_mm", "inventory_mm", "alpha_skew_mm", "queue_preserve_mm"}
     assert mm_out.is_file()
 
@@ -289,70 +154,20 @@ def test_cli_backtest_mm_event_driven_and_pareto_offline(tmp_path: Path) -> None
     )
 
     ev_out = tmp_path / "mm_event.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "backtest-mm",
-                "--quotes",
-                str(ev_q),
-                "--trades",
-                str(ev_t),
-                "--train-quotes",
-                str(tr_q),
-                "--train-trades",
-                str(tr_t),
-                "--event-driven",
-                "--strategies",
-                "alpha_skew_mm,queue_preserve_mm",
-                "--queue-preserve-fraction",
-                "0.35",
-                "--hysteresis-override-bps",
-                "0.6",
-                "--quote-notional",
-                "5000",
-                "--max-inventory-notional",
-                "20000",
-                "--output",
-                str(ev_out),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    ev_data = json.loads(buf.getvalue())
+    ev_data = _run_json(
+        "backtest-mm", "--quotes", ev_q, "--trades", ev_t, "--train-quotes", tr_q, "--train-trades", tr_t,
+        "--event-driven", "--strategies", "alpha_skew_mm,queue_preserve_mm", "--queue-preserve-fraction", 0.35,
+        "--hysteresis-override-bps", 0.6, "--quote-notional", 5000, "--max-inventory-notional", 20000, "--output", ev_out,
+    )
     assert set(ev_data.keys()) == {"alpha_skew_mm", "queue_preserve_mm"}
     assert ev_out.is_file()
 
     pareto_out = tmp_path / "mm_pareto.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "backtest-mm",
-                "--quotes",
-                str(ev_q),
-                "--trades",
-                str(ev_t),
-                "--pareto",
-                "--latencies-ms",
-                "0,25",
-                "--passive-offsets",
-                "0,1",
-                "--vol-spread-mults",
-                "0.0,0.25",
-                "--queue-preserve-fractions",
-                "0.0,0.35",
-                "--quote-notional",
-                "5000",
-                "--max-inventory-notional",
-                "20000",
-                "--output",
-                str(pareto_out),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    pareto_data = json.loads(buf.getvalue())
+    pareto_data = _run_json(
+        "backtest-mm", "--quotes", ev_q, "--trades", ev_t, "--pareto", "--latencies-ms", "0,25", "--passive-offsets", "0,1",
+        "--vol-spread-mults", "0.0,0.25", "--queue-preserve-fractions", "0.0,0.35",
+        "--quote-notional", 5000, "--max-inventory-notional", 20000, "--output", pareto_out,
+    )
     assert len(pareto_data["latency_curve"]) == 8
     assert len(pareto_data["pareto_grid"]) == 8
     assert pareto_out.is_file()
@@ -386,45 +201,14 @@ def test_cli_backtest_portfolio_mm_offline(tmp_path: Path) -> None:
         base_ts=1_711_584_000_000 + 86_400_000,
     )
     out_path = tmp_path / "portfolio_mm.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "backtest-portfolio-mm",
-                "--quotes",
-                f"BTCUSDT={btc_ev_q}",
-                f"ETHUSDT={eth_ev_q}",
-                "--trades",
-                f"BTCUSDT={btc_ev_t}",
-                f"ETHUSDT={eth_ev_t}",
-                "--beta-train-quotes",
-                f"BTCUSDT={btc_tr_q}",
-                f"ETHUSDT={eth_tr_q}",
-                "--beta-return-interval-ms",
-                "5000",
-                "--tick-sizes",
-                "BTCUSDT=0.1,ETHUSDT=0.01",
-                "--lot-sizes",
-                "BTCUSDT=0.001,ETHUSDT=0.001",
-                "--hedge-symbol",
-                "BTCUSDT",
-                "--strategy",
-                "inventory_mm",
-                "--quote-notional",
-                "5000",
-                "--max-inventory-notional",
-                "20000",
-                "--hedge-trigger-usd",
-                "12000",
-                "--hedge-target-usd",
-                "4000",
-                "--output",
-                str(out_path),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    payload = json.loads(buf.getvalue())
+    payload = _run_json(
+        "backtest-portfolio-mm", "--quotes", f"BTCUSDT={btc_ev_q}", f"ETHUSDT={eth_ev_q}",
+        "--trades", f"BTCUSDT={btc_ev_t}", f"ETHUSDT={eth_ev_t}",
+        "--beta-train-quotes", f"BTCUSDT={btc_tr_q}", f"ETHUSDT={eth_tr_q}", "--beta-return-interval-ms", 5000,
+        "--tick-sizes", "BTCUSDT=0.1,ETHUSDT=0.01", "--lot-sizes", "BTCUSDT=0.001,ETHUSDT=0.001",
+        "--hedge-symbol", "BTCUSDT", "--strategy", "inventory_mm", "--quote-notional", 5000,
+        "--max-inventory-notional", 20000, "--hedge-trigger-usd", 12000, "--hedge-target-usd", 4000, "--output", out_path,
+    )
     assert payload["betas"]["BTCUSDT"] == 1.0
     assert set(payload["modes"].keys()) == {"isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"}
     assert out_path.is_file()
@@ -432,12 +216,7 @@ def test_cli_backtest_portfolio_mm_offline(tmp_path: Path) -> None:
 
 def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
     fixture = REPO_ROOT / "examples" / "fixtures" / "l2_replay_fixture.csv"
-    out_l2 = tmp_path / "l2.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(["replay-l2", "--input", str(fixture), "--output", str(out_l2), "--json"])
-    assert rc == 0
-    l2_res = json.loads(buf.getvalue())
+    l2_res = _run_json("replay-l2", "--input", fixture, "--output", tmp_path / "l2.json")
     assert l2_res["events_total"] == 5
     assert l2_res["events_applied"] == 4
     assert l2_res["events_rejected"] == 1
@@ -446,38 +225,13 @@ def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
     # Offline real-schema Bybit L2 study subcommand
     raw_root = tmp_path / "data" / "raw"
     proc_root = tmp_path / "data" / "processed" / "l2"
-    _write_synthetic_bybit_l2_zip(raw_root, symbol="BTCUSDT", session_date="2024-03-25", start_ts_ms=1_711_324_800_000, seed=31)
-    _write_synthetic_bybit_l2_zip(
-        raw_root, symbol="BTCUSDT", session_date="2024-03-26", start_ts_ms=1_711_324_800_000 + 86_400_000, seed=32
-    )
+    _populate_synthetic_bybit_l2_cache(raw_root, ["2024-03-25", "2024-03-26"], ["BTCUSDT"])
     out_l2_study = tmp_path / "l2_study.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "l2-study",
-                "--source",
-                "bybit",
-                "--symbols",
-                "BTCUSDT",
-                "--dates",
-                "2024-03-25,2024-03-26",
-                "--horizons-ms",
-                "500,1000",
-                "--raw-root",
-                str(raw_root),
-                "--processed-root",
-                str(proc_root),
-                "--no-hgb",
-                "--no-download",
-                "--allow-python-fallback",
-                "--output",
-                str(out_l2_study),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    l2_study_res = json.loads(buf.getvalue())
+    l2_study_res = _run_json(
+        "l2-study", "--source", "bybit", "--symbols", "BTCUSDT", "--dates", "2024-03-25,2024-03-26",
+        "--horizons-ms", "500,1000", "--raw-root", raw_root, "--processed-root", proc_root,
+        "--no-hgb", "--no-download", "--allow-python-fallback", "--output", out_l2_study,
+    )
     assert l2_study_res["pooled_summary"]["telemetry"]["all_parity_passed"] is True
     assert out_l2_study.is_file()
 
@@ -486,12 +240,7 @@ def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="size_scale=100"):
         main([*study_args, "--no-download", "--allow-python-fallback", "--size-scale", "100"])
 
-    out_bench = tmp_path / "bench.json"
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(["benchmark-cpp", "--events", "1000", "--depth", "10", "--output", str(out_bench), "--json"])
-    assert rc == 0
-    bench_res = json.loads(buf.getvalue())
+    bench_res = _run_json("benchmark-cpp", "--events", 1000, "--depth", 10, "--output", tmp_path / "bench.json")
     assert bench_res["num_events"] == 1000
     assert bench_res["mismatches"] == 0
     if bench_res["cpp_available"]:
@@ -499,58 +248,13 @@ def test_cli_l2_study_replay_and_benchmark_cpp(tmp_path: Path) -> None:
 
 
 def test_cli_backtest_dislocation_offline(tmp_path: Path) -> None:
-    from lob_forge.dislocation_strategy import FAST_TIMING_FEATURE_COLS, SLOW_BASE_FEATURE_COLS
-
-    rng = np.random.default_rng(99)
-    base_ts = 1_711_584_000_000
-    n_tr, n_ev = 180, 120
-    all_base = sorted(set(FAST_TIMING_FEATURE_COLS) | set(SLOW_BASE_FEATURE_COLS))
-
-    def _make_df(start_ts: int, n: int, day: str) -> pl.DataFrame:
-        ts = start_ts + np.arange(n, dtype=np.int64) * 1_000
-        d: dict[str, object] = {"decision_time_ms": ts, "source_date": [day] * n}
-        for c in all_base:
-            d[c] = rng.normal(0.0, 1.0, size=n).astype(np.float64)
-        d["mid_ret_L25_H1000"] = 0.5 * np.asarray(d["top_imbalance"], dtype=np.float64) + rng.normal(0.0, 0.2, size=n)
-        d["mid_ret_L25_H60000"] = -2.5 * np.asarray(d["spot_perp_basis_bps"], dtype=np.float64) + rng.normal(
-            0.0, 0.5, size=n
-        )
-        return pl.DataFrame(d)
-
-    tr_path = tmp_path / "train.parquet"
-    ev_path = tmp_path / "eval.parquet"
-    _make_df(base_ts - 86_400_000, n_tr, "2024-03-27").write_parquet(tr_path)
-    _make_df(base_ts, n_ev, "2024-03-28").write_parquet(ev_path)
-    q_path, t_path = _write_synthetic_quotes_and_trades(tmp_path, n_seconds=n_ev, base_ts=base_ts, seed=13)
+    base = 1_711_584_000_000
+    args = _write_dislocation_inputs(tmp_path, train_start=base - 86_400_000, n_train=180, eval_start=base)
+    trades_path = tmp_path / "BTCUSDT-aggTrades-2024-03-28.csv"
     out_json = tmp_path / "dislocation.json"
-
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = main(
-            [
-                "backtest-dislocation",
-                "--symbol",
-                "BTCUSDT",
-                "--train-features",
-                str(tr_path),
-                "--eval-features",
-                str(ev_path),
-                "--eval-quotes",
-                str(q_path),
-                "--eval-trades",
-                str(t_path),
-                "--enter-threshold-bps",
-                "2.0",
-                "--bootstrap-samples",
-                "50",
-                "--output",
-                str(out_json),
-                "--json",
-            ]
-        )
-    assert rc == 0
-    payload = json.loads(buf.getvalue())
+    payload = _run_json(*args, "--eval-trades", trades_path, "--enter-threshold-bps", 0.001, "--output", out_json)
     assert set(payload["modes"].keys()) == {"hysteresis_taker", "timed_taker", "timed_hybrid"}
+    assert all(mode["n_trades"] > 0 for mode in payload["modes"].values())
     assert out_json.is_file()
 
 
@@ -613,7 +317,7 @@ def _write_dislocation_inputs(tmp_path: Path, *, train_start: int, n_train: int,
     return [
         "backtest-dislocation", "--train-features", str(tmp_path / "train.parquet"),
         "--eval-features", str(tmp_path / "eval.parquet"), "--eval-quotes", str(q_path),
-        "--modes", "timed_taker", "--bootstrap-samples", "20", "--json",
+        "--bootstrap-samples", "20",
     ]
 
 
@@ -639,7 +343,7 @@ def test_backtest_dislocation_purges_training_labels_that_reach_evaluation(tmp_p
 
     monkeypatch.setattr(cli, "fit_dual_horizon_model", _spy)
     with redirect_stdout(io.StringIO()):
-        assert main(args) == 0
+        assert main([*args, "--modes", "timed_taker"]) == 0
     # Labels end 60.025 s after decision time. The row at 239 s ends just before evaluation starts at 300 s; later rows do not.
     assert fitted_rows == [240]
 

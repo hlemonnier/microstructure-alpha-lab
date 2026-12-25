@@ -111,9 +111,6 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
             zip_path = raw_root / "l2" / "bybit" / sym / f"{day}_{sym}_ob500.data.zip"
             zip_path.parent.mkdir(parents=True, exist_ok=True)
             mid = base_mid
-            uid = 100
-            seq = 1000
-            ts = start_ts
             lines: list[str] = []
 
             def _ladder(center: float, tk: float = tick) -> tuple[list[list[str]], list[list[str]]]:
@@ -121,22 +118,8 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
                 aks = [[f"{center + (k + 1) * tk:.2f}", f"{rng.uniform(0.8, 3.0):.4f}"] for k in range(12)]
                 return bs, aks
 
-            bids, asks = _ladder(mid)
-            lines.append(
-                json.dumps(
-                    {
-                        "topic": f"orderbook.500.{sym}",
-                        "type": "snapshot",
-                        "ts": ts + 2,
-                        "cts": ts,
-                        "data": {"s": sym, "b": bids, "a": asks, "seq": seq, "u": uid},
-                    }
-                )
-            )
-            for step in range(1, 220):
-                ts += 500
-                seq += 5
-                uid += 1
+            for step in range(220):
+                ts = start_ts + 500 * step
                 if step % 10 == 0:
                     mid = round(mid + float(rng.choice([-1, 1])) * tick, 2)
                     b_u, a_u = _ladder(mid)
@@ -153,7 +136,7 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
                             "type": ev_type,
                             "ts": ts + 2,
                             "cts": ts,
-                            "data": {"s": sym, "b": b_u, "a": a_u, "seq": seq, "u": uid},
+                            "data": {"s": sym, "b": b_u, "a": a_u, "seq": 1000 + 5 * step, "u": 100 + step},
                         }
                     )
                 )

@@ -13,6 +13,7 @@ import numpy as np
 import polars as pl
 import pytest
 from numpy.typing import NDArray
+from test_market_study import _populate_synthetic_bybit_l2_cache
 
 from lob_forge import l2_study
 from lob_forge.cpp_book import EVENT_HEADER_DTYPE, LEVEL_TICKS_DTYPE, find_library_path
@@ -501,46 +502,8 @@ def test_end_to_end_bybit_zip_and_tardis_gz_replay_and_clean_json(tmp_path: Path
     raw_root = tmp_path / "raw"
     proc_root = tmp_path / "processed" / "l2"
 
-    # Write two synthetic Bybit ob500 archives for cross-day purged evaluation.
-    for day_idx, session_date in enumerate(("2024-03-25", "2024-03-26")):
-        base_ts = 1_711_324_800_000 + day_idx * 86_400_000
-        headers, offsets, levels = _generate_synthetic_multilevel_stream(
-            duration_sec=90,
-            events_per_sec=2,
-            start_ts_ms=base_ts,
-            seed=40 + day_idx,
-        )
-        zip_path = raw_root / "l2" / "bybit" / "BTCUSDT" / f"{session_date}_BTCUSDT_ob500.data.zip"
-        zip_path.parent.mkdir(parents=True, exist_ok=True)
-        lines: list[str] = []
-        for i in range(len(headers)):
-            lo = int(offsets[i])
-            hi = int(offsets[i + 1])
-            bids_json: list[list[str]] = []
-            asks_json: list[list[str]] = []
-            for j in range(lo, hi):
-                px_str = f"{levels[j]['price_ticks'] / 10_000.0:.2f}"
-                sz_str = f"{levels[j]['size_ticks'] / 10_000.0:.4f}"
-                if int(levels[j]["side"]) == int(L2Side.BID):
-                    bids_json.append([px_str, sz_str])
-                else:
-                    asks_json.append([px_str, sz_str])
-            payload = {
-                "topic": "orderbook.500.BTCUSDT",
-                "type": "snapshot" if int(headers[i]["event_type"]) == int(L2EventType.SNAPSHOT) else "delta",
-                "ts": int(headers[i]["exchange_timestamp"]) + 2,
-                "cts": int(headers[i]["exchange_timestamp"]),
-                "data": {
-                    "s": "BTCUSDT",
-                    "b": bids_json,
-                    "a": asks_json,
-                    "seq": int(headers[i]["sequence"]),
-                    "u": int(headers[i]["update_id"]),
-                },
-            }
-            lines.append(json.dumps(payload))
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"{session_date}_BTCUSDT_ob500.data", "\n".join(lines) + "\n")
+    # Two synthetic Bybit ob500 archives for cross-day purged evaluation.
+    _populate_synthetic_bybit_l2_cache(raw_root, ["2024-03-25", "2024-03-26"], ["BTCUSDT"])
 
     cfg = L2StudyConfig(
         source_id="bybit",
