@@ -17,7 +17,6 @@ fi
 COMMON_FLAGS=(-std=c++17 -O3 -ffp-contract=off -Wall -Wextra)
 
 mkdir -p "$(dirname "$CLI_OUTPUT")"
-mkdir -p "$(dirname "$LIB_OUTPUT")"
 
 "$CXX" "${COMMON_FLAGS[@]}" -fPIC "${SHARED_FLAGS[@]}" \
     "$ROOT_DIR/cpp/l2_replay.cpp" -o "$LIB_OUTPUT"

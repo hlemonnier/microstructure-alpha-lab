@@ -358,7 +358,8 @@ def build_report(raw: Path, workers: int) -> dict[str, Any]:
     main_rule = max(TRIGGERS, key=lambda trigger: dev_grid[trigger.name].get("daily_t", -np.inf))
     # The last day before the test only supplies the volatility and the fall that a first signal needs.
     test_bars = load(SYMBOL, ((date.fromisoformat(TEST[0]) - timedelta(days=1)).replace(day=1).isoformat(), TEST[1]))
-    last_months = {TEST[1]: PLANNED_COINS, _last_whole_month(TEST[1]): ADDED_COINS}
+    last_whole_month = (date.fromisoformat(TEST[1]).replace(day=1) - timedelta(days=1)).isoformat()
+    last_months = {TEST[1]: PLANNED_COINS, last_whole_month: ADDED_COINS}
     report = {
         "symbol": SYMBOL,
         "development": {"period": list(DEV), "selected_rule": main_rule.name, "grid": dev_grid},
@@ -375,13 +376,6 @@ def build_report(raw: Path, workers: int) -> dict[str, Any]:
         },
     }
     return report | {"input": archives.summary()}
-
-
-def _last_whole_month(day: str) -> str:
-    end = date.fromisoformat(day)
-    if (end + timedelta(days=1)).day == 1:
-        return day
-    return (end.replace(day=1) - timedelta(days=1)).isoformat()
 
 
 def plot_report(report: dict[str, Any], path: Path) -> None:

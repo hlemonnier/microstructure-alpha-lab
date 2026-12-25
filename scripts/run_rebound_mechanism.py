@@ -73,16 +73,11 @@ RIDGE_FEATURES = ("fall", "btc", "before45", "before24h", "log_vol")
 BTC_BINS = 20
 
 
-# --- Events ---------------------------------------------------------------------------------------------------------
-
-
 def read_klines(paths: Sequence[Path]) -> dict[str, Any]:
     """One-minute bars on a grid without gaps. A missing minute repeats the last close and is not `ok`."""
     parts = []
     for path in paths:
-        raw = pl.read_csv(
-            path.read_bytes() if path.suffix == ".csv" else _unzip(path), has_header=False, infer_schema_length=0
-        )
+        raw = pl.read_csv(_unzip(path), has_header=False, infer_schema_length=0)
         rows = raw.filter(raw[:, 0].str.contains(r"^\d+$"))  # Newer archives have a header row.
         parts.append(rows[:, [0, 1, 4, 7, 10]].cast(pl.Float64).to_numpy())
     rows_ = np.concatenate(parts)
@@ -224,9 +219,6 @@ def read_open_interest(paths: Sequence[Path]) -> tuple[IntArray, FloatArray]:
         return np.empty(0, np.int64), np.empty(0)
     table = pl.concat(parts).unique("t").sort("t")
     return table["t"].to_numpy(), table["contracts"].to_numpy()
-
-
-# --- Archives -------------------------------------------------------------------------------------------------------
 
 
 def list_folders(prefix: str) -> list[str]:
@@ -425,9 +417,6 @@ def collect(folder: Path, workers: int) -> dict[str, str]:
     return {name: digest for digests in done.values() for name, digest in digests.items()}
 
 
-# --- Inference ------------------------------------------------------------------------------------------------------
-
-
 def _within(values: FloatArray, groups: IntArray) -> FloatArray:
     _, group = np.unique(groups, return_inverse=True)
     count = np.bincount(group)
@@ -495,9 +484,6 @@ def clustered_mean(y: FloatArray, day: IntArray) -> dict[str, Any]:
 
 def clip(values: FloatArray, tail: float) -> FloatArray:
     return np.clip(values, *np.nanpercentile(values, [tail, 100.0 - tail]))
-
-
-# --- Tests ----------------------------------------------------------------------------------------------------------
 
 
 def controls(events: pl.DataFrame) -> FloatArray:
@@ -654,6 +640,10 @@ def plot_report(report: dict[str, Any], path: Path) -> None:
     navy, gray, ink = study.PALETTE["navy"], "#94A3B8", "#334155"
     fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.7), width_ratios=(1.15, 1.0, 1.0))
 
+    def intervals(axis: Any, at: Any, cells: Any, color: str, label: str | None = None) -> None:
+        means, errors = [c["mean"] for c in cells], [1.96 * c["error"] for c in cells]
+        axis.errorbar(at, means, errors, fmt="o", color=color, capsize=3, label=label)
+
     names = {
         "spot_2017_2019": "Spot 2017-19,\nno Binance leverage",
         "perp_early": "Perps to\nSep 2020",
@@ -662,39 +652,19 @@ def plot_report(report: dict[str, Any], path: Path) -> None:
     }
     for offset, direction, color, label in ((-0.13, "drop", navy, "Falls"), (0.13, "rise", gray, "Rises")):
         cells = [report["samples"][n][direction]["all"] for n in names]
-        at = np.arange(len(names)) + offset
-        axes[0].errorbar(
-            at,
-            [c["mean"] for c in cells],
-            [1.96 * c["error"] for c in cells],
-            fmt="o",
-            color=color,
-            capsize=3,
-            label=label,
-        )
+        intervals(axes[0], np.arange(len(names)) + offset, cells, color, label)
     axes[0].set_xticks(range(len(names)), list(names.values()), fontsize=8.5)
     axes[0].set_ylabel("Mean reversal in 15 min (bps, before fees)")
     axes[0].set_title("Falls came back before Binance leverage", loc="left")
     axes[0].legend(loc="upper right")
 
-    fifths = {
-        n: report["forced_flow"][n]["drop"]["by_fifth_of_open_interest_cut"] for n in ("perp_development", "perp_later")
-    }
     for offset, (name, color, label) in zip(
         (-0.13, 0.13),
         (("perp_development", gray, "Dec 2021-Mar 2024"), ("perp_later", navy, "Apr 2024-Nov 2026")),
         strict=True,
     ):
-        cells = fifths[name]
-        axes[1].errorbar(
-            np.arange(5) + offset,
-            [c["mean"] for c in cells],
-            [1.96 * c["error"] for c in cells],
-            fmt="o",
-            color=color,
-            capsize=3,
-            label=label,
-        )
+        cells = report["forced_flow"][name]["drop"]["by_fifth_of_open_interest_cut"]
+        intervals(axes[1], np.arange(5) + offset, cells, color, label)
     axes[1].set_xticks(range(5), ["opened\nmost", "", "", "", "closed\nmost"], fontsize=8.5)
     axes[1].set_xlabel("Falls by fifth of open interest closed")
     axes[1].set_title("Closing positions does not decide it", loc="left")
@@ -702,14 +672,7 @@ def plot_report(report: dict[str, Any], path: Path) -> None:
     axes[1].legend(loc="lower right")
 
     years = report["fading"]["sol"]["by_year"]
-    axes[2].errorbar(
-        range(len(years)),
-        [c["mean"] for c in years.values()],
-        [1.96 * c["error"] for c in years.values()],
-        fmt="o",
-        color=navy,
-        capsize=3,
-    )
+    intervals(axes[2], range(len(years)), years.values(), navy)
     axes[2].set_xticks(range(len(years)), [f"{y}\n({c['events']})" for y, c in years.items()], fontsize=8.5)
     axes[2].set_xlabel("Year (number of falls)")
     axes[2].set_title("SOL falls by year: no clear trend", loc="left")

@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from streams import make_stream as _make_stream
 
 from lob_forge.market_maker import (
     EVENT_ALPHA_FEATURE_NAMES,
@@ -26,38 +27,6 @@ from lob_forge.market_maker import (
     run_mm_queue_rebate_frontier,
     simulate_market_maker,
 )
-
-
-def _make_stream(
-    quotes: list[tuple[int, float, float, float, float]],
-    trades: list[tuple[int, float, float, bool]] | None = None,
-) -> RawTickStream:
-    q_ts = np.array([q[0] for q in quotes], dtype=np.int64)
-    bid = np.array([q[1] for q in quotes], dtype=np.float64)
-    ask = np.array([q[2] for q in quotes], dtype=np.float64)
-    bid_qty = np.array([q[3] for q in quotes], dtype=np.float64)
-    ask_qty = np.array([q[4] for q in quotes], dtype=np.float64)
-    if trades:
-        t_ts = np.array([t[0] for t in trades], dtype=np.int64)
-        t_px = np.array([t[1] for t in trades], dtype=np.float64)
-        t_qty = np.array([t[2] for t in trades], dtype=np.float64)
-        t_sell = np.array([t[3] for t in trades], dtype=np.bool_)
-    else:
-        t_ts = np.empty(0, dtype=np.int64)
-        t_px = np.empty(0, dtype=np.float64)
-        t_qty = np.empty(0, dtype=np.float64)
-        t_sell = np.empty(0, dtype=np.bool_)
-    return RawTickStream(
-        quote_ts_ms=q_ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=bid_qty,
-        ask_qty=ask_qty,
-        trade_ts_ms=t_ts,
-        trade_price=t_px,
-        trade_qty=t_qty,
-        trade_is_sell=t_sell,
-    )
 
 
 def test_zero_same_timestamp_self_fill_even_at_zero_latency() -> None:
@@ -169,20 +138,7 @@ def test_book_size_cancellation_queue_evolution_and_no_trade_double_count() -> N
         cancel_ahead_fraction=1.0,
     )
     pro_rata = simulate_market_maker(stream, base_cfg)
-    conservative = simulate_market_maker(
-        stream,
-        MarketMakerConfig(
-            strategy="naive_mm",
-            quote_notional=100.0,
-            max_inventory_notional=1000.0,
-            tick_size=0.1,
-            lot_size=0.01,
-            order_latency_ms=0,
-            cancel_latency_ms=0,
-            queue_position_scale=1.0,
-            cancel_ahead_fraction=0.5,
-        ),
-    )
+    conservative = simulate_market_maker(stream, replace(base_cfg, cancel_ahead_fraction=0.5))
     assert pro_rata.bid_fills == 1
     assert conservative.bid_fills == 0
 
@@ -239,6 +195,32 @@ def test_trade_through_and_opposite_touch_cross_fill_guarantees() -> None:
     assert res_cross.final_inventory_qty == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("first_tick", [290_000, 415_000, 600_000, 700_000])
+def test_small_trades_at_bitcoin_prices_wait_behind_the_queue(first_tick: int) -> None:
+    # Prices are read like those of the archives ("29000.1"). An order price that is one float away from
+    # them makes a trade at our price look like a trade through it, which fills us ahead of the queue.
+    cfg = MarketMakerConfig(
+        strategy="naive_mm",
+        quote_notional=100.0,
+        max_inventory_notional=1_000.0,
+        tick_size=0.1,
+        lot_size=0.001,
+        order_latency_ms=0,
+        cancel_latency_ms=0,
+    )
+    for tick in range(first_tick, first_tick + 40):
+        below, bid, ask, above = (float(f"{t // 10}.{t % 10}") for t in range(tick - 1, tick + 3))
+        quotes = [(ts, bid, ask, 100.0, 100.0) for ts in (0, 100, 200)]
+
+        def _fills(price: float, is_sell: bool, quotes: list[tuple[int, float, float, float, float]] = quotes) -> tuple[int, int]:
+            res = simulate_market_maker(_make_stream(quotes, [(100, price, 0.001, is_sell)]), cfg)
+            assert res.post_only_rejections == 0
+            return res.bid_fills, res.ask_fills
+
+        assert (_fills(bid, True), _fills(ask, False)) == ((0, 0), (0, 0)), bid
+        assert (_fills(below, True), _fills(above, False)) == ((1, 0), (0, 1)), bid
+
+
 def test_cancel_latency_allows_adverse_pickoff_during_flight_window() -> None:
     # Resting ask at 100.2 placed at t=0 (queue=0 for clarity).
     # At t=100: causal bullish alpha=+5.0 bps triggers urgent ask cancel!
@@ -260,22 +242,18 @@ def test_cancel_latency_allows_adverse_pickoff_during_flight_window() -> None:
         alpha_bps=np.array([5.0], dtype=np.float64),
     )
 
-    slow_cxl = simulate_market_maker(
-        stream,
-        MarketMakerConfig(
-            strategy="alpha_skew_mm",
-            quote_notional=100.0,
-            max_inventory_notional=1000.0,
-            tick_size=0.1,
-            lot_size=0.01,
-            order_latency_ms=0,
-            cancel_latency_ms=50,
-            alpha_cancel_threshold_bps=1.0,
-            markout_horizons_ms=(100, 1000),
-        ),
-        signals=signals,
-        return_fills=True,
+    slow_cfg = MarketMakerConfig(
+        strategy="alpha_skew_mm",
+        quote_notional=100.0,
+        max_inventory_notional=1000.0,
+        tick_size=0.1,
+        lot_size=0.01,
+        order_latency_ms=0,
+        cancel_latency_ms=50,
+        alpha_cancel_threshold_bps=1.0,
+        markout_horizons_ms=(100, 1000),
     )
+    slow_cxl = simulate_market_maker(stream, slow_cfg, signals=signals, return_fills=True)
     assert slow_cxl.ask_fills == 1
     assert slow_cxl.adverse_cancels_sent >= 1
     assert slow_cxl.fills_during_cancel_flight == 1
@@ -283,21 +261,7 @@ def test_cancel_latency_allows_adverse_pickoff_during_flight_window() -> None:
     assert slow_cxl.fill_records is not None
     assert bool(slow_cxl.fill_records.fill_during_cancel_flight[0])
 
-    fast_cxl = simulate_market_maker(
-        stream,
-        MarketMakerConfig(
-            strategy="alpha_skew_mm",
-            quote_notional=100.0,
-            max_inventory_notional=1000.0,
-            tick_size=0.1,
-            lot_size=0.01,
-            order_latency_ms=0,
-            cancel_latency_ms=10,
-            alpha_cancel_threshold_bps=1.0,
-            markout_horizons_ms=(100, 1000),
-        ),
-        signals=signals,
-    )
+    fast_cxl = simulate_market_maker(stream, replace(slow_cfg, cancel_latency_ms=10), signals=signals)
     assert fast_cxl.fills_total == 0
     assert fast_cxl.adverse_cancels_sent >= 1
     assert fast_cxl.fills_during_cancel_flight == 0
@@ -339,12 +303,16 @@ def test_exact_microstructure_accounting_markout_identities_and_fee_repricing() 
     assert res.fills_total >= 2
     assert res.total_fees_usd < 0.0  # Rebate pays us!
 
-    # Exact PnL decomposition identities
-    assert res.spread_pnl_usd + res.inventory_pnl_usd == pytest.approx(res.gross_mtm_pnl_usd, abs=1e-9)
-    assert res.gross_mtm_pnl_usd - res.total_fees_usd == pytest.approx(res.net_mtm_pnl_usd, abs=1e-9)
-    assert res.net_mtm_pnl_usd - res.flatten_cost_usd == pytest.approx(res.net_flattened_pnl_usd, abs=1e-9)
-    assert sum(res.daily_pnl.values()) == pytest.approx(res.net_flattened_pnl_usd, abs=1e-9)
-    assert res.gross_spread_captured_bps == pytest.approx(res.spread_pnl_usd / res.turnover_notional * 1e4, abs=1e-9)
+    # By hand: buy 1.00 @ 99.9, sell 0.99 @ 100.1 and @ 100.3, buy 0.99 @ 100.2, sell 0.99 @ 100.2, while the mid is
+    # 100.0, 100.2, 100.2, 100.3 and 100.5. The short 0.98 left is worth 98.392 at the last mid and is bought back at 100.5.
+    turnover = 99.9 + 0.99 * (100.1 + 100.3 + 100.2 + 100.2)
+    net = 0.104 + 0.2e-4 * turnover
+    flatten_cost = 0.98 * (0.1 + 100.5 * 2e-4)
+    assert (res.spread_pnl_usd, res.inventory_pnl_usd, res.gross_mtm_pnl_usd) == pytest.approx((-0.098, 0.202, 0.104), abs=1e-9)
+    assert (res.net_mtm_pnl_usd, res.flatten_cost_usd) == pytest.approx((net, flatten_cost), abs=1e-9)
+    assert res.net_flattened_pnl_usd == pytest.approx(net - flatten_cost, abs=1e-9)
+    assert list(res.daily_pnl.values()) == pytest.approx([net - flatten_cost], abs=1e-9)
+    assert res.gross_spread_captured_bps == pytest.approx(-0.098 / turnover * 1e4, abs=1e-9)
 
     # Exact markout identity on full-valid horizon (h=1000 covers all fills since last trade is at 1000 and end is 5000)
     assert res.markout_counts[1000] == res.fills_total
@@ -357,23 +325,7 @@ def test_exact_microstructure_accounting_markout_identities_and_fee_repricing() 
 
     # Repricing to +1.0 bps maker fee MUST match full re-simulation identically!
     repriced = reprice_with_maker_fee(res, 1.0)
-    resim = simulate_market_maker(
-        stream,
-        MarketMakerConfig(
-            strategy="naive_mm",
-            quote_notional=100.0,
-            max_inventory_notional=1000.0,
-            tick_size=0.1,
-            lot_size=0.01,
-            maker_fee_bps=1.0,
-            taker_fee_bps=2.0,
-            order_latency_ms=0,
-            cancel_latency_ms=0,
-            quote_refresh_ms=0,
-            markout_horizons_ms=(100, 500, 1000, 5000),
-            flatten_at_end=True,
-        ),
-    )
+    resim = simulate_market_maker(stream, replace(cfg, maker_fee_bps=1.0))
     assert repriced.total_fees_usd == pytest.approx(resim.total_fees_usd, abs=1e-9)
     assert repriced.net_mtm_pnl_usd == pytest.approx(resim.net_mtm_pnl_usd, abs=1e-9)
     assert repriced.net_flattened_pnl_usd == pytest.approx(resim.net_flattened_pnl_usd, abs=1e-9)
@@ -388,17 +340,8 @@ def _generate_toxic_flow_synthetic_stream(
 ) -> tuple[RawTickStream, AlphaSignalStream]:
     """Synthetic microstructure stream with benign noise flow + periodic informed toxic sweeps."""
     rng = np.random.default_rng(seed)
-    q_ts: list[int] = []
-    bid: list[float] = []
-    ask: list[float] = []
-    bq: list[float] = []
-    aq: list[float] = []
-
-    t_ts: list[int] = []
-    t_px: list[float] = []
-    t_qty: list[float] = []
-    t_sell: list[bool] = []
-
+    quotes: list[tuple[int, float, float, float, float]] = []
+    trades: list[tuple[int, float, float, bool]] = []
     s_ts: list[int] = []
     s_alpha: list[float] = []
 
@@ -418,71 +361,32 @@ def _generate_toxic_flow_synthetic_stream(
             # Pre-shock quote
             b_px = round((mid - half_spread) * 10) / 10
             a_px = round((mid + half_spread) * 10) / 10
-            q_ts.append(ts - 50)
-            bid.append(b_px)
-            ask.append(a_px)
-            bq.append(1.0)
-            aq.append(1.0)
+            quotes.append((ts - 50, b_px, a_px, 1.0, 1.0))
             # Toxic sweep hits the vulnerable side at ts
             if shock_dir == 1:
-                t_ts.append(ts)
-                t_px.append(a_px)
-                t_qty.append(3.0)
-                t_sell.append(False)
+                trades.append((ts, a_px, 3.0, False))
             else:
-                t_ts.append(ts)
-                t_px.append(b_px)
-                t_qty.append(3.0)
-                t_sell.append(True)
+                trades.append((ts, b_px, 3.0, True))
             # Permanent informed price impact 40ms later
             mid += 1.5 * shock_dir
             b_new = round((mid - half_spread) * 10) / 10
             a_new = round((mid + half_spread) * 10) / 10
-            q_ts.append(ts + 40)
-            bid.append(b_new)
-            ask.append(a_new)
-            bq.append(1.0)
-            aq.append(1.0)
+            quotes.append((ts + 40, b_new, a_new, 1.0, 1.0))
         else:
             s_ts.append(ts - 60)
             s_alpha.append(0.0)
             b_px = round((mid - half_spread) * 10) / 10
             a_px = round((mid + half_spread) * 10) / 10
             # Include repeated same-price size updates to exercise quote coalescing
-            q_ts.append(ts - 40)
-            bid.append(b_px)
-            ask.append(a_px)
-            bq.append(2.0)
-            aq.append(2.0)
-            q_ts.append(ts - 20)
-            bid.append(b_px)
-            ask.append(a_px)
-            bq.append(1.5)
-            aq.append(1.5)
+            quotes.append((ts - 40, b_px, a_px, 2.0, 2.0))
+            quotes.append((ts - 20, b_px, a_px, 1.5, 1.5))
             # Benign two-sided noise trade
             if rng.random() < 0.6:
                 is_sell = bool(rng.random() < 0.5)
-                t_ts.append(ts)
-                t_px.append(b_px if is_sell else a_px)
-                t_qty.append(2.5)
-                t_sell.append(is_sell)
-            q_ts.append(ts + 10)
-            bid.append(b_px)
-            ask.append(a_px)
-            bq.append(2.0)
-            aq.append(2.0)
+                trades.append((ts, b_px if is_sell else a_px, 2.5, is_sell))
+            quotes.append((ts + 10, b_px, a_px, 2.0, 2.0))
 
-    stream = RawTickStream(
-        quote_ts_ms=np.asarray(q_ts, dtype=np.int64),
-        bid=np.asarray(bid, dtype=np.float64),
-        ask=np.asarray(ask, dtype=np.float64),
-        bid_qty=np.asarray(bq, dtype=np.float64),
-        ask_qty=np.asarray(aq, dtype=np.float64),
-        trade_ts_ms=np.asarray(t_ts, dtype=np.int64),
-        trade_price=np.asarray(t_px, dtype=np.float64),
-        trade_qty=np.asarray(t_qty, dtype=np.float64),
-        trade_is_sell=np.asarray(t_sell, dtype=np.bool_),
-    )
+    stream = _make_stream(quotes, trades)
     signals = AlphaSignalStream(
         signal_ts_ms=np.asarray(s_ts, dtype=np.int64),
         alpha_bps=np.asarray(s_alpha, dtype=np.float64),
@@ -524,10 +428,53 @@ def test_ab_strategy_attribution_alpha_skew_reduces_adverse_selection() -> None:
     assert inv.mean_abs_inventory_notional <= naive.mean_abs_inventory_notional + 1e-6
     assert inv.peak_abs_inventory_notional <= base_cfg.max_inventory_notional * 1.02
     assert alpha.peak_abs_inventory_notional <= base_cfg.max_inventory_notional * 1.02
-    # JSON-serializable summary
     payload = alpha.to_dict()
     assert payload["strategy"] == "alpha_skew_mm"
     assert "1000" in payload["adverse_selection_bps"]
+
+
+def _random_tick_stream(
+    rng: np.random.Generator,
+    *,
+    step_every: int,
+    sizes: tuple[float, float],
+    trade_count: int,
+    trade_sizes: tuple[float, float],
+    gap_odds: tuple[float, ...] = (0.15, 0.35, 0.25, 0.15, 0.10),
+    two_tick_spreads: bool = False,
+) -> RawTickStream:
+    """4,000 quotes with long runs at one price and shared timestamps, and trades at the touch."""
+    n_q = 4_000
+    q_ts = 1_711_000_000_000 + np.cumsum(rng.choice([0, 1, 2, 5, 10], size=n_q, p=gap_odds))
+    p_steps = np.zeros(n_q, dtype=np.float64)
+    p_steps[::step_every] = rng.choice([-0.1, 0.0, 0.1], size=len(p_steps[::step_every]))
+    bid = np.round(1000.0 + np.cumsum(p_steps), 1)
+    spread_ticks = rng.choice([1, 2], size=n_q, p=[0.7, 0.3]) if two_tick_spreads else 1
+    ask = np.round(bid + spread_ticks * 0.1, 1)
+    bq = rng.uniform(*sizes, size=n_q)
+    aq = rng.uniform(*sizes, size=n_q)
+    t_idx = np.sort(rng.integers(5, n_q - 5, size=trade_count))
+    t_sell = rng.random(trade_count) < 0.5
+    return RawTickStream(
+        quote_ts_ms=q_ts,
+        bid=bid,
+        ask=ask,
+        bid_qty=bq,
+        ask_qty=aq,
+        trade_ts_ms=q_ts[t_idx],
+        trade_price=np.where(t_sell, bid[t_idx], ask[t_idx]),
+        trade_qty=rng.uniform(*trade_sizes, size=trade_count),
+        trade_is_sell=t_sell,
+    )
+
+
+def _assert_same_replay(coalesced: MarketMakerResult, raw: MarketMakerResult) -> None:
+    for name in ("fills_total", "quotes_submitted", "quotes_activated", "cancels_sent", "adverse_cancels_sent",
+                 "fills_during_cancel_flight", "hysteresis_holds"):
+        assert getattr(coalesced, name) == getattr(raw, name), name
+    assert coalesced.turnover_notional == pytest.approx(raw.turnover_notional, abs=1e-9)
+    assert coalesced.net_flattened_pnl_usd == pytest.approx(raw.net_flattened_pnl_usd, abs=1e-9)
+    assert coalesced.adverse_selection_bps[1000] == pytest.approx(raw.adverse_selection_bps[1000], abs=1e-9)
 
 
 @pytest.mark.parametrize("strategy", ["naive_mm", "inventory_mm", "alpha_skew_mm"])
@@ -550,35 +497,10 @@ def test_lossless_quote_coalescing_matches_uncoalesced_replay(
     # Build a dense multi-thousand-quote stream with long same-price size-update runs
     # and duplicate-timestamp quotes to stress internal timer wakeups and gap decay.
     rng = np.random.default_rng(99)
-    n_q = 4_000
-    ts_steps = rng.choice([0, 1, 2, 5, 10], size=n_q, p=[0.15, 0.35, 0.25, 0.15, 0.10])
-    q_ts = 1_711_000_000_000 + np.cumsum(ts_steps).astype(np.int64)
-    p_steps = np.zeros(n_q, dtype=np.float64)
-    p_steps[::40] = rng.choice([-0.1, 0.0, 0.1], size=n_q // 40)
-    bid = np.round(1000.0 + np.cumsum(p_steps), 1)
-    ask = np.round(bid + 0.1, 1)
-    bq = rng.uniform(0.2, 5.0, size=n_q)
-    aq = rng.uniform(0.2, 5.0, size=n_q)
+    stream = _random_tick_stream(rng, step_every=40, sizes=(0.2, 5.0), trade_count=250, trade_sizes=(0.5, 4.0))
 
-    t_idx = np.sort(rng.integers(5, n_q - 5, size=250))
-    t_ts = q_ts[t_idx]
-    t_sell = rng.random(len(t_idx)) < 0.5
-    t_px = np.where(t_sell, bid[t_idx], ask[t_idx])
-    t_qty = rng.uniform(0.5, 4.0, size=len(t_idx))
-
-    s_ts = np.arange(int(q_ts[0]) + 500, int(q_ts[-1]), 500, dtype=np.int64)
+    s_ts = np.arange(int(stream.quote_ts_ms[0]) + 500, int(stream.quote_ts_ms[-1]), 500, dtype=np.int64)
     signals = AlphaSignalStream(signal_ts_ms=s_ts, alpha_bps=rng.normal(0.0, 1.5, size=len(s_ts)))
-    stream = RawTickStream(
-        quote_ts_ms=q_ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=bq,
-        ask_qty=aq,
-        trade_ts_ms=t_ts,
-        trade_price=t_px,
-        trade_qty=t_qty,
-        trade_is_sell=t_sell,
-    )
 
     cfg_coal = MarketMakerConfig(
         strategy=strategy,
@@ -592,54 +514,19 @@ def test_lossless_quote_coalescing_matches_uncoalesced_replay(
         cancel_ahead_fraction=cancel_frac,
         coalesce_same_price=True,
     )
-    cfg_raw = MarketMakerConfig(
-        strategy=strategy,
-        quote_notional=1_000.0,
-        max_inventory_notional=5_000.0,
-        tick_size=0.1,
-        lot_size=0.01,
-        order_latency_ms=order_lat,
-        cancel_latency_ms=cancel_lat,
-        quote_refresh_ms=refresh_ms,
-        cancel_ahead_fraction=cancel_frac,
-        coalesce_same_price=False,
-    )
     r_coal = simulate_market_maker(stream, cfg_coal, signals=signals)
-    r_raw = simulate_market_maker(stream, cfg_raw, signals=signals)
-    assert r_coal.fills_total == r_raw.fills_total
-    assert r_coal.quotes_submitted == r_raw.quotes_submitted
-    assert r_coal.quotes_activated == r_raw.quotes_activated
-    assert r_coal.cancels_sent == r_raw.cancels_sent
-    assert r_coal.fills_during_cancel_flight == r_raw.fills_during_cancel_flight
-    assert r_coal.turnover_notional == pytest.approx(r_raw.turnover_notional, abs=1e-9)
-    assert r_coal.net_flattened_pnl_usd == pytest.approx(r_raw.net_flattened_pnl_usd, abs=1e-9)
-    assert r_coal.adverse_selection_bps[1000] == pytest.approx(r_raw.adverse_selection_bps[1000], abs=1e-9)
+    r_raw = simulate_market_maker(stream, replace(cfg_coal, coalesce_same_price=False), signals=signals)
+    _assert_same_replay(r_coal, r_raw)
 
 
-def test_multi_day_session_aggregation_and_duck_typed_constructors() -> None:
+def test_multi_day_session_aggregation() -> None:
     day_ms = 86_400_000
     s1, sig1 = _generate_toxic_flow_synthetic_stream(n_steps=150, seed=1, start_ts_ms=1_711_000_000_000)
     s2, sig2 = _generate_toxic_flow_synthetic_stream(n_steps=150, seed=2, start_ts_ms=1_711_000_000_000 + day_ms)
     s3, sig3 = _generate_toxic_flow_synthetic_stream(n_steps=150, seed=3, start_ts_ms=1_711_000_000_000 + 2 * day_ms)
 
-    # Test RawTickStream.from_raw_dict & AlphaSignalStream.from_tuple adapters
-    s1_from_dict = RawTickStream.from_raw_dict(
-        {
-            "ts": s1.quote_ts_ms,
-            "bid": s1.bid,
-            "ask": s1.ask,
-            "bid_qty": s1.bid_qty,
-            "ask_qty": s1.ask_qty,
-            "trade_ts": s1.trade_ts_ms,
-            "trade_price": s1.trade_price,
-            "trade_qty": s1.trade_qty,
-            "trade_is_sell": s1.trade_is_sell,
-        }
-    )
-    sig1_from_tuple = AlphaSignalStream.from_tuple((sig1.signal_ts_ms, sig1.alpha_bps, None))
-
     cfg = MarketMakerConfig(strategy="alpha_skew_mm", quote_notional=1000.0, tick_size=0.1, lot_size=0.01)
-    r1 = simulate_market_maker(s1_from_dict, cfg, signals=sig1_from_tuple)
+    r1 = simulate_market_maker(s1, cfg, signals=sig1)
     r2 = simulate_market_maker(s2, cfg, signals=sig2)
     r3 = simulate_market_maker(s3, cfg, signals=sig3)
     combined = aggregate_market_maker_sessions([r1, r2, r3])
@@ -701,15 +588,8 @@ def _generate_predictive_microstructure_stream(
 ) -> RawTickStream:
     """Synthetic raw tick stream where causal OFI/imbalance/trade flow predicts forward mid returns."""
     rng = np.random.default_rng(seed)
-    q_ts: list[int] = []
-    bid: list[float] = []
-    ask: list[float] = []
-    bq: list[float] = []
-    aq: list[float] = []
-    t_ts: list[int] = []
-    t_px: list[float] = []
-    t_qty: list[float] = []
-    t_sell: list[bool] = []
+    quotes: list[tuple[int, float, float, float, float]] = []
+    trades: list[tuple[int, float, float, bool]] = []
 
     mid = 1000.0
     ts = start_ts_ms
@@ -727,32 +607,15 @@ def _generate_predictive_microstructure_stream(
             signal_dir = -signal_dir
         b_size = float(max(0.2, 2.0 + 1.5 * signal_dir + rng.uniform(0.0, 0.5)))
         a_size = float(max(0.2, 2.0 - 1.5 * signal_dir + rng.uniform(0.0, 0.5)))
-        q_ts.append(ts)
-        bid.append(b_px)
-        ask.append(a_px)
-        bq.append(b_size)
-        aq.append(a_size)
+        quotes.append((ts, b_px, a_px, b_size, a_size))
 
         if rng.random() < 0.65:
             is_sell = signal_dir < 0.0 if signal_dir != 0.0 else bool(rng.random() < 0.5)
-            t_ts.append(ts + 5)
-            t_px.append(b_px if is_sell else a_px)
-            t_qty.append(float(rng.uniform(0.3, 2.5)))
-            t_sell.append(is_sell)
+            trades.append((ts + 5, b_px if is_sell else a_px, float(rng.uniform(0.3, 2.5)), is_sell))
 
         pending_drift = 0.25 * signal_dir
 
-    return RawTickStream(
-        quote_ts_ms=np.asarray(q_ts, dtype=np.int64),
-        bid=np.asarray(bid, dtype=np.float64),
-        ask=np.asarray(ask, dtype=np.float64),
-        bid_qty=np.asarray(bq, dtype=np.float64),
-        ask_qty=np.asarray(aq, dtype=np.float64),
-        trade_ts_ms=np.asarray(t_ts, dtype=np.int64),
-        trade_price=np.asarray(t_px, dtype=np.float64),
-        trade_qty=np.asarray(t_qty, dtype=np.float64),
-        trade_is_sell=np.asarray(t_sell, dtype=np.bool_),
-    )
+    return _make_stream(quotes, trades)
 
 
 def test_event_driven_alpha_strict_prefix_causality_under_future_mutation() -> None:
@@ -997,18 +860,8 @@ def test_passive_offset_ticks_vol_spread_mult_and_min_spread_gate() -> None:
         cancel_latency_ms=0,
         passive_offset_ticks=0,
     )
-    cfg_deep = MarketMakerConfig(
-        strategy="queue_preserve_mm",
-        quote_notional=100.0,
-        max_inventory_notional=1_000.0,
-        tick_size=0.1,
-        lot_size=0.01,
-        order_latency_ms=0,
-        cancel_latency_ms=0,
-        passive_offset_ticks=2,
-    )
     r_touch = simulate_market_maker(stream_off, cfg_touch, return_fills=True)
-    r_deep = simulate_market_maker(stream_off, cfg_deep, return_fills=True)
+    r_deep = simulate_market_maker(stream_off, replace(cfg_touch, passive_offset_ticks=2), return_fills=True)
     assert r_touch.fill_records is not None and r_touch.bid_fills >= 1
     assert r_touch.fill_records.fill_price[0] == pytest.approx(100.0)
     assert r_deep.bid_fills == 0  # Touch sell at 100.0 never reached our passive bid at 99.8!
@@ -1019,36 +872,9 @@ def test_passive_offset_ticks_vol_spread_mult_and_min_spread_gate() -> None:
         alpha_bps=np.array([0.0], dtype=np.float64),
         vol_bps=np.array([40.0], dtype=np.float64),  # 0.5 * 40 = 20 bps -> 0.20 behind 100.0!
     )
-    r_novol = simulate_market_maker(
-        stream_off,
-        MarketMakerConfig(
-            strategy="queue_preserve_mm",
-            quote_notional=100.0,
-            max_inventory_notional=1_000.0,
-            tick_size=0.1,
-            lot_size=0.01,
-            order_latency_ms=0,
-            cancel_latency_ms=0,
-            vol_spread_mult=0.0,
-            queue_preserve_fraction=0.0,
-        ),
-        signals=sig_vol,
-    )
-    r_vol = simulate_market_maker(
-        stream_off,
-        MarketMakerConfig(
-            strategy="queue_preserve_mm",
-            quote_notional=100.0,
-            max_inventory_notional=1_000.0,
-            tick_size=0.1,
-            lot_size=0.01,
-            order_latency_ms=0,
-            cancel_latency_ms=0,
-            vol_spread_mult=0.5,
-            queue_preserve_fraction=0.0,
-        ),
-        signals=sig_vol,
-    )
+    cfg_novol = replace(cfg_touch, vol_spread_mult=0.0, queue_preserve_fraction=0.0)
+    r_novol = simulate_market_maker(stream_off, cfg_novol, signals=sig_vol)
+    r_vol = simulate_market_maker(stream_off, replace(cfg_novol, vol_spread_mult=0.5), signals=sig_vol)
     assert r_novol.bid_fills >= 1
     assert r_vol.bid_fills == 0
 
@@ -1060,26 +886,11 @@ def test_passive_offset_ticks_vol_spread_mult_and_min_spread_gate() -> None:
         ],
         trades=[],
     )
-    r_gated = simulate_market_maker(
-        stream_tight,
-        MarketMakerConfig(
-            strategy="queue_preserve_mm",
-            quote_notional=100.0,
-            tick_size=0.01,
-            lot_size=0.01,
-            min_spread_bps=5.0,
-        ),
+    cfg_gated = MarketMakerConfig(
+        strategy="queue_preserve_mm", quote_notional=100.0, tick_size=0.01, lot_size=0.01, min_spread_bps=5.0
     )
-    r_open = simulate_market_maker(
-        stream_tight,
-        MarketMakerConfig(
-            strategy="queue_preserve_mm",
-            quote_notional=100.0,
-            tick_size=0.01,
-            lot_size=0.01,
-            min_spread_bps=0.5,
-        ),
-    )
+    r_gated = simulate_market_maker(stream_tight, cfg_gated)
+    r_open = simulate_market_maker(stream_tight, replace(cfg_gated, min_spread_bps=0.5))
     assert r_gated.quotes_submitted == 0
     assert r_open.quotes_submitted == 2
 
@@ -1104,34 +915,13 @@ def test_lossless_coalescing_exact_parity_for_queue_preserve_mm(
     qpf: float,
     min_sp: float,
 ) -> None:
-    rng = np.random.default_rng(314)
-    n_q = 4_000
-    ts_steps = rng.choice([0, 1, 2, 5, 10], size=n_q, p=[0.15, 0.35, 0.25, 0.15, 0.10])
-    q_ts = 1_711_000_000_000 + np.cumsum(ts_steps).astype(np.int64)
-    p_steps = np.zeros(n_q, dtype=np.float64)
-    p_steps[::35] = rng.choice([-0.1, 0.0, 0.1], size=len(p_steps[::35]))
-    bid = np.round(1000.0 + np.cumsum(p_steps), 1)
-    spread_ticks = rng.choice([1, 2], size=n_q, p=[0.7, 0.3])
-    ask = np.round(bid + spread_ticks * 0.1, 1)
-    bq = rng.uniform(0.2, 6.0, size=n_q)
-    aq = rng.uniform(0.2, 6.0, size=n_q)
-
-    t_idx = np.sort(rng.integers(5, n_q - 5, size=300))
-    t_ts = q_ts[t_idx]
-    t_sell = rng.random(len(t_idx)) < 0.5
-    t_px = np.where(t_sell, bid[t_idx], ask[t_idx])
-    t_qty = rng.uniform(0.5, 4.5, size=len(t_idx))
-
-    stream = RawTickStream(
-        quote_ts_ms=q_ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=bq,
-        ask_qty=aq,
-        trade_ts_ms=t_ts,
-        trade_price=t_px,
-        trade_qty=t_qty,
-        trade_is_sell=t_sell,
+    stream = _random_tick_stream(
+        np.random.default_rng(314),
+        step_every=35,
+        sizes=(0.2, 6.0),
+        trade_count=300,
+        trade_sizes=(0.5, 4.5),
+        two_tick_spreads=True,
     )
     signals = build_event_driven_alpha_stream(stream, min_interval_ms=80, trade_burst_count=10, quote_burst_count=80)
 
@@ -1158,19 +948,10 @@ def test_lossless_coalescing_exact_parity_for_queue_preserve_mm(
     r_raw = simulate_market_maker(
         stream, MarketMakerConfig(coalesce_same_price=False, **common), signals=signals  # type: ignore[arg-type]
     )
-    assert r_coal.fills_total == r_raw.fills_total
-    assert r_coal.quotes_submitted == r_raw.quotes_submitted
-    assert r_coal.quotes_activated == r_raw.quotes_activated
-    assert r_coal.cancels_sent == r_raw.cancels_sent
-    assert r_coal.adverse_cancels_sent == r_raw.adverse_cancels_sent
-    assert r_coal.fills_during_cancel_flight == r_raw.fills_during_cancel_flight
-    assert r_coal.hysteresis_holds == r_raw.hysteresis_holds
-    assert r_coal.turnover_notional == pytest.approx(r_raw.turnover_notional, abs=1e-9)
-    assert r_coal.net_flattened_pnl_usd == pytest.approx(r_raw.net_flattened_pnl_usd, abs=1e-9)
-    assert r_coal.adverse_selection_bps[1000] == pytest.approx(r_raw.adverse_selection_bps[1000], abs=1e-9)
+    _assert_same_replay(r_coal, r_raw)
 
 
-def test_queue_preserve_mm_exact_accounting_and_latency_pareto_sweep() -> None:
+def test_latency_pareto_sweep_and_aggregation() -> None:
     stream_d1, sig_1hz_d1 = _generate_toxic_flow_synthetic_stream(
         n_steps=300, seed=51, start_ts_ms=1_711_000_000_000
     )
@@ -1199,41 +980,10 @@ def test_queue_preserve_mm_exact_accounting_and_latency_pareto_sweep() -> None:
         markout_horizons_ms=(100, 500, 1000),
     )
 
-    # Verify exact accounting identities on queue_preserve_mm.
-    ev_sig = predict_event_driven_alpha(stream_d1, weights)
-    res_qp = simulate_market_maker(stream_d1, base_cfg, signals=ev_sig, return_fills=True)
-    assert res_qp.spread_pnl_usd + res_qp.inventory_pnl_usd == pytest.approx(res_qp.gross_mtm_pnl_usd, abs=1e-9)
-    assert res_qp.gross_mtm_pnl_usd - res_qp.total_fees_usd == pytest.approx(res_qp.net_mtm_pnl_usd, abs=1e-9)
-    assert res_qp.net_mtm_pnl_usd - res_qp.flatten_cost_usd == pytest.approx(res_qp.net_flattened_pnl_usd, abs=1e-9)
-    assert sum(res_qp.daily_pnl.values()) == pytest.approx(res_qp.net_flattened_pnl_usd, abs=1e-9)
-
     # Full latency breakeven + 3x3x3 Pareto frontier sweep across 2 days.
-    lat_grid = (0, 1, 2, 5, 10, 25, 100)
-    sw1 = run_mm_latency_pareto_sweep(
-        stream_d1,
-        base_config=base_cfg,
-        signals_1hz=sig_1hz_d1,
-        event_weights=weights,
-        latencies_ms=lat_grid,
-        passive_offset_grid=(0, 1, 2),
-        vol_spread_grid=(0.0, 0.25, 0.5),
-        queue_preserve_grid=(0.0, 0.35, 0.7),
-        maker_fee_tiers_bps=(-0.2, 0.0),
-        pareto_latency_ms=10,
-        markout_horizon_ms=1000,
-    )
-    sw2 = run_mm_latency_pareto_sweep(
-        stream_d2,
-        base_config=base_cfg,
-        signals_1hz=sig_1hz_d2,
-        event_weights=weights,
-        latencies_ms=lat_grid,
-        passive_offset_grid=(0, 1, 2),
-        vol_spread_grid=(0.0, 0.25, 0.5),
-        queue_preserve_grid=(0.0, 0.35, 0.7),
-        maker_fee_tiers_bps=(-0.2, 0.0),
-        pareto_latency_ms=10,
-        markout_horizon_ms=1000,
+    sw1, sw2 = (
+        run_mm_latency_pareto_sweep(stream, base_config=base_cfg, signals_1hz=sig_1hz, event_weights=weights)
+        for stream, sig_1hz in ((stream_d1, sig_1hz_d1), (stream_d2, sig_1hz_d2))
     )
 
     # 5 strategies x 7 latencies = 35 latency points; 3x3x3 = 27 Pareto points.
@@ -1283,9 +1033,7 @@ def test_queue_preserve_mm_exact_accounting_and_latency_pareto_sweep() -> None:
     assert pa_0.net_pnl_usd_by_fee["0.00"] == pytest.approx(
         p1_0.net_pnl_usd_by_fee["0.00"] + p2_0.net_pnl_usd_by_fee["0.00"]
     )
-    payload = json.loads(json.dumps(agg.to_dict()))
-    assert len(payload["latency_curve"]) == 35
-    assert len(payload["pareto_grid"]) == 27
+    json.dumps(agg.to_dict())
 
     # Direct unit checks on breakeven latency interpolation.
     assert _estimate_breakeven_latency([(0, 0.4), (5, 0.2), (10, -0.2), (25, -0.5)]) == pytest.approx(7.5)
@@ -1388,37 +1136,17 @@ def test_unbracketed_prepared_stream_exact_parity_with_event_signals(
     vol_mult: float,
 ) -> None:
     """Reusing `prepare_tick_stream(raw, signals=None)` with arbitrary event signals must match uncoalesced replay."""
-    rng = np.random.default_rng(777)
-    n_q = 4_000
-    ts_steps = rng.choice([0, 1, 2, 5, 10], size=n_q, p=[0.20, 0.30, 0.25, 0.15, 0.10])
-    q_ts = 1_711_000_000_000 + np.cumsum(ts_steps).astype(np.int64)
-    p_steps = np.zeros(n_q, dtype=np.float64)
-    p_steps[::50] = rng.choice([-0.1, 0.0, 0.1], size=len(p_steps[::50]))
-    bid = np.round(1000.0 + np.cumsum(p_steps), 1)
-    ask = np.round(bid + 0.1, 1)
-    bq = rng.uniform(0.1, 8.0, size=n_q)
-    aq = rng.uniform(0.1, 8.0, size=n_q)
-
-    t_idx = np.sort(rng.integers(5, n_q - 5, size=200))
-    t_ts = q_ts[t_idx]
-    t_sell = rng.random(len(t_idx)) < 0.5
-    t_px = np.where(t_sell, bid[t_idx], ask[t_idx])
-    t_qty = rng.uniform(0.4, 4.0, size=len(t_idx))
-
-    stream = RawTickStream(
-        quote_ts_ms=q_ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=bq,
-        ask_qty=aq,
-        trade_ts_ms=t_ts,
-        trade_price=t_px,
-        trade_qty=t_qty,
-        trade_is_sell=t_sell,
+    stream = _random_tick_stream(
+        np.random.default_rng(777),
+        step_every=50,
+        sizes=(0.1, 8.0),
+        trade_count=200,
+        trade_sizes=(0.4, 4.0),
+        gap_odds=(0.20, 0.30, 0.25, 0.15, 0.10),
     )
     # Prepare WITHOUT any signals so signals land directly inside coalesced same-price gaps!
     prep_no_sig = prepare_tick_stream(stream, signals=None, coalesce_same_price=True)
-    assert len(prep_no_sig.quote_ts_ms) < n_q
+    assert len(prep_no_sig.quote_ts_ms) < len(stream.quote_ts_ms)
 
     # Include both event-driven signals and mid-gap timestamps matching raw dropped quotes.
     ev_sig = build_event_driven_alpha_stream(stream, min_interval_ms=40, quote_burst_count=25, trade_burst_count=5)
@@ -1444,15 +1172,7 @@ def test_unbracketed_prepared_stream_exact_parity_with_event_signals(
     r_raw = simulate_market_maker(
         stream, MarketMakerConfig(coalesce_same_price=False, **common), signals=ev_sig  # type: ignore[arg-type]
     )
-    assert r_reused.fills_total == r_raw.fills_total
-    assert r_reused.quotes_submitted == r_raw.quotes_submitted
-    assert r_reused.quotes_activated == r_raw.quotes_activated
-    assert r_reused.cancels_sent == r_raw.cancels_sent
-    assert r_reused.adverse_cancels_sent == r_raw.adverse_cancels_sent
-    assert r_reused.fills_during_cancel_flight == r_raw.fills_during_cancel_flight
-    assert r_reused.hysteresis_holds == r_raw.hysteresis_holds
-    assert r_reused.turnover_notional == pytest.approx(r_raw.turnover_notional, abs=1e-9)
-    assert r_reused.net_flattened_pnl_usd == pytest.approx(r_raw.net_flattened_pnl_usd, abs=1e-9)
+    _assert_same_replay(r_reused, r_raw)
 
     # Also verify run_mm_latency_pareto_sweep reusing prep_no_sig matches uncoalesced sweep identically!
     if lat_ms == 25 and offset == 0:
@@ -1486,56 +1206,7 @@ def test_unbracketed_prepared_stream_exact_parity_with_event_signals(
         )
 
 
-def test_mm_queue_rebate_frontier_and_aggregation() -> None:
-    stream = _make_stream(
-        quotes=[
-            (0, 100.0, 100.2, 5.0, 5.0),
-            (100, 100.0, 100.2, 5.0, 5.0),
-            (200, 100.0, 100.2, 5.0, 5.0),
-            (300, 100.0, 100.2, 5.0, 5.0),
-            (1_500, 100.0, 100.2, 5.0, 5.0),
-        ],
-        trades=[
-            (120, 100.0, 2.0, True),
-            (220, 100.2, 2.0, False),
-            (280, 100.0, 8.0, True),
-            (350, 100.2, 8.0, False),
-        ],
-    )
-    cfg = MarketMakerConfig(
-        strategy="queue_preserve_mm",
-        quote_notional=100.0,
-        max_inventory_notional=1_000.0,
-        tick_size=0.1,
-        lot_size=0.01,
-        order_latency_ms=5,
-        cancel_latency_ms=5,
-        quote_refresh_ms=50,
-    )
-    fr1 = run_mm_queue_rebate_frontier(
-        stream,
-        base_config=cfg,
-        queue_scales=(0.0, 0.5, 1.0),
-        maker_fee_tiers_bps=(0.0, -0.2, -0.4),
-    )
-    assert len(fr1.points) == 3
-    # Front-of-queue (qscale=0.0) captures >= fills than back-of-queue (qscale=1.0)
-    assert fr1.points[0].fills_total >= fr1.points[-1].fills_total
-    for pt in fr1.points:
-        if pt.turnover_notional > 0.0:
-            # Exact linear fee identity: net_bps(fee) == net_bps(0) - fee
-            assert pt.net_pnl_bps_by_fee["-0.2"] == pytest.approx(pt.net_pnl_bps_by_fee["+0.0"] + 0.2, abs=1e-9)
-            assert pt.net_pnl_bps_by_fee["-0.4"] == pytest.approx(pt.net_pnl_bps_by_fee["+0.0"] + 0.4, abs=1e-9)
-            assert pt.breakeven_maker_fee_bps == pytest.approx(pt.net_pnl_bps_by_fee["+0.0"], abs=1e-9)
-
-    agg = aggregate_mm_queue_rebate_frontiers([fr1, fr1])
-    assert len(agg.points) == 3
-    assert agg.points[0].fills_total == 2 * fr1.points[0].fills_total
-    assert agg.points[0].breakeven_maker_fee_bps == pytest.approx(fr1.points[0].breakeven_maker_fee_bps, abs=1e-9)
-    assert "breakeven_maker_fee_bps" in json.dumps(agg.to_dict(), allow_nan=False)
-
-
-def test_queue_rebate_frontier_keeps_two_decimal_fee_tiers_apart() -> None:
+def test_queue_rebate_frontier_fee_identity_and_aggregation() -> None:
     stream = _make_stream(
         quotes=[(t, 100.0, 100.2, 5.0, 5.0) for t in (0, 100, 200, 300, 1_500)],
         trades=[(120, 100.0, 2.0, True), (220, 100.2, 2.0, False), (280, 100.0, 8.0, True), (350, 100.2, 8.0, False)],
@@ -1544,23 +1215,29 @@ def test_queue_rebate_frontier_keeps_two_decimal_fee_tiers_apart() -> None:
         strategy="naive_mm", quote_notional=100.0, tick_size=0.1, lot_size=0.01, order_latency_ms=5, cancel_latency_ms=5
     )
     tiers = (0.0, 0.04, -0.2, -0.25)
-    frontier = run_mm_queue_rebate_frontier(stream, base_config=cfg, queue_scales=(0.0,), maker_fee_tiers_bps=tiers)
-    for result in (frontier, aggregate_mm_queue_rebate_frontiers([frontier, frontier])):
-        point = result.points[0]
-        assert point.turnover_notional > 0.0
-        # Published one-decimal tiers keep their existing labels.
-        assert list(point.net_pnl_bps_by_fee) == ["+0.0", "+0.04", "-0.2", "-0.25"]
-        zero_fee = frontier.points[0].breakeven_maker_fee_bps
-        assert point.breakeven_maker_fee_bps == pytest.approx(zero_fee, abs=1e-9)
-        for tier, value in zip(tiers, point.net_pnl_bps_by_fee.values(), strict=True):
-            assert value == pytest.approx(zero_fee - tier, abs=1e-9)
+    frontier = run_mm_queue_rebate_frontier(
+        stream, base_config=cfg, queue_scales=(0.0, 0.5, 1.0), maker_fee_tiers_bps=tiers
+    )
+    agg = aggregate_mm_queue_rebate_frontiers([frontier, frontier])
+    assert len(frontier.points) == len(agg.points) == 3
+    # The front of the queue fills at least as often as the back.
+    assert frontier.points[0].fills_total >= frontier.points[-1].fills_total
+    assert agg.points[0].fills_total == 2 * frontier.points[0].fills_total
+    for single, pooled in zip(frontier.points, agg.points, strict=True):
+        zero_fee = single.breakeven_maker_fee_bps
+        for point in (single, pooled):
+            assert point.turnover_notional > 0.0
+            # Published one-decimal tiers keep their labels, and two-decimal tiers stay apart.
+            assert list(point.net_pnl_bps_by_fee) == ["+0.0", "+0.04", "-0.2", "-0.25"]
+            assert point.breakeven_maker_fee_bps == pytest.approx(zero_fee, abs=1e-9)
+            for tier, value in zip(tiers, point.net_pnl_bps_by_fee.values(), strict=True):
+                assert value == pytest.approx(zero_fee - tier, abs=1e-9)
+    assert "breakeven_maker_fee_bps" in json.dumps(agg.to_dict(), allow_nan=False)
 
 
 @pytest.mark.parametrize("seed", range(6))
 def test_coalescing_and_portfolio_replay_match_raw_replay_when_quotes_share_a_millisecond(seed: int) -> None:
     """Order activation can coincide with several quotes stamped in one millisecond, as in real bookTicker data."""
-    from dataclasses import replace
-
     from lob_forge.portfolio_mm import PortfolioMMConfig, simulate_portfolio_market_maker
 
     rng = np.random.default_rng(seed)

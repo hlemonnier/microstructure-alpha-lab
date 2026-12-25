@@ -16,9 +16,7 @@ from lob_forge import binance_vision
 from lob_forge.binance_vision import (
     VisionObject,
     archive_key,
-    dataset_prefix,
     download_key_with_status,
-    infer_date_from_key,
     iter_dates,
     url_for_key,
 )
@@ -53,25 +51,12 @@ def test_builds_kline_key_with_interval() -> None:
     )
 
 
-def test_dataset_prefix() -> None:
-    assert (
-        dataset_prefix(
-            market="futures/um",
-            frequency="daily",
-            dataset="trades",
-            symbol="BTCUSDT",
-        )
-        == "data/futures/um/daily/trades/BTCUSDT/"
-    )
-
-
 def test_date_helpers() -> None:
     assert list(iter_dates("2024-01-01", "2024-01-03")) == [
         "2024-01-01",
         "2024-01-02",
         "2024-01-03",
     ]
-    assert infer_date_from_key("data/x/BTCUSDT-trades-2024-01-03.zip") == "2024-01-03"
 
 
 def _zip_bytes() -> bytes:

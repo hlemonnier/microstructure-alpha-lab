@@ -1,26 +1,19 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
+import paper_trade_rebound as paper
 import pytest
+import run_rebound_study as study
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 START_MS = 1_700_000_040_000  # A whole minute.
 MINUTE_MS = 60_000
 
 
-@pytest.fixture
-def paper(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    for name in ("paper_trade_rebound", "run_rebound_study", "run_market_study"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    import paper_trade_rebound
-
-    monkeypatch.setattr(paper_trade_rebound, "COINS", ("SOLUSDT",))
-    return paper_trade_rebound
+@pytest.fixture(autouse=True)
+def one_coin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(paper, "COINS", ("SOLUSDT",))
 
 
 class FakeMarket:
@@ -54,21 +47,19 @@ class FakeMarket:
         return 0.5
 
 
-def _run(paper: ModuleType, market: FakeMarket, folder: Path, minutes: int, **options: float) -> list[dict]:
+def _run(market: FakeMarket, folder: Path, minutes: int, **options: float) -> list[dict]:
     trader = paper.PaperTrader(market, folder, market.clock, **options)
     assert paper.run(trader, market.now_ms + minutes * MINUTE_MS, sleep=market.sleep)
     return paper.read_trades(folder)
 
 
-def test_live_loop_takes_the_signals_of_the_study(paper: ModuleType, tmp_path: Path) -> None:
-    import run_rebound_study as study
-
+def test_live_loop_takes_the_signals_of_the_study(tmp_path: Path) -> None:
     assert (paper.LOOKBACK_MINUTES, paper.FALL_BPS) == (15, 300.0)
     assert (paper.HOLD_MINUTES, paper.FEE_BPS) == (study.HOLD_MINUTES, study.FEE_BPS)
     closes = 100.0 * np.exp(np.cumsum(np.random.default_rng(3).normal(0.0, 0.006, 1_500)))
     market = FakeMarket(closes)
     market.now_ms += 20 * MINUTE_MS + 500
-    trades = _run(paper, market, tmp_path, 1_400)
+    trades = _run(market, tmp_path, 1_400)
 
     times = START_MS + np.arange(closes.size) * MINUTE_MS
     bars = study.Bars(times, closes, closes, closes, np.ones(closes.size, dtype=bool))
@@ -79,12 +70,12 @@ def test_live_loop_takes_the_signals_of_the_study(paper: ModuleType, tmp_path: P
     assert {t["exit_ms"] - t["entry_ms"] for t in trades} == {15 * MINUTE_MS}
 
 
-def test_trade_pays_spread_fees_and_funding(paper: ModuleType, tmp_path: Path) -> None:
+def test_trade_pays_spread_fees_and_funding(tmp_path: Path) -> None:
     closes = np.full(80, 100.0)
     closes[30:40], closes[40:] = 96.0, 98.0
     market = FakeMarket(closes, latency_ms=700)
     market.now_ms += 20 * MINUTE_MS + 500
-    (trade,) = _run(paper, market, tmp_path, 50)
+    (trade,) = _run(market, tmp_path, 50)
     gross = (98.0 * 0.9999 / (96.0 * 1.0001) - 1.0) * 1e4
     assert trade["signal_ms"] == START_MS + 31 * MINUTE_MS
     assert trade["entry_ms"] - trade["signal_ms"] == 500 + 2 * 700
@@ -93,7 +84,7 @@ def test_trade_pays_spread_fees_and_funding(paper: ModuleType, tmp_path: Path) -
     assert paper.summarize([trade])["net_bps_per_trade"] == pytest.approx(trade["net_bps"], abs=0.01)
 
 
-def test_restart_keeps_the_open_position_and_outages_are_counted(paper: ModuleType, tmp_path: Path) -> None:
+def test_restart_keeps_the_open_position_and_outages_are_counted(tmp_path: Path) -> None:
     closes = np.full(80, 100.0)
     closes[30:] = 96.0
     market = FakeMarket(closes)
@@ -113,17 +104,17 @@ def test_restart_keeps_the_open_position_and_outages_are_counted(paper: ModuleTy
     assert sum(restarted.state["minutes_run"].values()) == 3
 
 
-def test_run_stops_in_time_and_opens_nothing_it_cannot_close(paper: ModuleType, tmp_path: Path) -> None:
+def test_run_stops_in_time_and_opens_nothing_it_cannot_close(tmp_path: Path) -> None:
     closes = 100.0 * np.exp(-0.004 * np.arange(200))
     market = FakeMarket(closes)
     market.now_ms += 20 * MINUTE_MS + 500
     end = market.now_ms + 60 * MINUTE_MS
-    trades = _run(paper, market, tmp_path, 60)
+    trades = _run(market, tmp_path, 60)
     assert trades and all(t["status"] == "closed" and t["exit_ms"] <= end for t in trades)
     assert market.now_ms <= end + MINUTE_MS
 
 
-def test_paused_run_resumes_with_its_open_position(paper: ModuleType, tmp_path: Path) -> None:
+def test_paused_run_resumes_with_its_open_position(tmp_path: Path) -> None:
     closes = np.full(80, 100.0)
     closes[30:] = 96.0
     market = FakeMarket(closes)
@@ -136,7 +127,7 @@ def test_paused_run_resumes_with_its_open_position(paper: ModuleType, tmp_path: 
     assert trade["exit_ms"] - trade["signal_ms"] == 15 * MINUTE_MS + 500
 
 
-def test_book_walk_uses_each_level_and_reports_a_thin_book(paper: ModuleType, tmp_path: Path) -> None:
+def test_book_walk_uses_each_level_and_reports_a_thin_book(tmp_path: Path) -> None:
     price, qty = paper.buy([(10.0, 1.0), (20.0, 5.0)], 30.0)
     assert (price, qty) == (15.0, 2.0)
     assert paper.sell([(9.0, 1.0), (8.0, 5.0)], 2.0) == 8.5
@@ -145,6 +136,6 @@ def test_book_walk_uses_each_level_and_reports_a_thin_book(paper: ModuleType, tm
     closes[30:] = 96.0
     market = FakeMarket(closes, depth=1.0)
     market.now_ms += 20 * MINUTE_MS + 500
-    (trade,) = _run(paper, market, tmp_path, 50)
+    (trade,) = _run(market, tmp_path, 50)
     assert trade["status"] == "not filled"
     assert paper.summarize([trade]) == {"trades": 0}

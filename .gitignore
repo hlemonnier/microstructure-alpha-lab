@@ -12,10 +12,6 @@ __pycache__/
 *.dll
 *.o
 *.a
-cpp/libl2_replay.*
-cpp/l2_replay
-cpp/l2_replay_cli
-cpp/build/
 
 # Local market data. Keep the repo lightweight and reproducible.
 data/*
@@ -25,7 +21,6 @@ artifacts/
 dist/
 build/
 *.egg-info/
-reports/figures/
 
 # Local planning / chat context.
 chat.md
@@ -38,8 +33,6 @@ chat.md
 *.swp
 .coverage
 htmlcov/
-.tox/
-.nox/
 
 # OS/editor noise.
 .DS_Store

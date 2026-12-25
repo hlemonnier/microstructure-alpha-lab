@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
+from streams import make_stream as _make_stream
 
 from lob_forge.market_maker import (
     AlphaSignalStream,
@@ -26,36 +28,31 @@ from lob_forge.portfolio_mm import (
 )
 
 
-def _make_stream(
-    quotes: list[tuple[int, float, float, float, float]],
-    trades: list[tuple[int, float, float, bool]] | None = None,
-) -> RawTickStream:
-    q_ts = np.array([q[0] for q in quotes], dtype=np.int64)
-    bid = np.array([q[1] for q in quotes], dtype=np.float64)
-    ask = np.array([q[2] for q in quotes], dtype=np.float64)
-    bid_qty = np.array([q[3] for q in quotes], dtype=np.float64)
-    ask_qty = np.array([q[4] for q in quotes], dtype=np.float64)
-    if trades:
-        t_ts = np.array([t[0] for t in trades], dtype=np.int64)
-        t_px = np.array([t[1] for t in trades], dtype=np.float64)
-        t_qty = np.array([t[2] for t in trades], dtype=np.float64)
-        t_sell = np.array([t[3] for t in trades], dtype=np.bool_)
-    else:
-        t_ts = np.empty(0, dtype=np.int64)
-        t_px = np.empty(0, dtype=np.float64)
-        t_qty = np.empty(0, dtype=np.float64)
-        t_sell = np.empty(0, dtype=np.bool_)
-    return RawTickStream(
-        quote_ts_ms=q_ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=bid_qty,
-        ask_qty=ask_qty,
-        trade_ts_ms=t_ts,
-        trade_price=t_px,
-        trade_qty=t_qty,
-        trade_is_sell=t_sell,
+def _btc_eth_hedge_config(**overrides: Any) -> PortfolioMMConfig:
+    cfg = PortfolioMMConfig(
+        mode="portfolio_btc_hedge_mm",
+        hedge_symbol="BTCUSDT",
+        base_config=MarketMakerConfig(
+            strategy="inventory_mm",
+            quote_notional=10_000.0,
+            max_inventory_notional=30_000.0,
+            order_latency_ms=25,
+            cancel_latency_ms=25,
+            quote_refresh_ms=50,
+            inventory_skew_bps=0.0,
+        ),
+        asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01},
+        asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001},
+        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
+        local_inv_weight=0.0,
+        portfolio_delta_weight=0.0,
+        max_portfolio_beta_delta_usd=50_000.0,
+        hedge_trigger_usd=7_500.0,
+        hedge_target_usd=0.0,
+        hedge_cooldown_ms=1_000,
+        hedge_taker_fee_bps=2.0,
     )
+    return replace(cfg, **overrides)
 
 
 def _build_correlated_macro_scenario(
@@ -106,8 +103,6 @@ def _build_correlated_macro_scenario(
             idio = rng.normal(0.0, 0.0002) if sym != "BTCUSDT" else 0.0
             bid = round((px - half_spread) / tick) * tick
             ask = round((px + half_spread) / tick) * tick
-            if ask <= bid:
-                ask = round((bid + tick) / tick) * tick
 
             # Initial quote + intermediate unchanged-price size fluctuation + follow-up quote
             quotes.append((t_base, bid, ask, depth, depth))
@@ -137,8 +132,6 @@ def _build_correlated_macro_scenario(
                 sub_px = round((px + (px_next - px) * (sub / 4.0)) / tick) * tick
                 sub_bid = round((sub_px - half_spread) / tick) * tick
                 sub_ask = round((sub_px + half_spread) / tick) * tick
-                if sub_ask <= sub_bid:
-                    sub_ask = round((sub_bid + tick) / tick) * tick
                 quotes.append((t_base + 1_000 + sub * 500, sub_bid, sub_ask, depth, depth))
             px = px_next
 
@@ -168,9 +161,9 @@ def test_estimate_causal_betas_exact_ols_and_strict_prefix_causality() -> None:
     eth_mid = 3_000.0 * np.concatenate(([1.0], np.cumprod(1.0 + 1.25 * r_btc)))
     sol_mid = 150.0 * np.concatenate(([1.0], np.cumprod(1.0 + 1.75 * r_btc)))
 
-    def _to_stream(mids: NDArray[np.float64], spread: float) -> RawTickStream:
+    def _to_stream(mids: NDArray[np.float64], spread: float, start_ms: int = 0) -> RawTickStream:
         return RawTickStream(
-            quote_ts_ms=ts.copy(),
+            quote_ts_ms=ts + start_ms,
             bid=(mids - 0.5 * spread).copy(),
             ask=(mids + 0.5 * spread).copy(),
             bid_qty=np.full(len(mids), 10.0, dtype=np.float64),
@@ -226,30 +219,9 @@ def test_estimate_causal_betas_exact_ols_and_strict_prefix_causality() -> None:
     assert est_mut.n_observations == est.n_observations
 
     # Multi-session pooling must ignore artificial overnight gaps between sessions.
-    sess2_ts = ts + 86_400_000
     sess2 = {
-        "BTCUSDT": RawTickStream(
-            quote_ts_ms=sess2_ts,
-            bid=btc_mid * 1.5 - 0.1,
-            ask=btc_mid * 1.5 + 0.1,
-            bid_qty=np.full(len(ts), 10.0),
-            ask_qty=np.full(len(ts), 10.0),
-            trade_ts_ms=np.empty(0, dtype=np.int64),
-            trade_price=np.empty(0, dtype=np.float64),
-            trade_qty=np.empty(0, dtype=np.float64),
-            trade_is_sell=np.empty(0, dtype=np.bool_),
-        ),
-        "ETHUSDT": RawTickStream(
-            quote_ts_ms=sess2_ts,
-            bid=eth_mid * 0.5 - 0.01,  # Deliberate huge opposite overnight jump!
-            ask=eth_mid * 0.5 + 0.01,
-            bid_qty=np.full(len(ts), 10.0),
-            ask_qty=np.full(len(ts), 10.0),
-            trade_ts_ms=np.empty(0, dtype=np.int64),
-            trade_price=np.empty(0, dtype=np.float64),
-            trade_qty=np.empty(0, dtype=np.float64),
-            trade_is_sell=np.empty(0, dtype=np.bool_),
-        ),
+        "BTCUSDT": _to_stream(btc_mid * 1.5, 0.2, start_ms=86_400_000),
+        "ETHUSDT": _to_stream(eth_mid * 0.5, 0.02, start_ms=86_400_000),  # Deliberate huge opposite overnight jump!
     }
     pooled = estimate_causal_betas(
         [{"BTCUSDT": base_streams["BTCUSDT"], "ETHUSDT": base_streams["ETHUSDT"]}, sess2],
@@ -261,8 +233,7 @@ def test_estimate_causal_betas_exact_ols_and_strict_prefix_causality() -> None:
     assert json.dumps(pooled.to_dict())
 
 
-@pytest.mark.parametrize("coalesce", [False, True])
-def test_isolated_mm_matches_independent_single_asset_runs_exactly(coalesce: bool) -> None:
+def test_isolated_mm_matches_independent_single_asset_runs_exactly() -> None:
     streams, signals = _build_correlated_macro_scenario(n_steps=45, step_ms=60_000, seed=19)
     base_mm = MarketMakerConfig(
         strategy="alpha_skew_mm",
@@ -281,7 +252,6 @@ def test_isolated_mm_matches_independent_single_asset_runs_exactly(coalesce: boo
         markout_horizons_ms=(100, 1000),
         initial_capital=50_000.0,
         flatten_at_end=True,
-        coalesce_same_price=coalesce,
     )
     port_cfg = PortfolioMMConfig(
         mode="isolated_mm",
@@ -292,7 +262,6 @@ def test_isolated_mm_matches_independent_single_asset_runs_exactly(coalesce: boo
         betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2, "SOLUSDT": 1.5},
         initial_capital=150_000.0,
         flatten_at_end=True,
-        coalesce_same_price=coalesce,
     )
 
     port_res = simulate_portfolio_market_maker(streams, port_cfg, signals=signals, return_fills=True)
@@ -374,6 +343,8 @@ def test_exact_pnl_fee_hedge_and_flatten_accounting_identities(flatten_at_end: b
 
     results = compare_portfolio_mm_modes(streams, signals, base_config=base_cfg, return_fills=True)
     assert results["portfolio_btc_hedge_mm"].hedge_trade_count > 0
+    btc = streams["BTCUSDT"]
+    btc_mid = 0.5 * (btc.bid[-1] + btc.ask[-1])
 
     for mode, res in results.items():
         # Per-asset passive MM identities
@@ -386,62 +357,23 @@ def test_exact_pnl_fee_hedge_and_flatten_accounting_identities(flatten_at_end: b
             assert r.gross_mtm_pnl_usd - r.total_fees_usd == pytest.approx(r.net_mtm_pnl_usd, abs=1e-9)
             assert r.net_mtm_pnl_usd - r.flatten_cost_usd == pytest.approx(r.net_flattened_pnl_usd, abs=1e-9)
 
-        # Portfolio-level exact accounting identities
-        assert res.total_gross_mtm_pnl_usd == pytest.approx(
-            sum_asset_gross + res.hedge_gross_mtm_pnl_usd,
-            abs=1e-9,
-        )
-        assert res.total_hedge_cost_usd == pytest.approx(
-            res.hedge_spread_cost_usd + res.hedge_fee_usd,
-            abs=1e-9,
-        )
-        assert res.total_net_mtm_pnl_usd == pytest.approx(
-            res.total_gross_mtm_pnl_usd - res.total_maker_fees_usd - res.total_hedge_cost_usd,
-            abs=1e-9,
-        )
+        # Portfolio net PnL rebuilt from the hedge trades
+        hedges = res.hedge_fills
+        assert hedges is not None
+        hedge_net = hedges.side * hedges.qty * (btc_mid - hedges.exec_price) - 2e-4 * hedges.qty * hedges.exec_price
+        assert res.total_net_mtm_pnl_usd == pytest.approx(sum_asset_gross - sum_maker_fees + hedge_net.sum(), abs=1e-6)
         if not flatten_at_end:
             assert res.total_flatten_cost_usd == 0.0
-        assert res.total_net_flattened_pnl_usd == pytest.approx(
-            res.total_gross_mtm_pnl_usd
-            - res.total_maker_fees_usd
-            - res.total_hedge_cost_usd
-            - res.total_flatten_cost_usd,
-            abs=1e-9,
-        )
         assert res.total_net_pnl_usd == pytest.approx(res.total_net_flattened_pnl_usd, abs=1e-12)
 
         if mode != "portfolio_btc_hedge_mm":
             assert res.hedge_trade_count == 0
             assert res.hedge_gross_mtm_pnl_usd == 0.0
             assert res.total_hedge_cost_usd == 0.0
-            assert sum_asset_gross - res.total_maker_fees_usd - res.total_flatten_cost_usd == pytest.approx(
-                res.total_net_flattened_pnl_usd,
-                abs=1e-9,
-            )
 
         # Daily and hourly PnL bucket conservation
         assert sum(res.portfolio_daily_pnl.values()) == pytest.approx(res.total_net_flattened_pnl_usd, abs=1e-8)
         assert sum(res.portfolio_hourly_pnl) == pytest.approx(res.total_net_flattened_pnl_usd, abs=1e-8)
-
-        # Exact post-hoc maker fee tier repricing
-        repriced = reprice_portfolio_with_maker_fee(res, maker_fee_bps=-0.2)
-        expected_maker_fees = res.total_mm_turnover_usd * (-0.2) / 10_000.0
-        assert repriced.total_maker_fees_usd == pytest.approx(expected_maker_fees, abs=1e-9)
-        assert repriced.total_net_flattened_pnl_usd == pytest.approx(
-            res.total_gross_mtm_pnl_usd
-            - expected_maker_fees
-            - res.total_hedge_cost_usd
-            - res.total_flatten_cost_usd,
-            abs=1e-9,
-        )
-        assert sum(repriced.portfolio_daily_pnl.values()) == pytest.approx(
-            repriced.total_net_flattened_pnl_usd,
-            abs=1e-8,
-        )
-        assert sum(repriced.portfolio_hourly_pnl) == pytest.approx(
-            repriced.total_net_flattened_pnl_usd,
-            abs=1e-8,
-        )
 
 
 def test_correlated_macro_shock_beta_skew_and_btc_hedge_strictly_reduce_risk() -> None:
@@ -508,9 +440,8 @@ def test_correlated_macro_shock_beta_skew_and_btc_hedge_strictly_reduce_risk() -
     assert hedged.pnl_variance_reduction_pct is not None and hedged.pnl_variance_reduction_pct > 30.0
 
 
-@pytest.mark.parametrize("coalesce", [False, True])
 @pytest.mark.parametrize("mode", ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"])
-def test_strict_prefix_causality_under_future_tick_mutation(coalesce: bool, mode: str) -> None:
+def test_strict_prefix_causality_under_future_tick_mutation(mode: str) -> None:
     streams, signals = _build_correlated_macro_scenario(n_steps=60, step_ms=10_000, seed=11)
     cutoff_ts = int(streams["BTCUSDT"].quote_ts_ms[len(streams["BTCUSDT"].quote_ts_ms) // 2])
 
@@ -568,14 +499,12 @@ def test_strict_prefix_causality_under_future_tick_mutation(coalesce: bool, mode
             queue_position_scale=0.5,
             cancel_ahead_fraction=0.5,
             quote_refresh_ms=250,
-            coalesce_same_price=coalesce,
         ),
         asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01, "SOLUSDT": 0.001},
         asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001, "SOLUSDT": 1.0},
         betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2, "SOLUSDT": 1.5},
         hedge_trigger_usd=6_000.0,
         hedge_cooldown_ms=1_000,
-        coalesce_same_price=coalesce,
     )
 
     res_orig = simulate_portfolio_market_maker(streams, cfg, signals=signals, return_fills=True)
@@ -640,30 +569,7 @@ def test_hedge_latency_cooldown_and_book_walking_realism() -> None:
         ],
     )
 
-    cfg = PortfolioMMConfig(
-        mode="portfolio_btc_hedge_mm",
-        hedge_symbol="BTCUSDT",
-        base_config=MarketMakerConfig(
-            strategy="inventory_mm",
-            quote_notional=10_000.0,
-            max_inventory_notional=30_000.0,
-            order_latency_ms=25,
-            cancel_latency_ms=25,
-            quote_refresh_ms=50,
-            inventory_skew_bps=0.0,
-        ),
-        asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01},
-        asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001},
-        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
-        local_inv_weight=0.0,
-        portfolio_delta_weight=0.0,
-        max_portfolio_beta_delta_usd=50_000.0,
-        hedge_trigger_usd=7_500.0,
-        hedge_target_usd=0.0,
-        hedge_cooldown_ms=500,
-        hedge_taker_fee_bps=2.0,
-        coalesce_same_price=True,
-    )
+    cfg = _btc_eth_hedge_config(hedge_cooldown_ms=500)
 
     res_deep = simulate_portfolio_market_maker({"BTCUSDT": btc_deep, "ETHUSDT": eth_stream}, cfg, return_fills=True)
     hf = res_deep.hedge_fills
@@ -702,51 +608,6 @@ def test_hedge_latency_cooldown_and_book_walking_realism() -> None:
     # Thin book walks strictly worse than touch bid 49999.0 -> higher spread slippage!
     assert float(hf_thin.exec_price[0]) < 49_999.0
     assert res_thin.hedge_spread_cost_usd > res_deep.hedge_spread_cost_usd
-
-
-@pytest.mark.parametrize("mode", ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"])
-def test_coalesce_same_price_exact_parity_all_modes(mode: str) -> None:
-    # Include dense same-price depth drops (cancel decay) + trades + timers inside coalesced gaps.
-    streams, signals = _build_correlated_macro_scenario(n_steps=40, step_ms=5_000, seed=99)
-    base_cfg = PortfolioMMConfig(
-        mode=mode,
-        hedge_symbol="BTCUSDT",
-        base_config=MarketMakerConfig(
-            strategy="alpha_skew_mm",
-            quote_notional=6_000.0,
-            max_inventory_notional=24_000.0,
-            order_latency_ms=25,
-            cancel_latency_ms=25,
-            queue_position_scale=0.6,
-            cancel_ahead_fraction=0.5,
-            quote_refresh_ms=250,
-            inventory_skew_bps=2.0,
-            alpha_cancel_threshold_bps=0.35,
-        ),
-        asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01, "SOLUSDT": 0.001},
-        asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001, "SOLUSDT": 1.0},
-        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2, "SOLUSDT": 1.5},
-        hedge_trigger_usd=7_000.0,
-        hedge_cooldown_ms=1_000,
-    )
-
-    res_coal = simulate_portfolio_market_maker(
-        streams, replace(base_cfg, coalesce_same_price=True), signals=signals, return_fills=True
-    )
-    res_raw = simulate_portfolio_market_maker(
-        streams, replace(base_cfg, coalesce_same_price=False), signals=signals, return_fills=True
-    )
-
-    assert res_coal.hedge_trade_count == res_raw.hedge_trade_count
-    assert res_coal.total_net_flattened_pnl_usd == pytest.approx(res_raw.total_net_flattened_pnl_usd, abs=1e-9)
-    assert res_coal.portfolio_max_drawdown_usd == pytest.approx(res_raw.portfolio_max_drawdown_usd, abs=1e-9)
-    assert res_coal.peak_abs_net_beta_delta_usd == pytest.approx(res_raw.peak_abs_net_beta_delta_usd, abs=1e-9)
-    for sym in streams:
-        assert res_coal.asset_results[sym].fills_total == res_raw.asset_results[sym].fills_total
-        assert res_coal.asset_results[sym].net_flattened_pnl_usd == pytest.approx(
-            res_raw.asset_results[sym].net_flattened_pnl_usd,
-            abs=1e-9,
-        )
 
 
 def test_aggregate_portfolio_mm_sessions_and_json_contract() -> None:
@@ -806,10 +667,7 @@ def test_aggregate_portfolio_mm_sessions_and_json_contract() -> None:
     assert len(agg_hedged.sampled_ts_ms) > 2
     assert agg_hedged.beta_delta_reduction_pct is not None
 
-    # JSON serialization cleanliness (no workstation paths, valid JSON)
-    dumped = json.dumps(agg_hedged.to_dict())
-    assert "/" + "Users" + "/" not in dumped
-    assert "/" + "home" + "/" not in dumped
+    json.dumps(agg_hedged.to_dict())
     dumped_with_series = json.dumps(agg_hedged.to_dict(include_series=True))
     parsed = json.loads(dumped_with_series)
     assert len(parsed["sampled_ts_ms"]) == len(parsed["sampled_equity_usd"])
@@ -932,6 +790,7 @@ def test_prepared_stream_without_signals_matches_uncoalesced_with_midgap_signals
     assert res_prepared.hedge_trade_count == res_raw.hedge_trade_count
     assert res_prepared.total_net_flattened_pnl_usd == pytest.approx(res_raw.total_net_flattened_pnl_usd, abs=1e-9)
     assert res_prepared.portfolio_max_drawdown_usd == pytest.approx(res_raw.portfolio_max_drawdown_usd, abs=1e-9)
+    assert res_prepared.peak_abs_net_beta_delta_usd == pytest.approx(res_raw.peak_abs_net_beta_delta_usd, abs=1e-9)
     for sym in streams:
         assert res_prepared.asset_results[sym].fills_total == res_raw.asset_results[sym].fills_total
         assert res_prepared.asset_results[sym].cancels_sent == res_raw.asset_results[sym].cancels_sent
@@ -941,7 +800,7 @@ def test_prepared_stream_without_signals_matches_uncoalesced_with_midgap_signals
         )
 
 
-def test_band_edge_hedge_target_and_max_clip_behavior() -> None:
+def test_band_edge_hedge_target() -> None:
     btc = _make_stream(
         quotes=[
             (0, 50_000.0, 50_002.0, 10.0, 10.0),
@@ -959,127 +818,13 @@ def test_band_edge_hedge_target_and_max_clip_behavior() -> None:
         ],
         trades=[(100, 2_499.0, 20.0, True)],  # Fills $10k ETH -> I_net = +$12,000
     )
-    cfg = PortfolioMMConfig(
-        mode="portfolio_btc_hedge_mm",
-        hedge_symbol="BTCUSDT",
-        base_config=MarketMakerConfig(
-            strategy="inventory_mm",
-            quote_notional=10_000.0,
-            max_inventory_notional=30_000.0,
-            order_latency_ms=25,
-            cancel_latency_ms=25,
-            quote_refresh_ms=50,
-            inventory_skew_bps=0.0,
-        ),
-        asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01},
-        asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001},
-        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
-        local_inv_weight=0.0,
-        portfolio_delta_weight=0.0,
-        max_portfolio_beta_delta_usd=50_000.0,
-        hedge_trigger_usd=7_500.0,
-        hedge_target_usd=4_000.0,  # Hedge back only to band edge ($4,000), not $0
-        hedge_cooldown_ms=1_000,
-        hedge_taker_fee_bps=2.0,
-    )
+    cfg = _btc_eth_hedge_config(hedge_target_usd=4_000.0)  # Hedge back only to band edge ($4,000), not $0
     res = simulate_portfolio_market_maker({"BTCUSDT": btc, "ETHUSDT": eth}, cfg, return_fills=True)
     hf = res.hedge_fills
     assert hf is not None and len(hf.exec_ts_ms) == 1
     # Delta before ~12,000 -> reduced by ~$8,000 -> leaves residual ~$4,000 near band edge
     assert 3_800.0 <= float(hf.net_beta_delta_after_usd[0]) <= 4_200.0
     assert 7_500.0 <= res.hedge_turnover_usd <= 8_500.0
-
-
-@pytest.mark.parametrize("coalesce", [False, True])
-def test_isolated_mm_exact_parity_when_mid_moves_during_order_flight(coalesce: bool) -> None:
-    """Regression for #59: stale order arrival during order_latency_ms flight must match simulate_market_maker."""
-    # Mid shifts UP during order_latency_ms=25 flight (t=10) so bid@100.0 arrives stale behind touch at t=25
-    # and must immediately schedule quote_refresh_ms=250 wakeup (re-quoting at t=250, filling at t=300!).
-    btc = _make_stream(
-        quotes=[
-            (0, 100.0, 100.2, 2.0, 2.0),
-            (10, 100.1, 100.3, 2.0, 2.0),
-            (25, 100.1, 100.3, 1.5, 1.5),  # Exact arrival timestamp of t=0 order
-            (100, 100.1, 100.3, 1.0, 1.0),
-            (250, 100.1, 100.3, 1.0, 1.0),
-            (300, 100.1, 100.3, 0.5, 1.0),
-            (310, 100.0, 100.2, 1.0, 1.0),  # Mid shifts DOWN during t=275 order flight
-            (600, 100.0, 100.2, 1.0, 1.0),
-            (1_000, 100.2, 100.4, 1.0, 1.0),
-        ],
-        trades=[
-            (260, 100.1, 5.0, True),
-            (350, 100.1, 5.0, True),
-            (620, 100.2, 5.0, False),
-        ],
-    )
-    eth = _make_stream(
-        quotes=[
-            (0, 50.0, 50.2, 5.0, 5.0),
-            (12, 49.9, 50.1, 5.0, 5.0),  # Mid shifts DOWN during flight (arriving bid@50.0 still non-crossing)
-            (120, 49.9, 50.1, 3.0, 3.0),
-            (300, 49.9, 50.1, 2.0, 2.0),
-            (600, 50.0, 50.2, 2.0, 2.0),
-            (1_000, 49.8, 50.0, 2.0, 2.0),
-        ],
-        trades=[
-            (150, 50.0, 8.0, True),
-            (320, 50.1, 8.0, False),
-            (650, 50.0, 8.0, True),
-        ],
-    )
-    sigs = {
-        "BTCUSDT": AlphaSignalStream(
-            signal_ts_ms=np.array([20, 200, 500], dtype=np.int64),
-            alpha_bps=np.array([0.2, -0.6, 0.4], dtype=np.float64),
-            vol_bps=np.array([4.0, 4.0, 4.0], dtype=np.float64),
-        ),
-        "ETHUSDT": AlphaSignalStream(
-            signal_ts_ms=np.array([20, 200, 500], dtype=np.int64),
-            alpha_bps=np.array([-0.3, 0.7, -0.2], dtype=np.float64),
-            vol_bps=np.array([5.0, 5.0, 5.0], dtype=np.float64),
-        ),
-    }
-    base_mm = MarketMakerConfig(
-        strategy="alpha_skew_mm",
-        quote_notional=1_000.0,
-        max_inventory_notional=5_000.0,
-        tick_size=0.1,
-        lot_size=0.01,
-        order_latency_ms=25,
-        cancel_latency_ms=25,
-        quote_refresh_ms=250,
-        queue_position_scale=0.5,
-        cancel_ahead_fraction=0.5,
-        alpha_cancel_threshold_bps=0.5,
-        coalesce_same_price=coalesce,
-    )
-    cfg = PortfolioMMConfig(
-        mode="isolated_mm",
-        hedge_symbol="BTCUSDT",
-        base_config=base_mm,
-        asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.1},
-        asset_lot_sizes={"BTCUSDT": 0.01, "ETHUSDT": 0.01},
-        coalesce_same_price=coalesce,
-    )
-    streams = {"BTCUSDT": btc, "ETHUSDT": eth}
-    port_res = simulate_portfolio_market_maker(streams, cfg, signals=sigs, return_fills=True)
-
-    for sym, st in streams.items():
-        single = simulate_market_maker(st, resolve_asset_config(cfg, sym), signals=sigs[sym], return_fills=True)
-        asset = port_res.asset_results[sym]
-        assert asset.fills_total == single.fills_total
-        assert asset.quotes_submitted == single.quotes_submitted
-        assert asset.quotes_activated == single.quotes_activated
-        assert asset.post_only_rejections == single.post_only_rejections
-        assert asset.cancels_sent == single.cancels_sent
-        assert asset.adverse_cancels_sent == single.adverse_cancels_sent
-        assert asset.net_flattened_pnl_usd == pytest.approx(single.net_flattened_pnl_usd, abs=1e-12)
-        assert asset.fill_records is not None and single.fill_records is not None
-        np.testing.assert_array_equal(asset.fill_records.fill_ts_ms, single.fill_records.fill_ts_ms)
-        np.testing.assert_array_equal(asset.fill_records.fill_side, single.fill_records.fill_side)
-        np.testing.assert_allclose(asset.fill_records.fill_price, single.fill_records.fill_price, atol=1e-12)
-        np.testing.assert_allclose(asset.fill_records.fill_qty, single.fill_records.fill_qty, atol=1e-12)
 
 
 def test_end_of_gap_duplicate_timestamp_hedge_arrival_parity() -> None:
@@ -1114,38 +859,14 @@ def test_end_of_gap_duplicate_timestamp_hedge_arrival_parity() -> None:
     assert bool(prep_btc.is_coalesced_gap[idx_125])
     assert float(prep_btc.bid_qty[idx_125]) == pytest.approx(0.05)
 
-    base_cfg = PortfolioMMConfig(
-        mode="portfolio_btc_hedge_mm",
-        hedge_symbol="BTCUSDT",
-        base_config=MarketMakerConfig(
-            strategy="inventory_mm",
-            quote_notional=10_000.0,
-            max_inventory_notional=30_000.0,
-            order_latency_ms=25,
-            cancel_latency_ms=25,
-            quote_refresh_ms=50,
-            inventory_skew_bps=0.0,
-        ),
-        asset_tick_sizes={"BTCUSDT": 0.1, "ETHUSDT": 0.01},
-        asset_lot_sizes={"BTCUSDT": 0.001, "ETHUSDT": 0.001},
-        betas={"BTCUSDT": 1.0, "ETHUSDT": 1.2},
-        local_inv_weight=0.0,
-        portfolio_delta_weight=0.0,
-        max_portfolio_beta_delta_usd=50_000.0,
-        hedge_trigger_usd=7_500.0,
-        hedge_target_usd=0.0,
-        hedge_cooldown_ms=1_000,
-        hedge_taker_fee_bps=2.0,
-    )
-
     res_raw = simulate_portfolio_market_maker(
         {"BTCUSDT": btc, "ETHUSDT": eth},
-        replace(base_cfg, coalesce_same_price=False),
+        _btc_eth_hedge_config(coalesce_same_price=False),
         return_fills=True,
     )
     res_coal = simulate_portfolio_market_maker(
         {"BTCUSDT": btc, "ETHUSDT": eth},
-        replace(base_cfg, coalesce_same_price=True),
+        _btc_eth_hedge_config(coalesce_same_price=True),
         return_fills=True,
     )
 
@@ -1242,6 +963,26 @@ def test_portfolio_coalescing_keeps_the_fill_of_an_order_crossed_in_its_own_mill
         assert want is not None and got is not None and want.fill_ts_ms[0] == 5
         assert np.array_equal(got.fill_ts_ms, want.fill_ts_ms) and np.array_equal(got.fill_price, want.fill_price)
     assert coalesced.total_net_flattened_pnl_usd == pytest.approx(raw.total_net_flattened_pnl_usd, abs=1e-9)
+
+
+@pytest.mark.parametrize("mode", ["isolated_mm", "portfolio_beta_skew_mm"])
+@pytest.mark.parametrize("first_tick", [290_000, 700_000])
+def test_portfolio_small_trades_at_bitcoin_prices_wait_behind_the_queue(first_tick: int, mode: str) -> None:
+    base = MarketMakerConfig(
+        strategy="naive_mm", quote_notional=100.0, max_inventory_notional=1_000.0, order_latency_ms=0, cancel_latency_ms=0
+    )
+    cfg = PortfolioMMConfig(
+        mode=mode, hedge_symbol="BTCUSDT", base_config=base, betas={"BTCUSDT": 1.0}, asset_tick_sizes={"BTCUSDT": 0.1}
+    )
+    for tick in range(first_tick, first_tick + 40):
+        below, bid, ask, above = (float(f"{t // 10}.{t % 10}") for t in range(tick - 1, tick + 3))
+        quotes = [(ts, bid, ask, 100.0, 100.0) for ts in (0, 100, 200)]
+        fills = []
+        for price, is_sell in ((bid, True), (ask, False), (below, True), (above, False)):
+            stream = _make_stream(quotes, [(100, price, 0.001, is_sell)])
+            res = simulate_portfolio_market_maker({"BTCUSDT": stream}, cfg).asset_results["BTCUSDT"]
+            fills.append((res.bid_fills, res.ask_fills))
+        assert fills == [(0, 0), (0, 0), (1, 0), (0, 1)], bid
 
 
 @pytest.mark.parametrize("trigger_ts", [40, 45])

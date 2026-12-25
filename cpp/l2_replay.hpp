@@ -102,23 +102,7 @@ L2BookHandle *l2_book_create(
     int32_t ofi_levels
 );
 void l2_book_destroy(L2BookHandle *handle);
-void l2_book_reset(L2BookHandle *handle);
 
-int32_t l2_book_begin_event(L2BookHandle *handle, const L2EventHeader *header);
-int32_t l2_book_add_level_ticks(
-    L2BookHandle *handle,
-    uint8_t side,
-    int64_t price_ticks,
-    int64_t size_ticks
-);
-int32_t l2_book_add_level_double(
-    L2BookHandle *handle,
-    uint8_t side,
-    double price,
-    double size
-);
-int32_t l2_book_commit_event(L2BookHandle *handle, L2EventMetrics *out_metrics);
-void l2_book_abort_event(L2BookHandle *handle);
 /* Fail closed on an event that the caller found invalid before it reached the engine. */
 int32_t l2_book_reject_event(L2BookHandle *handle, int32_t error_code);
 
@@ -147,23 +131,12 @@ size_t l2_book_apply_stream_ticks(
     L2EventMetrics *out_metrics,
     int32_t stop_on_error
 );
-size_t l2_book_apply_stream_doubles(
-    L2BookHandle *handle,
-    const L2EventHeader *headers,
-    const size_t *level_offsets,
-    size_t num_events,
-    const L2LevelDouble *levels,
-    size_t total_levels,
-    L2EventMetrics *out_metrics,
-    int32_t stop_on_error
-);
 
 int32_t l2_book_get_metrics(const L2BookHandle *handle, L2EventMetrics *out_metrics);
 size_t l2_book_get_bids(const L2BookHandle *handle, L2BookLevelOut *out_levels, size_t max_levels);
 size_t l2_book_get_asks(const L2BookHandle *handle, L2BookLevelOut *out_levels, size_t max_levels);
 int64_t l2_book_events_applied(const L2BookHandle *handle);
 int64_t l2_book_events_rejected(const L2BookHandle *handle);
-const char *l2_book_error_message(int32_t error_code);
 size_t l2_book_abi_metrics_size(void);
 
 #ifdef __cplusplus
@@ -205,13 +178,6 @@ public:
 
     static bool is_valid_config(const Config &config) noexcept;
 
-    void reset() noexcept;
-
-    int32_t begin_event(const L2EventHeader &header) noexcept;
-    int32_t add_level_ticks(uint8_t side, int64_t price_ticks, int64_t size_ticks) noexcept;
-    int32_t add_level_double(uint8_t side, double price, double size) noexcept;
-    int32_t commit_event(L2EventMetrics *out_metrics = nullptr) noexcept;
-    void abort_event() noexcept;
     int32_t reject_event(int32_t error_code) noexcept { return fail_closed(error_code, nullptr); }
 
     int32_t apply_event_ticks(
@@ -281,10 +247,6 @@ private:
     // Previous committed top-K levels for multi-level Cont-Kukanov-Stoikov OFI.
     std::vector<BookLevelTicks> prev_top_bids_;
     std::vector<BookLevelTicks> prev_top_asks_;
-
-    bool in_event_ = false;
-    L2EventHeader staged_header_{};
-    int32_t staged_error_ = L2_OK;
 
     bool initialized_ = false;
     bool needs_resnapshot_ = false;

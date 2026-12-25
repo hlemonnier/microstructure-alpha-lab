@@ -28,4 +28,4 @@ make reproduce
 
 ## Offline Synthetic Fixtures
 
-Small deterministic CSV fixtures used by unit tests and CI live outside `data/` in `examples/fixtures/`. Tests do not require network access or pre-downloaded market archives.
+The small deterministic CSV fixture used by unit tests and CI lives outside `data/` in `examples/fixtures/`. Tests do not require network access or pre-downloaded market archives.

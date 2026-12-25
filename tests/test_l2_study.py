@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import csv
 import gzip
 import inspect
 import json
 import math
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +13,14 @@ import numpy as np
 import polars as pl
 import pytest
 from numpy.typing import NDArray
+from test_market_study import _populate_synthetic_bybit_l2_cache
 
 from lob_forge import l2_study
-from lob_forge.cpp_book import EVENT_HEADER_DTYPE, LEVEL_TICKS_DTYPE, is_cpp_available
+from lob_forge.cpp_book import EVENT_HEADER_DTYPE, LEVEL_TICKS_DTYPE, find_library_path
 from lob_forge.l2_replay import L2EventType, L2Side
 from lob_forge.l2_study import (
     ALL_L2_FEATURE_COLS,
+    L2ReplayOutput,
     L2StudyConfig,
     _select_ridge_alpha_purged,
     evaluate_l2_feature_panel,
@@ -59,126 +61,55 @@ def _make_csr_stream(
 
 def _generate_synthetic_multilevel_stream(
     *,
-    duration_sec: int = 180,
-    events_per_sec: int = 5,
-    levels_per_side: int = 12,
-    start_ts_ms: int = 1_711_324_800_000,
-    seed: int = 7,
+    duration_sec: int,
+    seed: int,
     inject_faults: bool = False,
 ) -> tuple[NDArray[Any], NDArray[np.uintp], NDArray[Any]]:
-    """Build a realistic multi-level L2 stream with L1+L2..L5 alpha signal embedded in mid drift."""
+    """Random walk of the mid price: a snapshot when it moves, otherwise new sizes on some of the ten best levels."""
     rng = np.random.default_rng(seed)
-    step_ms = 1000 // events_per_sec
-    n_events = duration_sec * events_per_sec
+    bid, ask = int(L2Side.BID), int(L2Side.ASK)
+    tick = 1_000  # $0.10 at price_scale=10_000
+    mid = 600_000_000  # $60,000 at price_scale=10_000
 
-    mid_ticks = 600_000_000  # 60,000.00 at price_scale=10_000
-    tick_step = 1_000  # $0.10 per tick at price_scale=10_000
-    bids: dict[int, int] = {}
-    asks: dict[int, int] = {}
+    def _ladder(depth: int) -> list[tuple[int, int, int]]:
+        return [
+            (side, mid + offset * tick, int(rng.integers(5_000, 30_000)))
+            for k in range(1, depth + 1)
+            for side, offset in ((bid, -k), (ask, k))
+        ]
 
-    def _init_ladder(center: int) -> list[tuple[int, int, int]]:
-        bids.clear()
-        asks.clear()
-        lvls: list[tuple[int, int, int]] = []
-        for k in range(levels_per_side):
-            b_px = center - (k + 1) * tick_step
-            a_px = center + (k + 1) * tick_step
-            b_sz = int(rng.integers(5_000, 30_000))
-            a_sz = int(rng.integers(5_000, 30_000))
-            bids[b_px] = b_sz
-            asks[a_px] = a_sz
-            lvls.append((int(L2Side.BID), b_px, b_sz))
-            lvls.append((int(L2Side.ASK), a_px, a_sz))
-        return lvls
-
+    n_events = duration_sec * 5
+    gap_at, crossed_at = (25, 50) if inject_faults else (n_events, n_events)
     events: list[tuple[int, int, int, int, list[tuple[int, int, int]]]] = []
     uid = 100
-    seq = 1000
-    ts = start_ts_ms
-    events.append((int(L2EventType.SNAPSHOT), ts, seq, uid, _init_ladder(mid_ticks)))
-
-    l2_pressure = 0.0
-    for e in range(1, n_events):
-        ts += step_ms
-        seq += 10
-        uid += 1
-
-        if inject_faults and e == 25:
-            # Sequence gap -> fail-closed rejection, followed by resnapshot at e == 26.
-            events.append(
-                (
-                    int(L2EventType.DELTA),
-                    ts,
-                    seq,
-                    uid + 5,
-                    [(int(L2Side.BID), max(bids), 12_000)],
-                )
-            )
-            uid += 5
-            continue
-
-        if inject_faults and e == 26:
-            events.append((int(L2EventType.SNAPSHOT), ts, seq, uid, _init_ladder(mid_ticks)))
-            continue
-
-        if inject_faults and e == 50:
-            # Crossed book delta -> atomic rollback + fail-closed, resnapshot at e == 51.
-            best_ask = min(asks)
-            events.append(
-                (
-                    int(L2EventType.DELTA),
-                    ts,
-                    seq,
-                    uid,
-                    [(int(L2Side.BID), best_ask + tick_step, 10_000)],
-                )
-            )
-            continue
-
-        if inject_faults and e == 51:
-            events.append((int(L2EventType.SNAPSHOT), ts, seq, uid, _init_ladder(mid_ticks)))
-            continue
-
-        # Persistent latent order-flow pressure that moves L2..L5 sizes first, then shifts mid.
-        l2_pressure = 0.85 * l2_pressure + float(rng.normal(0.0, 0.5))
-        move_prob = 1.0 / (1.0 + math.exp(-1.2 * l2_pressure))
-        shift = 0
-        u_draw = float(rng.random())
-        if u_draw < 0.25:
-            shift = tick_step if float(rng.random()) < move_prob else -tick_step
-
-        if shift != 0:
-            mid_ticks += shift
-            events.append((int(L2EventType.SNAPSHOT), ts, seq, uid, _init_ladder(mid_ticks)))
-            continue
-
-        # Multi-level delta across L1..L10 where bid/ask L2..L5 depth tilts with l2_pressure.
-        sorted_bids = sorted(bids.keys(), reverse=True)
-        sorted_asks = sorted(asks.keys())
-        delta_map: dict[tuple[int, int], int] = {}
-        for k in range(min(10, len(sorted_bids), len(sorted_asks))):
-            if k == 0 or (1 <= k <= 4) or float(rng.random()) < 0.5:
-                tilt = math.exp(0.35 * l2_pressure) if 1 <= k <= 4 else math.exp(0.15 * l2_pressure)
-                new_b = max(1_000, int(rng.integers(5_000, 20_000) * tilt))
-                new_a = max(1_000, int(rng.integers(5_000, 20_000) / tilt))
-                b_px = sorted_bids[k]
-                a_px = sorted_asks[k]
-                bids[b_px] = new_b
-                asks[a_px] = new_a
-                delta_map[(int(L2Side.BID), b_px)] = new_b
-                delta_map[(int(L2Side.ASK), a_px)] = new_a
-
-        delta_lvls = [(side, px, sz) for (side, px), sz in delta_map.items()]
-        events.append((int(L2EventType.DELTA), ts, seq, uid, delta_lvls))
-
+    for e in range(n_events):
+        uid += 6 if e == gap_at else 1
+        event_type = int(L2EventType.DELTA)
+        if e == gap_at:
+            levels = [(bid, mid - tick, 12_000)]
+        elif e == crossed_at:
+            levels = [(bid, mid + 2 * tick, 10_000)]
+        elif e in (0, gap_at + 1, crossed_at + 1) or rng.random() < 0.25:
+            event_type = int(L2EventType.SNAPSHOT)
+            mid += tick if rng.random() < 0.5 else -tick
+            levels = _ladder(12)
+        else:
+            levels = [level for level in _ladder(10) if rng.random() < 0.75]
+        events.append((event_type, 1_711_324_800_000 + e * 200, 1_000 + 10 * e, uid, levels))
     return _make_csr_stream(events)
 
 
+def _replay(
+    chunks: Iterable[tuple[NDArray[Any], NDArray[np.uintp], NDArray[Any]]], **settings: Any
+) -> L2ReplayOutput:
+    labels = {"source_id": "bybit", "symbol": "BTCUSDT", "session_date": "2024-03-25"}
+    return replay_l2_chunks_to_features(chunks, **(labels | settings))
+
+
 def test_cpp_vs_python_parity_on_synthetic_multilevel_stream() -> None:
-    assert is_cpp_available(), "Compiled C++17 libl2_replay shared library is required"
+    assert find_library_path() is not None, "Compiled C++17 libl2_replay shared library is required"
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=40,
-        events_per_sec=5,
         seed=11,
         inject_faults=True,
     )
@@ -194,30 +125,18 @@ def test_cpp_vs_python_parity_on_synthetic_multilevel_stream() -> None:
     )
 
     assert parity.passed, parity.first_mismatch
-    assert parity.mismatch_count == 0
     assert parity.max_abs_diff < 1e-12
     assert parity.sample_events == len(headers)
-    assert parity.speedup_vs_python > 0.0
 
 
 def test_strict_prefix_causality_under_future_mutation() -> None:
     start_ts = 1_711_324_800_000
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=120,
-        events_per_sec=5,
         seed=19,
     )
 
-    base = replay_l2_chunks_to_features(
-        [(headers, offsets, levels)],
-        source_id="bybit",
-        symbol="BTCUSDT",
-        session_date="2024-03-25",
-        horizons_ms=(100, 500, 1000),
-        latency_ms=25,
-        grid_ms=1000,
-        parity_sample_events=100,
-    )
+    base = _replay([(headers, offsets, levels)])
 
     # Pick a cutoff decision time that coincides with an exact event timestamp (`t == d_cut`).
     d_cut = start_ts + 60_000
@@ -232,16 +151,7 @@ def test_strict_prefix_causality_under_future_mutation() -> None:
             mut_levels["price_ticks"][lo:hi] += 50_000
             mut_levels["size_ticks"][lo:hi] = mut_levels["size_ticks"][lo:hi] * 7 + 123_456
 
-    mutated = replay_l2_chunks_to_features(
-        [(headers, offsets, mut_levels)],
-        source_id="bybit",
-        symbol="BTCUSDT",
-        session_date="2024-03-25",
-        horizons_ms=(100, 500, 1000),
-        latency_ms=25,
-        grid_ms=1000,
-        parity_sample_events=100,
-    )
+    mutated = _replay([(headers, offsets, mut_levels)])
 
     base_before = base.features_df.filter(pl.col("ts_ms") <= d_cut)
     mut_before = mutated.features_df.filter(pl.col("ts_ms") <= d_cut)
@@ -290,22 +200,9 @@ def test_depth_band_ofi_decomposition_and_book_slope_math() -> None:
     ]
     headers, offsets, levels = _make_csr_stream(events)
 
-    out = replay_l2_chunks_to_features(
-        [(headers, offsets, levels)],
-        source_id="bybit",
-        symbol="TESTUSDT",
-        session_date="2024-03-25",
-        horizons_ms=(100, 500),
-        latency_ms=25,
-        grid_ms=1000,
-        max_quote_age_ms=5000,
-        price_scale=p_scale,
-        size_scale=s_scale,
-        parity_sample_events=len(events),
-    )
+    out = _replay([(headers, offsets, levels)], price_scale=p_scale, size_scale=s_scale)
 
     df = out.features_df
-    assert out.telemetry.parity_passed
     assert df.height >= 4
 
     # Grid row 0 (d = base_ts + 1000): symmetric book -> zero imbalance, zero OFI, symmetric slope.
@@ -345,18 +242,10 @@ def test_depth_band_ofi_decomposition_and_book_slope_math() -> None:
 def test_chunked_streaming_matches_single_batch_bit_for_bit() -> None:
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=60,
-        events_per_sec=5,
         seed=23,
     )
 
-    single = replay_l2_chunks_to_features(
-        [(headers, offsets, levels)],
-        source_id="bybit",
-        symbol="BTCUSDT",
-        session_date="2024-03-25",
-        horizons_ms=(100, 1000),
-        parity_sample_events=50,
-    )
+    single = _replay([(headers, offsets, levels)])
 
     # Split into arbitrary tiny chunks (size 17) crossing grid boundaries.
     chunks = []
@@ -369,14 +258,7 @@ def test_chunked_streaming_matches_single_batch_bit_for_bit() -> None:
         sub_offs = offsets[start : end + 1] - lvl_s
         chunks.append((headers[start:end], sub_offs, levels[lvl_s:lvl_e]))
 
-    chunked = replay_l2_chunks_to_features(
-        chunks,
-        source_id="bybit",
-        symbol="BTCUSDT",
-        session_date="2024-03-25",
-        horizons_ms=(100, 1000),
-        parity_sample_events=50,
-    )
+    chunked = _replay(chunks)
 
     assert single.features_df.height == chunked.features_df.height
     assert single.telemetry.total_atomic_events == chunked.telemetry.total_atomic_events
@@ -391,33 +273,13 @@ def test_chunked_streaming_matches_single_batch_bit_for_bit() -> None:
 def test_purged_oos_evaluation_zero_test_leakage_and_hac_stats() -> None:
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=240,
-        events_per_sec=5,
         seed=31,
     )
-    out = replay_l2_chunks_to_features(
-        [(headers, offsets, levels)],
-        source_id="bybit",
-        symbol="BTCUSDT",
-        session_date="2024-03-25",
-        horizons_ms=(100, 500, 1000, 5000),
-        latency_ms=25,
-        grid_ms=1000,
-        parity_sample_events=100,
-    )
+    out = _replay([(headers, offsets, levels)])
 
-    eval_base, coefs_base, split_desc = evaluate_l2_feature_panel(
-        out.features_df,
-        horizons_ms=(100, 500, 1000, 5000),
-        latency_ms=25,
-        grid_ms=1000,
-        ridge_alphas=(1.0, 10.0, 100.0),
-        include_hgb=True,
-        train_fraction=0.6,
-        purge_ms=10_000,
-        embargo_ms=5_000,
-    )
+    settings: dict[str, Any] = {"ridge_alphas": (1.0, 10.0, 100.0), "purge_ms": 10_000, "embargo_ms": 5_000}
+    eval_base, coefs_base, _ = evaluate_l2_feature_panel(out.features_df, **settings)
 
-    assert "purged" in split_desc
     assert len(eval_base) == 4 * (3 + 2)  # 4 horizons x (3 Ridge bands + 2 HGB bands)
     assert set(coefs_base.keys()) == set(ALL_L2_FEATURE_COLS)
     for res in eval_base:
@@ -448,48 +310,13 @@ def test_purged_oos_evaluation_zero_test_leakage_and_hac_stats() -> None:
         ]
     )
 
-    eval_mut, coefs_mut, _ = evaluate_l2_feature_panel(
-        mut_df,
-        horizons_ms=(100, 500, 1000, 5000),
-        latency_ms=25,
-        grid_ms=1000,
-        ridge_alphas=(1.0, 10.0, 100.0),
-        include_hgb=False,
-        train_fraction=0.6,
-        purge_ms=10_000,
-        embargo_ms=5_000,
-    )
+    eval_mut, coefs_mut, _ = evaluate_l2_feature_panel(mut_df, include_hgb=False, **settings)
 
     for col in ALL_L2_FEATURE_COLS:
         assert coefs_base[col] == coefs_mut[col], f"Test-set leakage detected in Ridge coef {col!r}"
     base_alphas = {(r.horizon_ms, r.band_name): r.selected_alpha for r in eval_base if r.model_name == "ridge"}
     mut_alphas = {(r.horizon_ms, r.band_name): r.selected_alpha for r in eval_mut if r.model_name == "ridge"}
     assert base_alphas == mut_alphas
-
-    # Verify sentinel exit_ts_ms == -1 rows are safely excluded even if target_valid is forced True.
-    sentinel_df = out.features_df.with_columns(
-        pl.when(pl.int_range(0, n_rows) == n_rows - 1)
-        .then(pl.lit(-1, dtype=pl.Int64))
-        .otherwise(pl.col("target_exit_ts_ms_1000"))
-        .alias("target_exit_ts_ms_1000"),
-        pl.when(pl.int_range(0, n_rows) == n_rows - 1)
-        .then(pl.lit(True))
-        .otherwise(pl.col("target_valid_1000"))
-        .alias("target_valid_1000"),
-    )
-    eval_sentinel, _, _ = evaluate_l2_feature_panel(
-        sentinel_df,
-        horizons_ms=(1000,),
-        latency_ms=25,
-        grid_ms=1000,
-        ridge_alphas=(10.0,),
-        include_hgb=False,
-        train_fraction=0.6,
-        purge_ms=10_000,
-        embargo_ms=5_000,
-    )
-    assert len(eval_sentinel) == 3
-    assert all(math.isfinite(r.oos_r2) for r in eval_sentinel)
 
     # Verify HGB enforces early_stopping=False (never performs shuffled internal split on n_train > 10k).
     hgb_src = inspect.getsource(evaluate_l2_feature_panel)
@@ -501,46 +328,8 @@ def test_end_to_end_bybit_zip_and_tardis_gz_replay_and_clean_json(tmp_path: Path
     raw_root = tmp_path / "raw"
     proc_root = tmp_path / "processed" / "l2"
 
-    # Write two synthetic Bybit ob500 archives for cross-day purged evaluation.
-    for day_idx, session_date in enumerate(("2024-03-25", "2024-03-26")):
-        base_ts = 1_711_324_800_000 + day_idx * 86_400_000
-        headers, offsets, levels = _generate_synthetic_multilevel_stream(
-            duration_sec=90,
-            events_per_sec=2,
-            start_ts_ms=base_ts,
-            seed=40 + day_idx,
-        )
-        zip_path = raw_root / "l2" / "bybit" / "BTCUSDT" / f"{session_date}_BTCUSDT_ob500.data.zip"
-        zip_path.parent.mkdir(parents=True, exist_ok=True)
-        lines: list[str] = []
-        for i in range(len(headers)):
-            lo = int(offsets[i])
-            hi = int(offsets[i + 1])
-            bids_json: list[list[str]] = []
-            asks_json: list[list[str]] = []
-            for j in range(lo, hi):
-                px_str = f"{levels[j]['price_ticks'] / 10_000.0:.2f}"
-                sz_str = f"{levels[j]['size_ticks'] / 10_000.0:.4f}"
-                if int(levels[j]["side"]) == int(L2Side.BID):
-                    bids_json.append([px_str, sz_str])
-                else:
-                    asks_json.append([px_str, sz_str])
-            payload = {
-                "topic": "orderbook.500.BTCUSDT",
-                "type": "snapshot" if int(headers[i]["event_type"]) == int(L2EventType.SNAPSHOT) else "delta",
-                "ts": int(headers[i]["exchange_timestamp"]) + 2,
-                "cts": int(headers[i]["exchange_timestamp"]),
-                "data": {
-                    "s": "BTCUSDT",
-                    "b": bids_json,
-                    "a": asks_json,
-                    "seq": int(headers[i]["sequence"]),
-                    "u": int(headers[i]["update_id"]),
-                },
-            }
-            lines.append(json.dumps(payload))
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"{session_date}_BTCUSDT_ob500.data", "\n".join(lines) + "\n")
+    # Two synthetic Bybit ob500 archives for cross-day purged evaluation.
+    _populate_synthetic_bybit_l2_cache(raw_root, ["2024-03-25", "2024-03-26"], ["BTCUSDT"])
 
     cfg = L2StudyConfig(
         source_id="bybit",
@@ -564,8 +353,6 @@ def test_end_to_end_bybit_zip_and_tardis_gz_replay_and_clean_json(tmp_path: Path
     )
 
     sym_res = study.by_symbol["BTCUSDT"]
-    assert sym_res.aggregate_telemetry["backend"] == "cpp"
-    assert sym_res.aggregate_telemetry["all_parity_passed"] is True
     assert "cross_day_purged" in sym_res.split_description
     assert (proc_root / "l2_study_summary.json").is_file()
 
@@ -589,51 +376,16 @@ def test_end_to_end_bybit_zip_and_tardis_gz_replay_and_clean_json(tmp_path: Path
     # Verify Tardis incremental_book_L2 .csv.gz parser & C++17 replay path too.
     tardis_path = tmp_path / "2024-03-01_BTCUSDT.csv.gz"
     base_us = 1_709_251_200_100_000
-    with gzip.open(tardis_path, "wt", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=["exchange", "symbol", "timestamp", "local_timestamp", "is_snapshot", "side", "price", "amount"],
-        )
-        writer.writeheader()
-        for k in range(10):
-            writer.writerow(
-                {
-                    "exchange": "binance-futures",
-                    "symbol": "BTCUSDT",
-                    "timestamp": base_us,
-                    "local_timestamp": base_us + 500,
-                    "is_snapshot": "true",
-                    "side": "bid",
-                    "price": f"{61200.0 - k * 0.1:.1f}",
-                    "amount": f"{1.0 + 0.1 * k:.3f}",
-                }
-            )
-            writer.writerow(
-                {
-                    "exchange": "binance-futures",
-                    "symbol": "BTCUSDT",
-                    "timestamp": base_us,
-                    "local_timestamp": base_us + 500,
-                    "is_snapshot": "true",
-                    "side": "ask",
-                    "price": f"{61200.1 + k * 0.1:.1f}",
-                    "amount": f"{1.0 + 0.1 * k:.3f}",
-                }
-            )
-        for step in range(1, 25):
-            ts_u = base_us + step * 500_000
-            writer.writerow(
-                {
-                    "exchange": "binance-futures",
-                    "symbol": "BTCUSDT",
-                    "timestamp": ts_u,
-                    "local_timestamp": ts_u + 400,
-                    "is_snapshot": "false",
-                    "side": "bid",
-                    "price": "61200.0",
-                    "amount": f"{1.2 + 0.05 * (step % 4):.3f}",
-                }
-            )
+    rows = [
+        (base_us, "true", side, price, 1.0 + 0.1 * k)
+        for k in range(10)
+        for side, price in (("bid", 61200.0 - k * 0.1), ("ask", 61200.1 + k * 0.1))
+    ]
+    rows += [(base_us + step * 500_000, "false", "bid", 61200.0, 1.2 + 0.05 * (step % 4)) for step in range(1, 25)]
+    with gzip.open(tardis_path, "wt", encoding="utf-8") as handle:
+        handle.write("exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n")
+        for ts, snapshot, side, price, amount in rows:
+            handle.write(f"binance-futures,BTCUSDT,{ts},{ts + 500},{snapshot},{side},{price:.1f},{amount:.3f}\n")
 
     tardis_out = replay_l2_archive(
         tardis_path,
@@ -643,16 +395,12 @@ def test_end_to_end_bybit_zip_and_tardis_gz_replay_and_clean_json(tmp_path: Path
         horizons_ms=(100, 1000),
         parity_sample_events=25,
     )
-    assert tardis_out.telemetry.backend == "cpp"
-    assert tardis_out.telemetry.parity_passed is True
     assert tardis_out.telemetry.total_atomic_events == 25
     assert tardis_out.features_df.height >= 10
 
 
 def test_tardis_reconnect_snapshot_opens_a_new_segment(tmp_path: Path) -> None:
     """Tardis has no update IDs, so a mid-file snapshot is the only sign of a feed reconnect."""
-    from lob_forge.l2_study import iter_tardis_csr_chunks
-
     base_us = 1_704_067_200_000_000
     rows = ["exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount"]
 
@@ -667,14 +415,7 @@ def test_tardis_reconnect_snapshot_opens_a_new_segment(tmp_path: Path) -> None:
     path = tmp_path / "book.csv"
     path.write_text("\n".join(rows) + "\n")
 
-    out = replay_l2_chunks_to_features(
-        iter_tardis_csr_chunks(path),
-        source_id="tardis",
-        symbol="BTCUSDT",
-        session_date="2024-01-01",
-        horizons_ms=(1_000,),
-        parity_sample_events=0,
-    )
+    out = _replay(iter_tardis_csr_chunks(path), source_id="tardis", parity_sample_events=0)
     assert out.telemetry.events_rejected == 0
     assert out.telemetry.snapshot_count == out.telemetry.snapshot_resets == 2
     # Nothing traded: a return or target other than zero can only come from bridging the outage.

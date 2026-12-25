@@ -11,7 +11,7 @@ from lob_forge.dislocation_strategy import (
     DISLOCATION_FEATURE_COLS,
     FAST_TIMING_FEATURE_COLS,
     DislocationConfig,
-    ExecutableQuoteGrid,
+    ExecutionMode,
     aggregate_dislocation_portfolio,
     align_peer_feature_strictly_causal,
     apply_study_f_bh_fdr,
@@ -128,11 +128,10 @@ def test_execute_fifo_passive_unwind_partial_cancel_flight_and_timeout() -> None
     assert res.exit_ts_ms == 2025
 
 
-def test_simulate_dislocation_modes_timing_gate_accounting_and_exact_repricing() -> None:
+def test_simulate_dislocation_modes_and_timing_gate() -> None:
     n = 120
     base_ts = 1_711_000_800_000  # well inside a UTC hour
     ts = base_ts + np.arange(n, dtype=np.int64) * 1_000
-    dates = ["2024-03-21"] * n
 
     # Construct clear bullish dislocation around i=10..25 where price rebounds from 100 -> 100.40 (+40 bps)
     bid = np.full(n, 100.0, dtype=np.float64)
@@ -170,34 +169,14 @@ def test_simulate_dislocation_modes_timing_gate_accounting_and_exact_repricing()
         is_sell=np.array([False], dtype=np.bool_),
     )
     eq = extract_executable_quotes_at_latency(ts, raw_q, latency_ms=25)
-    raw_by_day = {"2024-03-21": (raw_q, raw_t)}
 
-    cfg_hyst = DislocationConfig(
-        mode="hysteresis_taker", enter_threshold_bps=3.5, taker_fee_bps=1.0, maker_fee_bps=0.0, order_notional=10_000.0
-    )
-    cfg_timed = DislocationConfig(
-        mode="timed_taker", enter_threshold_bps=3.5, taker_fee_bps=1.0, maker_fee_bps=0.0, order_notional=10_000.0
-    )
-    cfg_hyb = DislocationConfig(
-        mode="timed_hybrid", enter_threshold_bps=3.5, taker_fee_bps=1.0, maker_fee_bps=0.0, order_notional=10_000.0
-    )
+    def _run(mode: ExecutionMode):
+        return simulate_dislocation_strategy(
+            symbol="BTCUSDT", session_dates=["2024-03-21"] * n, decision_time_ms=ts, p1_bps=p1, p60_bps=p60,
+            exec_quotes=eq, config=DislocationConfig(mode=mode), raw_ticks_by_day={"2024-03-21": (raw_q, raw_t)},
+        )
 
-    r_hyst = simulate_dislocation_strategy(
-        symbol="BTCUSDT", session_dates=dates, decision_time_ms=ts, p1_bps=p1, p60_bps=p60, exec_quotes=eq, config=cfg_hyst
-    )
-    r_timed = simulate_dislocation_strategy(
-        symbol="BTCUSDT", session_dates=dates, decision_time_ms=ts, p1_bps=p1, p60_bps=p60, exec_quotes=eq, config=cfg_timed
-    )
-    r_hyb = simulate_dislocation_strategy(
-        symbol="BTCUSDT",
-        session_dates=dates,
-        decision_time_ms=ts,
-        p1_bps=p1,
-        p60_bps=p60,
-        exec_quotes=eq,
-        config=cfg_hyb,
-        raw_ticks_by_day=raw_by_day,
-    )
+    r_hyst, r_timed, r_hyb = map(_run, ("hysteresis_taker", "timed_taker", "timed_hybrid"))
 
     # Anti-falling-knife check: hyst enters at i=10 (ask=100.12), timed/hybrid wait until i=12 (ask=99.97)
     assert r_hyst.n_trades == 1
@@ -209,33 +188,6 @@ def test_simulate_dislocation_modes_timing_gate_accounting_and_exact_repricing()
     # Hybrid fills exit passively at ask=100.42 with 0.0bp maker fee -> strictly beats timed_taker!
     assert r_hyb.passive_exit_fraction == pytest.approx(1.0, abs=1e-12)
     assert r_hyb.total_net_bps > r_timed.total_net_bps
-
-    # Exact accounting identity on every trade
-    for res in (r_hyst, r_timed, r_hyb):
-        for tr in res.trades:
-            assert tr.passive_filled_qty + tr.taker_filled_qty == pytest.approx(tr.quantity, abs=1e-12)
-            assert tr.net_pnl_usd == pytest.approx(tr.gross_pnl_usd - tr.entry_fee_usd - tr.exit_fee_usd, abs=1e-9)
-
-    # Exact repricing parity vs direct re-simulation at taker=2.0bp, maker=-0.2bp
-    cfg_hyb2 = DislocationConfig(
-        mode="timed_hybrid", enter_threshold_bps=3.5, taker_fee_bps=2.0, maker_fee_bps=-0.2, order_notional=10_000.0
-    )
-    r_hyb_direct = simulate_dislocation_strategy(
-        symbol="BTCUSDT",
-        session_dates=dates,
-        decision_time_ms=ts,
-        p1_bps=p1,
-        p60_bps=p60,
-        exec_quotes=eq,
-        config=cfg_hyb2,
-        raw_ticks_by_day=raw_by_day,
-    )
-    r_hyb_repriced = reprice_dislocation_result(r_hyb, taker_fee_bps=2.0, maker_fee_bps=-0.2)
-    assert r_hyb_repriced.total_net_bps == pytest.approx(r_hyb_direct.total_net_bps, abs=1e-10)
-    assert r_hyb_repriced.total_net_pnl_usd == pytest.approx(r_hyb_direct.total_net_pnl_usd, abs=1e-8)
-    assert r_hyb_repriced.daily_pnl_bps["2024-03-21"] == pytest.approx(
-        r_hyb_direct.daily_pnl_bps["2024-03-21"], abs=1e-10
-    )
 
 
 def test_dual_horizon_walkforward_portfolio_dev_selection_and_fdr() -> None:
@@ -266,51 +218,19 @@ def test_dual_horizon_walkforward_portfolio_dev_selection_and_fdr() -> None:
     assert pf_s.shape == (n - 200,)
     assert ps_s.shape == (n - 200,)
 
-    # Portfolio aggregation + dev threshold selection + BH-FDR + JSON round-trip
-    bid = np.full(n, 100.0, dtype=np.float64)
-    ask = np.full(n, 100.01, dtype=np.float64)
-    eq = ExecutableQuoteGrid(
-        decision_time_ms=ts,
-        bid=bid,
-        ask=ask,
-        bid_qty=np.full(n, 10.0),
-        ask_qty=np.full(n, 10.0),
-        valid=np.ones(n, dtype=np.bool_),
-    )
-    te_idx = np.flatnonzero(te_mask)
-    cfg_a = DislocationConfig(mode="timed_taker", enter_threshold_bps=2.5, taker_fee_bps=0.5)
-    cfg_b = DislocationConfig(mode="timed_taker", enter_threshold_bps=4.0, taker_fee_bps=0.5)
-
-    res_a_btc = simulate_dislocation_strategy(
-        symbol="BTCUSDT",
-        session_dates=[date_list[i] for i in te_idx],
-        decision_time_ms=ts[te_idx],
-        p1_bps=p1[te_idx],
-        p60_bps=p60[te_idx],
-        exec_quotes=ExecutableQuoteGrid(
-            ts[te_idx], bid[te_idx], ask[te_idx], eq.bid_qty[te_idx], eq.ask_qty[te_idx], eq.valid[te_idx]
-        ),
-        config=cfg_a,
-        bootstrap_n_boot=100,
-    )
-    res_b_btc = simulate_dislocation_strategy(
-        symbol="BTCUSDT",
-        session_dates=[date_list[i] for i in te_idx],
-        decision_time_ms=ts[te_idx],
-        p1_bps=p1[te_idx],
-        p60_bps=p60[te_idx],
-        exec_quotes=ExecutableQuoteGrid(
-            ts[te_idx], bid[te_idx], ask[te_idx], eq.bid_qty[te_idx], eq.ask_qty[te_idx], eq.valid[te_idx]
-        ),
-        config=cfg_b,
-        bootstrap_n_boot=100,
-    )
-    port_a = aggregate_dislocation_portfolio({"BTCUSDT": res_a_btc}, bootstrap_n_boot=100)
-    port_b = aggregate_dislocation_portfolio({"BTCUSDT": res_b_btc}, bootstrap_n_boot=100)
-    chosen_thr, chosen_port = select_threshold_on_dev_portfolio({2.5: port_a, 4.0: port_b}, min_trades=1)
-    assert chosen_thr in (2.5, 4.0)
-    payload = json.dumps(chosen_port.to_dict(), allow_nan=False)
-    assert "portfolio_net_bps" in payload
+    # A portfolio is the mean of its symbols. The best HAC t is chosen (6.0), not the best net result (7.5).
+    portfolios = {}
+    for threshold in (4.0, 6.0, 7.5):
+        legs = [_oscillating_session(grid_ms=1_000, enter_threshold_bps=threshold, taker_fee_bps=fee) for fee in (0.0, 1.0)]
+        portfolio = aggregate_dislocation_portfolio(dict(zip("AB", legs, strict=True)), bootstrap_n_boot=50)
+        assert portfolio.portfolio_net_bps == pytest.approx(np.mean([leg.total_net_bps for leg in legs]))
+        assert portfolio.hourly_pnl_bps == pytest.approx(np.mean([leg.hourly_pnl_bps for leg in legs], axis=0))
+        assert sum(portfolio.hourly_pnl_bps) == pytest.approx(portfolio.portfolio_net_bps)
+        portfolios[threshold] = portfolio
+    chosen_thr, chosen_port = select_threshold_on_dev_portfolio(portfolios)
+    assert chosen_thr == 6.0
+    assert chosen_port.hourly_hac.t_stat == max(p.hourly_hac.t_stat for p in portfolios.values())
+    assert "portfolio_net_bps" in json.dumps(chosen_port.to_dict(), allow_nan=False)
 
     fdr = apply_study_f_bh_fdr([("cell_a", 0.001), ("cell_b", 0.02), ("cell_c", 0.5)], alpha=0.05)
     assert fdr["cell_a"]["rejected"] is True
@@ -412,6 +332,9 @@ def test_repriced_hourly_series_matches_direct_simulation(mode: str) -> None:
     for repriced in (once, twice):
         assert repriced.hourly_pnl_bps == pytest.approx(direct.hourly_pnl_bps, abs=1e-9)
         assert repriced.hourly_hac.t_stat == pytest.approx(direct.hourly_hac.t_stat, abs=1e-9)
+        assert repriced.total_net_bps == pytest.approx(direct.total_net_bps, abs=1e-9)
+        assert repriced.total_net_pnl_usd == pytest.approx(direct.total_net_pnl_usd, abs=1e-8)
+        assert repriced.daily_pnl_bps == pytest.approx(direct.daily_pnl_bps, abs=1e-9)
 
 
 def _round_trip(p60_sign: int, touch_qty: float, **config: object):

@@ -31,6 +31,8 @@ from lob_forge.market_maker import (
 
 PORTFOLIO_MODES = frozenset({"isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"})
 _INF_TS = 1 << 62
+_HEDGE_MAX_WALK_LEVELS = 10
+_MIN_BETA_OBSERVATIONS = 10
 
 
 @dataclass(frozen=True)
@@ -70,9 +72,6 @@ class HedgeFillArrays:
     side: NDArray[np.int8]
     qty: NDArray[np.float64]
     exec_price: NDArray[np.float64]
-    mid_price: NDArray[np.float64]
-    spread_cost_usd: NDArray[np.float64]
-    fee_usd: NDArray[np.float64]
     net_beta_delta_before_usd: NDArray[np.float64]
     net_beta_delta_after_usd: NDArray[np.float64]
 
@@ -96,9 +95,6 @@ class PortfolioMMConfig:
     hedge_target_usd: float = 0.0
     hedge_cooldown_ms: int = 1_000
     hedge_taker_fee_bps: float = 2.0
-    hedge_latency_ms: int | None = None
-    hedge_max_clip_usd: float | None = None
-    hedge_max_walk_levels: int = 10
     initial_capital: float = 150_000.0
     flatten_at_end: bool = True
     periods_per_year: float = 365.0
@@ -253,11 +249,7 @@ def validate_portfolio_config(config: PortfolioMMConfig, symbols: Sequence[str])
                 "{'naive_mm', 'inventory_mm', 'alpha_skew_mm'}, got "
                 f"'{sym_cfg.strategy}'"
             )
-        if (
-            getattr(sym_cfg, "passive_offset_ticks", 0) != 0
-            or getattr(sym_cfg, "vol_spread_mult", 0.0) != 0.0
-            or getattr(sym_cfg, "min_spread_bps", 0.0) != 0.0
-        ):
+        if sym_cfg.passive_offset_ticks != 0 or sym_cfg.vol_spread_mult != 0.0 or sym_cfg.min_spread_bps != 0.0:
             raise ValueError(
                 f"{sym}: portfolio_mm requires passive_offset_ticks=0, vol_spread_mult=0.0, "
                 "and min_spread_bps=0.0 (use base_half_spread_bps / inventory_risk_aversion)"
@@ -278,19 +270,9 @@ def validate_portfolio_config(config: PortfolioMMConfig, symbols: Sequence[str])
         raise ValueError("hedge_cooldown_ms must be non-negative")
     if not math.isfinite(config.hedge_taker_fee_bps) or config.hedge_taker_fee_bps < 0.0:
         raise ValueError("hedge_taker_fee_bps must be finite and non-negative")
-    if config.hedge_latency_ms is not None and config.hedge_latency_ms < 0:
-        raise ValueError("hedge_latency_ms must be None or non-negative")
-    if config.hedge_max_clip_usd is not None and (
-        not math.isfinite(config.hedge_max_clip_usd) or config.hedge_max_clip_usd <= 0.0
-    ):
-        raise ValueError("hedge_max_clip_usd must be None or finite positive")
-    if config.hedge_max_walk_levels < 1:
-        raise ValueError("hedge_max_walk_levels must be >= 1")
 
     if not math.isfinite(config.initial_capital) or config.initial_capital <= 0.0:
         raise ValueError("initial_capital must be finite and positive")
-    if not math.isfinite(config.periods_per_year) or config.periods_per_year <= 0.0:
-        raise ValueError("periods_per_year must be finite and positive")
     if config.equity_sample_interval_ms <= 0:
         raise ValueError("equity_sample_interval_ms must be positive")
 
@@ -312,9 +294,6 @@ def estimate_causal_betas(
     hedge_symbol: str = "BTCUSDT",
     return_interval_ms: int = 60_000,
     cutoff_ts_ms: int | None = None,
-    max_quote_age_ms: int | None = None,
-    min_observations: int = 10,
-    beta_clip: tuple[float, float] | None = None,
 ) -> CausalBetaEstimate:
     """Estimate strictly causal OLS mid-return betas against `hedge_symbol`.
 
@@ -327,14 +306,6 @@ def estimate_causal_betas(
     """
     if return_interval_ms <= 0:
         raise ValueError("return_interval_ms must be positive")
-    if min_observations < 2:
-        raise ValueError("min_observations must be >= 2")
-    if max_quote_age_ms is not None and max_quote_age_ms < 0:
-        raise ValueError("max_quote_age_ms must be None or non-negative")
-    if beta_clip is not None and (
-        not (math.isfinite(beta_clip[0]) and math.isfinite(beta_clip[1])) or beta_clip[0] > beta_clip[1]
-    ):
-        raise ValueError("beta_clip must be a finite (low, high) pair with low <= high")
 
     session_list: list[Mapping[str, RawTickStream | PreparedTickStream]] = (
         [streams] if isinstance(streams, Mapping) else list(streams)
@@ -406,11 +377,6 @@ def estimate_causal_betas(
             idx_h = np.searchsorted(h_ts, grid, side="right") - 1
             idx_s = np.searchsorted(s_ts, grid, side="right") - 1
             valid_pt = (idx_h >= 0) & (idx_s >= 0)
-            if max_quote_age_ms is not None:
-                age_h = grid - h_ts[np.maximum(idx_h, 0)]
-                age_s = grid - s_ts[np.maximum(idx_s, 0)]
-                valid_pt &= (age_h <= max_quote_age_ms) & (age_s <= max_quote_age_ms)
-
             valid_pair = valid_pt[1:] & valid_pt[:-1]
             if not bool(np.any(valid_pair)):
                 continue
@@ -460,7 +426,7 @@ def estimate_causal_betas(
         rs_all = np.concatenate(pooled_r_s[sym])
         n_obs = len(rh_all)
         n_observations[sym] = n_obs
-        if n_obs < min_observations:
+        if n_obs < _MIN_BETA_OBSERVATIONS:
             betas[sym] = 1.0
             r_squared[sym] = 0.0
             correlations[sym] = 0.0
@@ -478,8 +444,6 @@ def estimate_causal_betas(
 
         cov_hs = float(np.dot(rh_d, rs_d))
         beta_val = cov_hs / var_h
-        if beta_clip is not None:
-            beta_val = max(beta_clip[0], min(beta_clip[1], beta_val))
         corr = cov_hs / math.sqrt(var_h * var_s) if var_s > 1e-24 else 0.0
         corr = max(-1.0, min(1.0, corr))
         betas[sym] = beta_val
@@ -507,18 +471,15 @@ def _compute_taker_walk_price(
     ask: float,
     touch_qty: float,
     tick_size: float,
-    max_walk_levels: int,
 ) -> float:
     """Conservative L1 touch + linear deeper-level walk VWAP for a taker market order.
 
     - Fits within L1 touch (`qty <= touch_qty`): executes cleanly at `ask` (buy) or `bid` (sell).
     - Exceeds L1 touch (`qty > touch_qty`): fills `touch_qty` at touch, then walks discrete
       levels spaced by `step = max(tick_size, ask - bid)` each holding `touch_qty` depth,
-      capped at `max_walk_levels` deeper levels.
+      capped at `_HEDGE_MAX_WALK_LEVELS` deeper levels.
     """
     touch_px = ask if side > 0 else bid
-    if qty <= 0.0:
-        return touch_px
     step_px = max(tick_size, ask - bid)
     if touch_qty <= 1e-12:
         raw_px = touch_px + side * step_px
@@ -529,14 +490,14 @@ def _compute_taker_walk_price(
     rem = qty - touch_qty
     notional = touch_qty * touch_px
     level = 1
-    while rem > 1e-12 and level < max_walk_levels:
+    while rem > 1e-12 and level < _HEDGE_MAX_WALK_LEVELS:
         take = touch_qty if rem > touch_qty else rem
         lvl_px = max(tick_size, touch_px + side * level * step_px)
         notional += take * lvl_px
         rem -= take
         level += 1
     if rem > 1e-12:
-        cap_px = max(tick_size, touch_px + side * max_walk_levels * step_px)
+        cap_px = max(tick_size, touch_px + side * _HEDGE_MAX_WALK_LEVELS * step_px)
         notional += rem * cap_px
     return notional / qty
 
@@ -1215,9 +1176,9 @@ def _decide_asset_quotes(
                 and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
             ):
                 raw_bid = cur_bid + tick_size
-            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) * tick_size
+            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) / tick_inv
             if snapped_bid >= cur_ask - 1e-12:
-                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) / tick_inv
             desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
         desired_ask: float | None
@@ -1235,9 +1196,9 @@ def _decide_asset_quotes(
                 and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
             ):
                 raw_ask = cur_ask - tick_size
-            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) * tick_size
+            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) / tick_inv
             if snapped_ask <= cur_bid + 1e-12:
-                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) / tick_inv
             desired_ask = snapped_ask
 
         bid_room = max_inv - inv_notional
@@ -1306,9 +1267,9 @@ def _decide_asset_quotes(
                 or (improve_touch_on_port_skew and q_frac <= -0.5 and not adverse_bid)
             ):
                 raw_bid = cur_bid + tick_size
-            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) * tick_size
+            snapped_bid = _floor(raw_bid * tick_inv + 1e-9) / tick_inv
             if snapped_bid >= cur_ask - 1e-12:
-                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                snapped_bid = _floor((cur_ask - tick_size) * tick_inv + 1e-9) / tick_inv
             desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
         if inv_notional <= -max_inv or port_ask_capped or (adverse_ask and st.pull_adverse):
@@ -1325,9 +1286,9 @@ def _decide_asset_quotes(
                 or (improve_touch_on_port_skew and q_frac >= 0.5 and not adverse_ask)
             ):
                 raw_ask = cur_ask - tick_size
-            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) * tick_size
+            snapped_ask = _ceil(raw_ask * tick_inv - 1e-9) / tick_inv
             if snapped_ask <= cur_bid + 1e-12:
-                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                snapped_ask = _ceil((cur_bid + tick_size) * tick_inv - 1e-9) / tick_inv
             desired_ask = snapped_ask
 
     refresh_ms = st.quote_refresh_ms
@@ -1521,7 +1482,6 @@ def _compute_markout_curves_local(
     dict[int, float],
     dict[int, float],
     dict[int, int],
-    NDArray[np.float64],
 ]:
     markout_bps: dict[int, float] = {}
     adverse_selection_bps: dict[int, float] = {}
@@ -1543,7 +1503,6 @@ def _compute_markout_curves_local(
             realized_spread_bps,
             net_realized_spread_bps,
             markout_counts,
-            np.empty(0, dtype=np.float64),
         )
 
     side_f = fill_side.astype(np.float64)
@@ -1593,7 +1552,6 @@ def _compute_markout_curves_local(
         realized_spread_bps,
         net_realized_spread_bps,
         markout_counts,
-        half_spread_arr,
     )
 
 
@@ -1710,7 +1668,6 @@ def _finalize_asset_result(
         realized_spread_bps,
         net_realized_spread_bps,
         markout_counts,
-        fill_half_spread_arr,
     ) = _compute_markout_curves_local(
         raw_quote_ts_ms=st.raw.quote_ts_ms,
         raw_bid=st.raw.bid,
@@ -1731,7 +1688,6 @@ def _finalize_asset_result(
             fill_price=fill_price_arr,
             fill_qty=fill_qty_arr,
             fill_mid=fill_mid_arr,
-            fill_half_spread_bps=fill_half_spread_arr,
             fill_during_cancel_flight=fill_cxl_arr,
         )
         if return_fills
@@ -1862,13 +1818,11 @@ def _simulate_portfolio_with_buffers(
     n_assets = len(assets)
     hedge_idx = symbols.index(config.hedge_symbol)
     hedge_st = assets[hedge_idx]
-    hedge_lat = config.hedge_latency_ms if config.hedge_latency_ms is not None else hedge_st.order_lat
+    hedge_lat = hedge_st.order_lat
     hedge_taker_fee_rate = config.hedge_taker_fee_bps / 10_000.0
     hedge_trigger = config.hedge_trigger_usd
     hedge_target = config.hedge_target_usd
     hedge_cooldown = config.hedge_cooldown_ms
-    hedge_max_clip = config.hedge_max_clip_usd
-    hedge_max_walk = config.hedge_max_walk_levels
 
     portfolio_aware = config.mode != "isolated_mm"
     enable_hedging = config.mode == "portfolio_btc_hedge_mm"
@@ -1924,9 +1878,6 @@ def _simulate_portfolio_with_buffers(
     hf_side: list[int] = []
     hf_qty: list[float] = []
     hf_px: list[float] = []
-    hf_mid: list[float] = []
-    hf_spread: list[float] = []
-    hf_fee: list[float] = []
     hf_delta_before: list[float] = []
     hf_delta_after: list[float] = []
 
@@ -1969,7 +1920,6 @@ def _simulate_portfolio_with_buffers(
     next_sample_ts = port_first_ts + sample_step_ms
 
     events_processed = 0
-    is_three_assets = n_assets == 3
 
     def _recompute_portfolio_state() -> tuple[float, float, float]:
         net_d = 0.0
@@ -2030,7 +1980,6 @@ def _simulate_portfolio_with_buffers(
             ask=hedge_st.cur_ask,
             touch_qty=touch_qty,
             tick_size=hedge_st.tick_size,
-            max_walk_levels=hedge_max_walk,
         )
         notional = h_qty * exec_px
         fee = notional * hedge_taker_fee_rate
@@ -2060,9 +2009,6 @@ def _simulate_portfolio_with_buffers(
             hf_side.append(h_side)
             hf_qty.append(h_qty)
             hf_px.append(exec_px)
-            hf_mid.append(hedge_st.cur_mid)
-            hf_spread.append(spread_slip)
-            hf_fee.append(fee)
             hf_delta_before.append(delta_before)
             hf_delta_after.append(net_beta_delta)
         return True
@@ -2083,11 +2029,6 @@ def _simulate_portfolio_with_buffers(
             return False
 
         reduction_usd = abs_d - hedge_target
-        if hedge_max_clip is not None and reduction_usd > hedge_max_clip:
-            reduction_usd = hedge_max_clip
-        if reduction_usd <= 0.0 or hedge_st.cur_mid <= 0.0:
-            return False
-
         qty = math.floor((reduction_usd / hedge_st.cur_mid) * hedge_st.lot_inv + 1e-12) * hedge_st.lot_size
         if qty <= 0.0:
             return False
@@ -2127,37 +2068,11 @@ def _simulate_portfolio_with_buffers(
 
     # --- Main Chronological Multi-Asset Event Loop ---
     while True:
-        if is_three_assets:
-            c0 = a_cand_ts[0]
-            c1 = a_cand_ts[1]
-            c2 = a_cand_ts[2]
-            if c0 <= c1:
-                if c0 <= c2:
-                    best_ts = c0
-                    best_asset = 0
-                else:
-                    best_ts = c2
-                    best_asset = 2
-            elif c1 <= c2:
-                best_ts = c1
-                best_asset = 1
-            else:
-                best_ts = c2
-                best_asset = 2
-            best_kind = a_cand_kind[best_asset]
-        else:
-            best_ts = _INF_TS
-            best_asset = -1
-            best_kind = 3
-            for idx in range(n_assets):
-                c_ts = a_cand_ts[idx]
-                if c_ts < best_ts:
-                    best_ts = c_ts
-                    best_asset = idx
-                    best_kind = a_cand_kind[idx]
-
+        best_ts = min(a_cand_ts)
         if best_ts >= _INF_TS:
             break
+        best_asset = a_cand_ts.index(best_ts)  # The first asset wins a tie.
+        best_kind = a_cand_kind[best_asset]
 
         if enable_hedging:
             h_timer = hedge_pend_act_ts if hedge_pend_act_ts < hedge_cooldown_wake_ts else hedge_cooldown_wake_ts
@@ -2175,19 +2090,14 @@ def _simulate_portfolio_with_buffers(
             abs_gross_inv_integral += gross_inv_usd * dt_port
             abs_nb = net_beta_delta if net_beta_delta >= 0.0 else -net_beta_delta
             abs_net_beta_integral += abs_nb * dt_port
-            if gross_inv_usd > peak_abs_gross_inv:
-                peak_abs_gross_inv = gross_inv_usd
-            if abs_nb > peak_abs_net_beta:
-                peak_abs_net_beta = abs_nb
 
-            if ev_ts >= next_sample_ts:
-                while ev_ts >= next_sample_ts:
-                    sampled_ts.append(next_sample_ts)
-                    sampled_eq.append(port_equity)
-                    sampled_delta.append(net_beta_delta)
-                    sampled_gross.append(gross_inv_usd)
-                    sampled_fees.append(_maker_booked())
-                    next_sample_ts += sample_step_ms
+            while ev_ts >= next_sample_ts:
+                sampled_ts.append(next_sample_ts)
+                sampled_eq.append(port_equity)
+                sampled_delta.append(net_beta_delta)
+                sampled_gross.append(gross_inv_usd)
+                sampled_fees.append(_maker_booked())
+                next_sample_ts += sample_step_ms
 
             # An hour or day without events still gets its own zero bucket, as it would in uncoalesced replay.
             while ev_ts >= port_next_day_ts:
@@ -2219,10 +2129,8 @@ def _simulate_portfolio_with_buffers(
             timer_post_h = _sync_gap_for_timer(hedge_st, ev_ts)
             executed = _execute_due_hedge(ev_ts)
             if executed:
-                if _maybe_submit_hedge(ev_ts):
-                    executed = True
+                _maybe_submit_hedge(ev_ts)
             elif ev_ts >= hedge_cooldown_wake_ts:
-                hedge_cooldown_wake_ts = _INF_TS
                 executed = _maybe_submit_hedge(ev_ts)
             if executed:
                 _decide_asset_quotes(
@@ -2250,8 +2158,6 @@ def _simulate_portfolio_with_buffers(
             inv_n_now = st.inv_qty * st.cur_mid
             abs_inv_now = inv_n_now if inv_n_now >= 0.0 else -inv_n_now
             st.abs_inv_time_integral += abs_inv_now * dt
-            if abs_inv_now > st.peak_abs_inv_notional:
-                st.peak_abs_inv_notional = abs_inv_now
             st.prev_ts = ev_ts
 
             while ev_ts >= st.next_day_ts:
@@ -2802,9 +2708,6 @@ def _simulate_portfolio_with_buffers(
             side=np.asarray(hf_side, dtype=np.int8),
             qty=np.asarray(hf_qty, dtype=np.float64),
             exec_price=np.asarray(hf_px, dtype=np.float64),
-            mid_price=np.asarray(hf_mid, dtype=np.float64),
-            spread_cost_usd=np.asarray(hf_spread, dtype=np.float64),
-            fee_usd=np.asarray(hf_fee, dtype=np.float64),
             net_beta_delta_before_usd=np.asarray(hf_delta_before, dtype=np.float64),
             net_beta_delta_after_usd=np.asarray(hf_delta_after, dtype=np.float64),
         )

@@ -35,6 +35,7 @@ _DEFAULT_EVENT_ALPHA_WEIGHTS: tuple[float, ...] = (
 )
 
 EventOfiTransform = Literal["signed_log", "rolling_mean_depth"]
+_STRATEGY_CODES = {"naive_mm": 0, "inventory_mm": 1, "alpha_skew_mm": 2, "queue_preserve_mm": 3}
 
 
 @dataclass(frozen=True)
@@ -73,21 +74,6 @@ class RawTickStream:
             trade_is_sell=np.asarray(trades.is_sell, dtype=np.bool_),
         )
 
-    @classmethod
-    def from_raw_dict(cls, data: dict[str, Any]) -> RawTickStream:
-        """Build from `data_pipeline.export_raw_ticks(quotes, trades)` dictionary."""
-        return cls(
-            quote_ts_ms=np.asarray(data["ts"], dtype=np.int64),
-            bid=np.asarray(data["bid"], dtype=np.float64),
-            ask=np.asarray(data["ask"], dtype=np.float64),
-            bid_qty=np.asarray(data["bid_qty"], dtype=np.float64),
-            ask_qty=np.asarray(data["ask_qty"], dtype=np.float64),
-            trade_ts_ms=np.asarray(data.get("trade_ts", np.empty(0, dtype=np.int64)), dtype=np.int64),
-            trade_price=np.asarray(data.get("trade_price", np.empty(0, dtype=np.float64)), dtype=np.float64),
-            trade_qty=np.asarray(data.get("trade_qty", np.empty(0, dtype=np.float64)), dtype=np.float64),
-            trade_is_sell=np.asarray(data.get("trade_is_sell", np.empty(0, dtype=np.bool_)), dtype=np.bool_),
-        )
-
 
 @dataclass(frozen=True)
 class AlphaSignalStream:
@@ -102,19 +88,6 @@ class AlphaSignalStream:
     signal_ts_ms: NDArray[np.int64]
     alpha_bps: NDArray[np.float64]
     vol_bps: NDArray[np.float64] | None = None
-
-    @classmethod
-    def from_tuple(
-        cls,
-        arrays: tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64] | None],
-    ) -> AlphaSignalStream:
-        """Build directly from `models.generate_oos_walk_forward_alpha(...)` output."""
-        sig_ts, alpha, vol = arrays
-        return cls(
-            signal_ts_ms=np.asarray(sig_ts, dtype=np.int64),
-            alpha_bps=np.asarray(alpha, dtype=np.float64),
-            vol_bps=None if vol is None else np.asarray(vol, dtype=np.float64),
-        )
 
 
 @dataclass(frozen=True)
@@ -137,7 +110,6 @@ class PreparedTickStream:
     is_coalesced_gap: NDArray[np.bool_]
     raw_bid_drop_ratio: NDArray[np.float64]
     raw_ask_drop_ratio: NDArray[np.float64]
-    signal_ts_ms: NDArray[np.int64]
 
 
 @dataclass(frozen=True)
@@ -181,7 +153,6 @@ class MarketMakerFillArrays:
     fill_price: NDArray[np.float64]
     fill_qty: NDArray[np.float64]
     fill_mid: NDArray[np.float64]
-    fill_half_spread_bps: NDArray[np.float64]
     fill_during_cancel_flight: NDArray[np.bool_]
 
 
@@ -376,7 +347,7 @@ def validate_tick_stream(stream: RawTickStream) -> None:
 
 
 def validate_config(config: MarketMakerConfig) -> None:
-    if config.strategy not in {"naive_mm", "inventory_mm", "alpha_skew_mm", "queue_preserve_mm"}:
+    if config.strategy not in _STRATEGY_CODES:
         raise ValueError("strategy must be 'naive_mm', 'inventory_mm', 'alpha_skew_mm', or 'queue_preserve_mm'")
     finite_positive = (
         config.quote_notional,
@@ -499,7 +470,6 @@ def prepare_tick_stream(
             is_coalesced_gap=np.zeros(n_q, dtype=np.bool_),
             raw_bid_drop_ratio=raw_bid_drop_ratio,
             raw_ask_drop_ratio=raw_ask_drop_ratio,
-            signal_ts_ms=s_ts,
         )
 
     keep = np.zeros(n_q, dtype=np.bool_)
@@ -546,7 +516,6 @@ def prepare_tick_stream(
         is_coalesced_gap=is_gap,
         raw_bid_drop_ratio=raw_bid_drop_ratio,
         raw_ask_drop_ratio=raw_ask_drop_ratio,
-        signal_ts_ms=s_ts,
     )
 
 
@@ -733,17 +702,12 @@ def _simulate_with_buffers(
         s_vol_list = None
 
     # Hoist all config parameters to local variables for hot-loop speed.
-    if config.strategy == "naive_mm":
-        strategy_code = 0
-    elif config.strategy == "inventory_mm":
-        strategy_code = 1
-    elif config.strategy == "alpha_skew_mm":
-        strategy_code = 2
-    else:
-        strategy_code = 3
+    strategy_code = _STRATEGY_CODES[config.strategy]
     quote_notional = config.quote_notional
     max_inv_notional = config.max_inventory_notional
     tick_size = config.tick_size
+    # Snapped prices are ticks / tick_inv, not ticks * tick_size: 290001 / 10.0 is the 29000.1 of the
+    # archive, while 290001 * 0.1 is one float above it and turns a trade at our bid into a trade-through.
     tick_inv = 1.0 / tick_size
     half_tick = 0.5 * tick_size
     lot_size = config.lot_size
@@ -1636,9 +1600,9 @@ def _simulate_with_buffers(
                     and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
                 ):
                     raw_bid = cur_bid + tick_size
-                snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) * tick_size
+                snapped_bid = math.floor(raw_bid * tick_inv + 1e-9) / tick_inv
                 if snapped_bid >= cur_ask - 1e-12:
-                    snapped_bid = math.floor((cur_ask - tick_size) * tick_inv + 1e-9) * tick_size
+                    snapped_bid = math.floor((cur_ask - tick_size) * tick_inv + 1e-9) / tick_inv
                 desired_bid = snapped_bid if snapped_bid > 0.0 else None
 
             # Reconcile BID side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
@@ -1763,9 +1727,9 @@ def _simulate_with_buffers(
                     and (cur_ask - cur_bid) >= 2.0 * tick_size - 1e-9
                 ):
                     raw_ask = cur_ask - tick_size
-                snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) * tick_size
+                snapped_ask = math.ceil(raw_ask * tick_inv - 1e-9) / tick_inv
                 if snapped_ask <= cur_bid + 1e-12:
-                    snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) * tick_size
+                    snapped_ask = math.ceil((cur_bid + tick_size) * tick_inv - 1e-9) / tick_inv
                 desired_ask = snapped_ask
 
             # Reconcile ASK side (preserve queue priority if price unchanged or front-of-queue hysteresis active)
@@ -1978,7 +1942,6 @@ def _simulate_with_buffers(
         realized_spread_bps,
         net_realized_spread_bps,
         markout_counts,
-        fill_half_spread_arr,
     ) = _compute_markout_curves(
         raw_quote_ts_ms=raw_stream.quote_ts_ms,
         raw_bid=raw_stream.bid,
@@ -1999,7 +1962,6 @@ def _simulate_with_buffers(
             fill_price=fill_price_arr,
             fill_qty=fill_qty_arr,
             fill_mid=fill_mid_arr,
-            fill_half_spread_bps=fill_half_spread_arr,
             fill_during_cancel_flight=fill_cxl_arr,
         )
         if return_fills
@@ -2060,7 +2022,6 @@ def compare_mm_strategies(
     *,
     base_config: MarketMakerConfig,
     strategies: tuple[str, ...] = ("naive_mm", "inventory_mm", "alpha_skew_mm"),
-    return_fills: bool = False,
 ) -> dict[str, MarketMakerResult]:
     """Run clean A/B attribution across strategies on the exact same prepared tick stream."""
     prepared = (
@@ -2103,7 +2064,7 @@ def compare_mm_strategies(
             vol_spread_mult=base_config.vol_spread_mult,
             min_spread_bps=base_config.min_spread_bps,
         )
-        results[strategy] = _simulate_with_buffers(buffers, cfg, signals=signals, return_fills=return_fills)
+        results[strategy] = _simulate_with_buffers(buffers, cfg, signals=signals)
     return results
 
 
@@ -2351,7 +2312,6 @@ def _compute_markout_curves(
     dict[int, float],
     dict[int, float],
     dict[int, int],
-    NDArray[np.float64],
 ]:
     markout_bps: dict[int, float] = {}
     adverse_selection_bps: dict[int, float] = {}
@@ -2373,7 +2333,6 @@ def _compute_markout_curves(
             realized_spread_bps,
             net_realized_spread_bps,
             markout_counts,
-            np.empty(0, dtype=np.float64),
         )
 
     side_f = fill_side.astype(np.float64)
@@ -2425,7 +2384,6 @@ def _compute_markout_curves(
         realized_spread_bps,
         net_realized_spread_bps,
         markout_counts,
-        half_spread_arr,
     )
 
 
@@ -2436,11 +2394,6 @@ def _sharpe(values: list[float], *, periods_per_year: float = 365.0) -> float:
     variance = sum((val - mean) ** 2 for val in values) / (len(values) - 1)
     std = math.sqrt(max(0.0, variance))
     return mean / std * math.sqrt(periods_per_year) if std > 0.0 else 0.0
-
-
-# ---------------------------------------------------------------------------
-# Event-Driven Sub-Second Causal Alpha Stream
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -2664,14 +2617,10 @@ def _extract_event_alpha_features(
         e_ask = np.where(a_curr > a_prev, -aq_prev, np.where(a_curr == a_prev, aq_curr - aq_prev, aq_curr))
         raw_ofi[1:] = e_bid - e_ask
 
-    cum_ofi = np.empty(n_q + 1, dtype=np.float64)
-    cum_ofi[0] = 0.0
-    np.cumsum(raw_ofi, out=cum_ofi[1:])
+    cum_ofi = np.insert(np.cumsum(raw_ofi), 0, 0.0)
 
     tob_depth = 0.5 * (bid_qty + ask_qty)
-    cum_depth = np.empty(n_q + 1, dtype=np.float64)
-    cum_depth[0] = 0.0
-    np.cumsum(tob_depth, out=cum_depth[1:])
+    cum_depth = np.insert(np.cumsum(tob_depth), 0, 0.0)
 
     q_start_depth = np.searchsorted(q_ts, d_ts - depth_window_ms, side="left")
     depth_counts = q_end - q_start_depth
@@ -2701,13 +2650,8 @@ def _extract_event_alpha_features(
     if n_t > 0:
         t_qty = stream.trade_qty
         t_signed = np.where(stream.trade_is_sell, -t_qty, t_qty)
-        cum_t_signed = np.empty(n_t + 1, dtype=np.float64)
-        cum_t_signed[0] = 0.0
-        np.cumsum(t_signed, out=cum_t_signed[1:])
-
-        cum_t_abs = np.empty(n_t + 1, dtype=np.float64)
-        cum_t_abs[0] = 0.0
-        np.cumsum(t_qty, out=cum_t_abs[1:])
+        cum_t_signed = np.insert(np.cumsum(t_signed), 0, 0.0)
+        cum_t_abs = np.insert(np.cumsum(t_qty), 0, 0.0)
 
         t_end = np.searchsorted(t_ts, d_ts, side="left")
         t_start_200 = np.searchsorted(t_ts, d_ts - 200, side="left")
@@ -2884,24 +2828,16 @@ def fit_event_driven_alpha_weights(
         s_yy_b = float(np.dot(dy_b, dy_b))
 
         # Chan's exact parallel covariance merge across days/batches.
-        if n_total == 0:
-            n_total = n_b
-            mean_x = mean_x_b
-            mean_y = mean_y_b
-            s_xx = s_xx_b
-            s_xy = s_xy_b
-            s_yy = s_yy_b
-        else:
-            n_new = n_total + n_b
-            delta_x = mean_x_b - mean_x
-            delta_y = mean_y_b - mean_y
-            w_merge = (n_total * n_b) / float(n_new)
-            s_xx = s_xx + s_xx_b + w_merge * np.outer(delta_x, delta_x)
-            s_xy = s_xy + s_xy_b + w_merge * delta_x * delta_y
-            s_yy = s_yy + s_yy_b + w_merge * (delta_y * delta_y)
-            mean_x = mean_x + delta_x * (n_b / float(n_new))
-            mean_y = mean_y + delta_y * (n_b / float(n_new))
-            n_total = n_new
+        n_new = n_total + n_b
+        delta_x = mean_x_b - mean_x
+        delta_y = mean_y_b - mean_y
+        w_merge = (n_total * n_b) / float(n_new)
+        s_xx = s_xx + s_xx_b + w_merge * np.outer(delta_x, delta_x)
+        s_xy = s_xy + s_xy_b + w_merge * delta_x * delta_y
+        s_yy = s_yy + s_yy_b + w_merge * (delta_y * delta_y)
+        mean_x = mean_x + delta_x * (n_b / float(n_new))
+        mean_y = mean_y + delta_y * (n_b / float(n_new))
+        n_total = n_new
 
     if n_total < 2:
         return EventDrivenAlphaWeights(
@@ -3082,11 +3018,6 @@ def build_event_driven_alpha_stream(
         alpha_bps=np.ascontiguousarray(alpha, dtype=np.float64),
         vol_bps=np.ascontiguousarray(vol_bps, dtype=np.float64),
     )
-
-
-# ---------------------------------------------------------------------------
-# Latency Breakeven & Realized-Spread vs Turnover Pareto Frontier Sweep
-# ---------------------------------------------------------------------------
 
 
 def _fee_key(fee_bps: float) -> str:
@@ -3311,13 +3242,9 @@ def _compute_breakeven_maps(
     latency_curve: Sequence[MMLatencyPoint],
     maker_fee_tiers_bps: Sequence[float],
 ) -> tuple[dict[str, dict[str, float | None]], dict[str, dict[str, float | None]]]:
-    labels: list[str] = []
-    for pt in latency_curve:
-        if pt.strategy_label not in labels:
-            labels.append(pt.strategy_label)
     pnl_be: dict[str, dict[str, float | None]] = {}
     rs_be: dict[str, dict[str, float | None]] = {}
-    for label in labels:
+    for label in dict.fromkeys(pt.strategy_label for pt in latency_curve):
         pts = [pt for pt in latency_curve if pt.strategy_label == label]
         pnl_be[label] = {}
         rs_be[label] = {}

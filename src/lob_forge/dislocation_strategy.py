@@ -145,7 +145,6 @@ class DislocationConfig:
 class ExecutableQuoteGrid:
     """Exact executable BBO quotes sampled at decision_time_ms + latency_ms."""
 
-    decision_time_ms: NDArray[np.int64]
     bid: NDArray[np.float64]
     ask: NDArray[np.float64]
     bid_qty: NDArray[np.float64]
@@ -163,8 +162,6 @@ class UnwindExecutionResult:
     taker_notional: float
     flight_filled_qty: float
     exit_ts_ms: int
-    vwap_exit_price: float
-    passive_fill_fraction: float
     timed_out: bool
 
 
@@ -180,13 +177,10 @@ class DislocationTradeRecord:
     hold_ms: int
     quantity: float
     entry_price: float
-    vwap_exit_price: float
     passive_filled_qty: float
     taker_filled_qty: float
     flight_filled_qty: float
-    passive_fill_fraction: float
     entry_notional: float
-    exit_notional: float
     passive_exit_notional: float
     taker_exit_notional: float
     gross_pnl_usd: float
@@ -195,8 +189,6 @@ class DislocationTradeRecord:
     net_pnl_usd: float
     gross_return_bps: float
     net_return_bps: float
-    entry_p60_bps: float
-    entry_p1_bps: float
     exit_reason: str
 
 
@@ -239,8 +231,8 @@ class DislocationBacktestResult:
     hourly_taker_exposure_bps: tuple[float, ...] = ()
     hourly_maker_exposure_bps: tuple[float, ...] = ()
 
-    def to_dict(self, *, include_trades: bool = False) -> dict[str, object]:
-        payload: dict[str, object] = {
+    def to_dict(self) -> dict[str, object]:
+        return {
             "symbol": self.symbol,
             "mode": self.mode,
             "enter_threshold_bps": float(self.enter_threshold_bps),
@@ -284,22 +276,6 @@ class DislocationBacktestResult:
             "positive_days": int(self.positive_days),
             "total_days": int(self.total_days),
         }
-        if include_trades:
-            payload["trades"] = [
-                {
-                    "session_date": tr.session_date,
-                    "side": tr.side,
-                    "entry_decision_ms": tr.entry_decision_ms,
-                    "exit_ts_ms": tr.exit_ts_ms,
-                    "hold_ms": tr.hold_ms,
-                    "gross_return_bps": tr.gross_return_bps,
-                    "net_return_bps": tr.net_return_bps,
-                    "passive_fill_fraction": tr.passive_fill_fraction,
-                    "exit_reason": tr.exit_reason,
-                }
-                for tr in self.trades
-            ]
-        return payload
 
 
 @dataclass(frozen=True)
@@ -378,9 +354,7 @@ class FittedDualHorizonModel:
     slow_standardizer: FoldStandardizer
     slow_coef: NDArray[np.float64]
     slow_intercept: float
-    fast_feature_names: tuple[str, ...]
     slow_feature_names: tuple[str, ...]
-    n_train_fast: int
     n_train_slow: int
 
     def predict(
@@ -420,10 +394,7 @@ def causal_ewma_deviation_zscore(
         if math.isfinite(v):
             if not initialized:
                 mu = v
-                var = 1.0
                 initialized = True
-                dev[i] = 0.0
-                z[i] = 0.0
             else:
                 d = v - mu
                 dev[i] = d
@@ -553,9 +524,7 @@ def fit_dual_horizon_model(
         slow_standardizer=std_s,
         slow_coef=np.asarray(reg_s.coef_, dtype=np.float64).ravel(),
         slow_intercept=float(reg_s.intercept_),
-        fast_feature_names=FAST_TIMING_FEATURE_COLS,
         slow_feature_names=DISLOCATION_FEATURE_COLS,
-        n_train_fast=int(np.sum(vf)),
         n_train_slow=int(np.sum(vs)),
     )
 
@@ -609,7 +578,6 @@ def extract_executable_quotes_at_latency(
     if n == 0 or len(quotes.ts_ms) == 0:
         empty_f = np.full(n, np.nan, dtype=np.float64)
         return ExecutableQuoteGrid(
-            decision_time_ms=d_ts,
             bid=empty_f.copy(),
             ask=empty_f.copy(),
             bid_qty=empty_f.copy(),
@@ -634,7 +602,6 @@ def extract_executable_quotes_at_latency(
         & (a > b)
     )
     return ExecutableQuoteGrid(
-        decision_time_ms=d_ts,
         bid=np.where(valid, b, np.nan),
         ask=np.where(valid, a, np.nan),
         bid_qty=np.where(valid, bq, np.nan),
@@ -820,9 +787,6 @@ def execute_fifo_passive_unwind(
     else:
         exit_ts_ms = last_fill_ts
 
-    total_qty = passive_filled + taker_filled
-    vwap_px = (passive_notional + taker_notional) / total_qty if total_qty > 0.0 else limit_px
-    passive_frac = passive_filled / total_qty if total_qty > 0.0 else 0.0
     return UnwindExecutionResult(
         passive_filled_qty=passive_filled,
         taker_filled_qty=taker_filled,
@@ -830,8 +794,6 @@ def execute_fifo_passive_unwind(
         taker_notional=taker_notional,
         flight_filled_qty=flight_filled,
         exit_ts_ms=exit_ts_ms,
-        vwap_exit_price=vwap_px,
-        passive_fill_fraction=passive_frac,
         timed_out=timed_out,
     )
 
@@ -870,15 +832,8 @@ def _compute_annualized_hourly_sharpe(hourly_pnl_bps: NDArray[np.float64]) -> fl
 
 
 def _sample_moments_skew_kurt(arr: NDArray[np.float64]) -> tuple[float, float]:
-    n = int(arr.size)
-    if n < 4:
-        return 0.0, 0.0
-    mu = float(np.mean(arr))
-    centered = arr - mu
-    var = float(np.mean(centered * centered))
-    if var <= 1e-24:
-        return 0.0, 0.0
-    std = math.sqrt(var)
+    centered = arr - float(np.mean(arr))
+    std = math.sqrt(float(np.mean(centered * centered)))
     skew = float(np.mean((centered / std) ** 3))
     ex_kurt = float(np.mean((centered / std) ** 4) - 3.0)
     return skew, ex_kurt
@@ -1044,8 +999,6 @@ def _simulate_dislocation_session(
     entry_fee_usd = 0.0
     entry_decision_ms = 0
     entry_exec_ms = 0
-    entry_p60 = 0.0
-    entry_p1 = 0.0
     last_exit_ms: int | None = None
 
     realized_day_bps = 0.0
@@ -1090,16 +1043,15 @@ def _simulate_dislocation_session(
     def _record_closed_trade(
         *,
         exit_ts_ms: int,
-        passive_qty: float,
+        passive_qty: float = 0.0,
         taker_qty: float,
-        passive_notional: float,
+        passive_notional: float = 0.0,
         taker_notional: float,
-        flight_qty: float,
+        flight_qty: float = 0.0,
         exit_reason: str,
-    ) -> float:
+    ) -> None:
         nonlocal realized_day_bps, realized_taker_bps, realized_maker_bps, day_trades
         exit_notional = passive_notional + taker_notional
-        vwap_exit = exit_notional / entry_qty
         gross_usd = (
             exit_notional - entry_notional if pos == 1 else entry_notional - exit_notional
         )
@@ -1117,13 +1069,10 @@ def _simulate_dislocation_session(
                 hold_ms=max(0, exit_ts_ms - entry_exec_ms),
                 quantity=entry_qty,
                 entry_price=entry_px,
-                vwap_exit_price=vwap_exit,
                 passive_filled_qty=passive_qty,
                 taker_filled_qty=taker_qty,
                 flight_filled_qty=flight_qty,
-                passive_fill_fraction=passive_qty / entry_qty if entry_qty > 0.0 else 0.0,
                 entry_notional=entry_notional,
-                exit_notional=exit_notional,
                 passive_exit_notional=passive_notional,
                 taker_exit_notional=taker_notional,
                 gross_pnl_usd=gross_usd,
@@ -1132,8 +1081,6 @@ def _simulate_dislocation_session(
                 net_pnl_usd=net_usd,
                 gross_return_bps=gross_bps,
                 net_return_bps=net_bps,
-                entry_p60_bps=entry_p60,
-                entry_p1_bps=entry_p1,
                 exit_reason=exit_reason,
             )
         )
@@ -1141,7 +1088,6 @@ def _simulate_dislocation_session(
         realized_taker_bps += (entry_notional + taker_notional) / entry_notional * 1e4
         realized_maker_bps += passive_notional / entry_notional * 1e4
         day_trades += 1
-        return net_bps
 
     # While flat, only an entry-sized forecast or a new hour can change anything, so jump between those rows.
     day_hours = decision_time_ms[idxs] // 3_600_000
@@ -1196,8 +1142,6 @@ def _simulate_dislocation_session(
                     entry_fee_usd = entry_notional * taker_rate
                     entry_decision_ms = ts_k
                     entry_exec_ms = ts_k + config.latency_ms
-                    entry_p60 = pr60
-                    entry_p1 = pr1
         else:
             reverted = (pos == 1 and pr60 <= -config.exit_threshold_bps) or (
                 pos == -1 and pr60 >= config.exit_threshold_bps
@@ -1243,11 +1187,8 @@ def _simulate_dislocation_session(
                     ex_px = bk if pos == 1 else ak
                     _record_closed_trade(
                         exit_ts_ms=ts_k + config.latency_ms,
-                        passive_qty=0.0,
                         taker_qty=entry_qty,
-                        passive_notional=0.0,
                         taker_notional=entry_qty * ex_px,
-                        flight_qty=0.0,
                         exit_reason=reason,
                     )
                     pos = 0
@@ -1262,14 +1203,10 @@ def _simulate_dislocation_session(
             ex_px = float(exec_quotes.bid[k_end]) if pos == 1 else float(exec_quotes.ask[k_end])
             _record_closed_trade(
                 exit_ts_ms=int(decision_time_ms[k_end]) + config.latency_ms,
-                passive_qty=0.0,
                 taker_qty=entry_qty,
-                passive_notional=0.0,
                 taker_notional=entry_qty * ex_px,
-                flight_qty=0.0,
                 exit_reason="eod_flatten",
             )
-        pos = 0
 
     _close_hour(None)
     return realized_day_bps, day_trades
@@ -1409,13 +1346,10 @@ def reprice_dislocation_result(
                 hold_ms=tr.hold_ms,
                 quantity=tr.quantity,
                 entry_price=tr.entry_price,
-                vwap_exit_price=tr.vwap_exit_price,
                 passive_filled_qty=tr.passive_filled_qty,
                 taker_filled_qty=tr.taker_filled_qty,
                 flight_filled_qty=tr.flight_filled_qty,
-                passive_fill_fraction=tr.passive_fill_fraction,
                 entry_notional=tr.entry_notional,
-                exit_notional=tr.exit_notional,
                 passive_exit_notional=tr.passive_exit_notional,
                 taker_exit_notional=tr.taker_exit_notional,
                 gross_pnl_usd=tr.gross_pnl_usd,
@@ -1424,8 +1358,6 @@ def reprice_dislocation_result(
                 net_pnl_usd=new_net_usd,
                 gross_return_bps=tr.gross_return_bps,
                 net_return_bps=new_net_bps,
-                entry_p60_bps=tr.entry_p60_bps,
-                entry_p1_bps=tr.entry_p1_bps,
                 exit_reason=tr.exit_reason,
             )
         )
@@ -1541,7 +1473,6 @@ def select_threshold_on_dev_portfolio(
     candidate_results: Mapping[float, DislocationPortfolioResult],
     *,
     min_trades: int = 25,
-    min_threshold_bps: float = 0.0,
 ) -> tuple[float, DislocationPortfolioResult]:
     """Select entry threshold strictly on dev walk-forward portfolio HAC t-statistic."""
     if not candidate_results:
@@ -1549,7 +1480,7 @@ def select_threshold_on_dev_portfolio(
     eligible = [
         (thr, res)
         for thr, res in sorted(candidate_results.items())
-        if thr >= min_threshold_bps and res.total_trades >= min_trades
+        if res.total_trades >= min_trades
     ]
     if not eligible:
         eligible = sorted(candidate_results.items())

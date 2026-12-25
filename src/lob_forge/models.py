@@ -30,7 +30,6 @@ from lob_forge.econometrics import (
     newey_west_hac,
     stationary_bootstrap_ci,
 )
-from lob_forge.holdout import assert_terminal_holdout_partition
 from lob_forge.protocol import assert_valid_selection_metric, purged_walk_forward_indices
 
 AlphaBackend = Literal["ridge", "hgb"]
@@ -142,8 +141,6 @@ class PurgedWalkForwardCV:
 
         date_arr = np.asarray(dates, dtype=object)
         n = int(date_arr.shape[0])
-        if n == 0:
-            return []
         ts_arr = np.asarray(timestamps_ms, dtype=np.int64) if timestamps_ms is not None else None
         end_arr = np.asarray(label_end_ms, dtype=np.int64) if label_end_ms is not None else None
         if ts_arr is not None and ts_arr.shape[0] != n:
@@ -277,39 +274,6 @@ class PurgedWalkForwardCV:
         return folds
 
 
-def split_development_and_holdout(
-    df: pl.DataFrame,
-    *,
-    development_dates: Sequence[str],
-    holdout_dates: Sequence[str],
-    date_col: str = "source_date",
-    purge_ms: int = 0,
-    timestamp_col: str = "decision_time_ms",
-    label_end_col: str | None = "exit_ts_ms",
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Enforce chronological terminal holdout separation and purge crossing dev labels."""
-    dev_dates, hold_dates = assert_terminal_holdout_partition(development_dates, holdout_dates)
-    if date_col not in df.columns:
-        raise ValueError(f"Column {date_col!r} missing from DataFrame")
-
-    dev_df = df.filter(pl.col(date_col).is_in(list(dev_dates)))
-    hold_df = df.filter(pl.col(date_col).is_in(list(hold_dates)))
-    if dev_df.height == 0:
-        raise ValueError("development partition selected zero rows")
-    if hold_df.height == 0:
-        raise ValueError("holdout partition selected zero rows")
-
-    if timestamp_col in df.columns:
-        hold_start_ts = int(hold_df[timestamp_col].min())  # type: ignore[arg-type]
-        if purge_ms > 0:
-            dev_df = dev_df.filter(pl.col(timestamp_col) < hold_start_ts - purge_ms)
-        if label_end_col is not None and label_end_col in dev_df.columns:
-            dev_df = dev_df.filter(
-                pl.col(label_end_col).is_null() | (pl.col(label_end_col) < hold_start_ts)
-            )
-    return dev_df, hold_df
-
-
 class RidgeExpectedEdge:
     """Standardized L2-regularized expected-edge model predicting executable gross returns."""
 
@@ -350,30 +314,6 @@ class RidgeExpectedEdge:
         pred_long = np.asarray(self._long_model.predict(z), dtype=np.float64)
         pred_short = np.asarray(self._short_model.predict(z), dtype=np.float64)
         return pred_long, pred_short
-
-    def predict_net_edge_bps(
-        self,
-        x: ArrayLike,
-        *,
-        one_way_cost_bps: float = 0.0,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        pred_long, pred_short = self.predict_gross_bps(x)
-        return (
-            long_net_edge_bps(pred_long, one_way_cost_bps),
-            short_net_edge_bps(pred_short, one_way_cost_bps),
-        )
-
-    def predict_action(
-        self,
-        x: ArrayLike,
-        *,
-        one_way_cost_bps: float = 0.0,
-        edge_threshold_bps: float = 0.0,
-    ) -> NDArray[np.int8]:
-        net_long, net_short = self.predict_net_edge_bps(x, one_way_cost_bps=one_way_cost_bps)
-        go_long = (net_long > edge_threshold_bps) & (net_long >= net_short)
-        go_short = (net_short > edge_threshold_bps) & (net_short > net_long)
-        return np.where(go_long, 1, np.where(go_short, -1, 0)).astype(np.int8)
 
 
 class HGBExpectedEdge:
@@ -439,30 +379,6 @@ class HGBExpectedEdge:
         pred_long = np.asarray(self._long_model.predict(z), dtype=np.float64)
         pred_short = np.asarray(self._short_model.predict(z), dtype=np.float64)
         return pred_long, pred_short
-
-    def predict_net_edge_bps(
-        self,
-        x: ArrayLike,
-        *,
-        one_way_cost_bps: float = 0.0,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        pred_long, pred_short = self.predict_gross_bps(x)
-        return (
-            long_net_edge_bps(pred_long, one_way_cost_bps),
-            short_net_edge_bps(pred_short, one_way_cost_bps),
-        )
-
-    def predict_action(
-        self,
-        x: ArrayLike,
-        *,
-        one_way_cost_bps: float = 0.0,
-        edge_threshold_bps: float = 0.0,
-    ) -> NDArray[np.int8]:
-        net_long, net_short = self.predict_net_edge_bps(x, one_way_cost_bps=one_way_cost_bps)
-        go_long = (net_long > edge_threshold_bps) & (net_long >= net_short)
-        go_short = (net_short > edge_threshold_bps) & (net_short > net_long)
-        return np.where(go_long, 1, np.where(go_short, -1, 0)).astype(np.int8)
 
 
 class AlphaSignalModel:
@@ -608,6 +524,10 @@ def _predict_3class_probs(
     return aligned
 
 
+def _feature_matrix(df: pl.DataFrame, feature_cols: Sequence[str]) -> NDArray[np.float64]:
+    return np.column_stack([df[col].cast(pl.Float64).to_numpy() for col in feature_cols])
+
+
 def analyze_horizon_latency_decay(
     features_df: pl.DataFrame,
     raw_quotes: QuoteTickStream,
@@ -619,7 +539,6 @@ def analyze_horizon_latency_decay(
     ridge_alpha: float = 100.0,
     embargo_ms: int = 0,
     min_tick: float | int | str = 0.01,
-    label_mode: str = "half_spread",
     compute_decomposition: bool = True,
 ) -> list[HorizonLatencyPoint]:
     """Measure OOS predictability, markout, taker edge, and volatility/direction split over (H, L).
@@ -644,9 +563,7 @@ def analyze_horizon_latency_decay(
         raise ValueError(f"Need at least 20 non-stale feature rows, got {n_total}")
 
     d_ts = np.asarray(base_df["decision_time_ms"].to_numpy(), dtype=np.int64)
-    x_all = np.column_stack(
-        [np.asarray(base_df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(base_df, feature_cols)
 
     split_idx = int(n_total * train_frac)
     test_start_ts = int(d_ts[split_idx])
@@ -662,7 +579,6 @@ def analyze_horizon_latency_decay(
                 latency_ms=lat_int,
                 horizon_ms=hor_int,
                 min_tick=min_tick,
-                label_mode=label_mode,
                 compute_labels=compute_decomposition,
             )
             valid = target.valid & np.isfinite(target.mid_ret_bps)
@@ -719,26 +635,10 @@ def analyze_horizon_latency_decay(
             bot_short_gross = float(np.mean(sg_te[bot_mask])) if bool(bot_mask.any()) else 0.0
             decile_taker_gross = 0.5 * (top_long_gross + bot_short_gross)
 
-            if compute_decomposition and target.label is not None:
-                y_cls_tr = target.label[train_mask]
-                y_cls_te = target.label[test_mask]
-                probs_te = _predict_3class_probs(z_tr, y_cls_tr, z_te)
-                decomp = decompose_log_loss(y_cls_te, probs_te)
-                total_ll = decomp.total_log_loss
-                move_ll = decomp.movement_binary_log_loss
-                move_rate = decomp.movement_rate
-                cond_dir_ll = decomp.conditional_direction_log_loss
-                move_auc = decomp.movement_auc
-                cond_dir_auc = decomp.conditional_direction_auc
-                null_total_ll = decomp.null_total_log_loss
-            else:
-                total_ll = float("nan")
-                move_ll = float("nan")
-                move_rate = float("nan")
-                cond_dir_ll = float("nan")
-                move_auc = float("nan")
-                cond_dir_auc = float("nan")
-                null_total_ll = float("nan")
+            decomp = None
+            if target.label is not None:
+                probs_te = _predict_3class_probs(z_tr, target.label[train_mask], z_te)
+                decomp = decompose_log_loss(target.label[test_mask], probs_te)
 
             results.append(
                 HorizonLatencyPoint(
@@ -756,23 +656,16 @@ def analyze_horizon_latency_decay(
                     top_decile_long_gross_bps=top_long_gross,
                     bottom_decile_short_gross_bps=bot_short_gross,
                     decile_taker_gross_bps=decile_taker_gross,
-                    total_log_loss=total_ll,
-                    movement_binary_log_loss=move_ll,
-                    movement_rate=move_rate,
-                    conditional_direction_log_loss=cond_dir_ll,
-                    movement_auc=move_auc,
-                    conditional_direction_auc=cond_dir_auc,
-                    null_total_log_loss=null_total_ll,
+                    total_log_loss=decomp.total_log_loss if decomp else math.nan,
+                    movement_binary_log_loss=decomp.movement_binary_log_loss if decomp else math.nan,
+                    movement_rate=decomp.movement_rate if decomp else math.nan,
+                    conditional_direction_log_loss=decomp.conditional_direction_log_loss if decomp else math.nan,
+                    movement_auc=decomp.movement_auc if decomp else math.nan,
+                    conditional_direction_auc=decomp.conditional_direction_auc if decomp else math.nan,
+                    null_total_log_loss=decomp.null_total_log_loss if decomp else math.nan,
                 )
             )
     return results
-
-
-def decay_results_to_dataframe(results: Sequence[HorizonLatencyPoint]) -> pl.DataFrame:
-    """Convert horizon/latency decay analysis points to a Polars DataFrame."""
-    if not results:
-        return pl.DataFrame()
-    return pl.DataFrame([point.__dict__ for point in results])
 
 
 @dataclass(frozen=True)
@@ -868,9 +761,7 @@ def run_purged_taker_walk_forward(
     if not folds:
         raise ValueError("folds cannot be empty")
 
-    x_all = np.column_stack(
-        [np.asarray(df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(df, feature_cols)
     d_ts = np.asarray(df["decision_time_ms"].to_numpy(), dtype=np.int64)
     x_ts = np.asarray(df["exit_ts_ms"].to_numpy(), dtype=np.int64)
     dates = np.asarray(df["source_date"].to_numpy(), dtype=np.object_)
@@ -1023,63 +914,6 @@ def run_purged_taker_walk_forward(
     return summaries
 
 
-def generate_oos_walk_forward_alpha(
-    df: pl.DataFrame,
-    feature_cols: Sequence[str],
-    folds: Sequence[CVFold],
-    *,
-    target_col: str = "mid_ret_bps",
-    backend: AlphaBackend = "ridge",
-    ridge_alpha: float = 100.0,
-    seed: int = 42,
-) -> tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]:
-    """Generate strictly out-of-sample alpha predictions aligned to test decision timestamps.
-
-    Returns ``(signal_ts_ms, alpha_bps, vol_bps)`` ready for passive market-making replay.
-    """
-    required = {"decision_time_ms", target_col, *feature_cols}
-    missing = sorted(required - set(df.columns))
-    if missing:
-        raise ValueError(f"DataFrame missing required columns: {missing}")
-
-    x_all = np.column_stack(
-        [np.asarray(df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
-    y_all = np.asarray(df[target_col].cast(pl.Float64).to_numpy(), dtype=np.float64)
-    d_ts = np.asarray(df["decision_time_ms"].to_numpy(), dtype=np.int64)
-    vol_all = (
-        np.asarray(df["rv_60s_bps"].cast(pl.Float64).fill_nan(0.0).fill_null(0.0).to_numpy(), dtype=np.float64)
-        if "rv_60s_bps" in df.columns
-        else np.zeros(df.height, dtype=np.float64)
-    )
-
-    ts_chunks: list[NDArray[np.int64]] = []
-    alpha_chunks: list[NDArray[np.float64]] = []
-    vol_chunks: list[NDArray[np.float64]] = []
-
-    for fold in folds:
-        if fold.train_idx.size < 10 or fold.test_idx.size == 0:
-            continue
-        model = AlphaSignalModel(backend=backend, alpha=ridge_alpha, random_state=seed + fold.fold)
-        model.fit(x_all[fold.train_idx], y_all[fold.train_idx])
-        preds = model.predict_alpha_bps(x_all[fold.test_idx])
-        ts_chunks.append(d_ts[fold.test_idx])
-        alpha_chunks.append(preds)
-        vol_chunks.append(vol_all[fold.test_idx])
-
-    if not ts_chunks:
-        return (
-            np.empty(0, dtype=np.int64),
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-        )
-    return (
-        np.concatenate(ts_chunks),
-        np.concatenate(alpha_chunks),
-        np.concatenate(vol_chunks),
-    )
-
-
 class OnlineRLSAlpha:
     """Strictly causal exponentially-weighted Recursive Least Squares (RLS) alpha predictor.
 
@@ -1088,21 +922,12 @@ class OnlineRLSAlpha:
     released), weights and predictions match closed-form
     ``Ridge(alpha=init_ridge_alpha, fit_intercept=fit_intercept)`` to machine
     precision (< 1e-10).
-
-    Delayed-label causality contract:
-    In :meth:`predict_and_update_stream`, at decision time ``d_t``, predictions
-    are formed strictly BEFORE observing ``y_t``, and an observation ``(x_k, y_k)``
-    is ingested into both the causal standardizer and the RLS covariance/weight
-    recursion ONLY once its forward label has physically realized:
-    ``exit_ts_ms[k] <= decision_time_ms[t]`` (and ``decision_time_ms[k] < decision_time_ms[t]``
-    when ``exit_ts_ms[k] == decision_time_ms[t]``).
     """
 
     def __init__(
         self,
         *,
         forgetting_factor: float | None = None,
-        half_life_updates: float | None = None,
         half_life_seconds: float | None = None,
         init_ridge_alpha: float = 100.0,
         fit_intercept: bool = True,
@@ -1111,15 +936,9 @@ class OnlineRLSAlpha:
         min_p_diag: float = 1e-10,
         max_p_diag: float | None = None,
         maintain_ridge_prior: bool = True,
-        min_std_updates: int = 2,
     ) -> None:
-        specified = sum(
-            param is not None for param in (forgetting_factor, half_life_updates, half_life_seconds)
-        )
-        if specified > 1:
-            raise ValueError(
-                "Specify at most one of forgetting_factor, half_life_updates, or half_life_seconds"
-            )
+        if forgetting_factor is not None and half_life_seconds is not None:
+            raise ValueError("Specify at most one of forgetting_factor or half_life_seconds")
         if not math.isfinite(init_ridge_alpha) or init_ridge_alpha <= 0.0:
             raise ValueError("init_ridge_alpha must be positive and finite")
         if standardize not in {"online", "warm_start", "none"}:
@@ -1131,12 +950,9 @@ class OnlineRLSAlpha:
         resolved_max_p = max(10.0 / float(init_ridge_alpha), 1.0) if max_p_diag is None else float(max_p_diag)
         if not math.isfinite(resolved_max_p) or resolved_max_p <= min_p_diag:
             raise ValueError("max_p_diag must be finite and strictly greater than min_p_diag")
-        if min_std_updates < 1:
-            raise ValueError("min_std_updates must be >= 1")
 
         self._mode: Literal["fixed", "time"] = "fixed"
         self._fixed_lambda: float = 1.0
-        self._half_life_updates: float | None = None
         self._half_life_seconds: float | None = None
 
         if forgetting_factor is not None:
@@ -1144,21 +960,12 @@ class OnlineRLSAlpha:
             if not math.isfinite(lam) or not (0.0 < lam <= 1.0):
                 raise ValueError("forgetting_factor must lie in (0, 1]")
             self._fixed_lambda = lam
-            self._mode = "fixed"
-        elif half_life_updates is not None:
-            hl_u = float(half_life_updates)
-            if math.isnan(hl_u) or hl_u <= 0.0:
-                raise ValueError("half_life_updates must be positive")
-            self._half_life_updates = hl_u
-            self._fixed_lambda = 1.0 if math.isinf(hl_u) else math.pow(2.0, -1.0 / hl_u)
-            self._mode = "fixed"
         elif half_life_seconds is not None:
             hl_s = float(half_life_seconds)
             if math.isnan(hl_s) or hl_s <= 0.0:
                 raise ValueError("half_life_seconds must be positive")
             self._half_life_seconds = hl_s
             self._mode = "fixed" if math.isinf(hl_s) else "time"
-            self._fixed_lambda = 1.0
 
         self.init_ridge_alpha = float(init_ridge_alpha)
         self.fit_intercept = bool(fit_intercept)
@@ -1167,7 +974,6 @@ class OnlineRLSAlpha:
         self.min_p_diag = float(min_p_diag)
         self.max_p_diag = resolved_max_p
         self.maintain_ridge_prior = bool(maintain_ridge_prior)
-        self.min_std_updates = int(min_std_updates)
 
         self._n_features: int | None = None
         self._p: NDArray[np.float64] | None = None
@@ -1192,10 +998,6 @@ class OnlineRLSAlpha:
         return self._mode == "fixed" and self._fixed_lambda == 1.0
 
     @property
-    def n_updates(self) -> int:
-        return self._n_updates
-
-    @property
     def coef_(self) -> NDArray[np.float64]:
         if self._theta is None:
             raise RuntimeError("OnlineRLSAlpha has not been initialized or updated yet")
@@ -1209,15 +1011,7 @@ class OnlineRLSAlpha:
             return 0.0
         return float(self._mu_y - float(np.dot(self._theta, self._mu_z)))
 
-    @property
-    def covariance_(self) -> NDArray[np.float64]:
-        if self._p is None:
-            raise RuntimeError("OnlineRLSAlpha has not been initialized or updated yet")
-        return self._p.copy()
-
     def _init_state(self, n_features: int) -> None:
-        if n_features <= 0:
-            raise ValueError("n_features must be positive")
         self._n_features = n_features
         init_diag = min(max(1.0 / self.init_ridge_alpha, self.min_p_diag), self.max_p_diag)
         self._p = np.asfortranarray(np.eye(n_features, dtype=np.float64) * init_diag)
@@ -1300,10 +1094,7 @@ class OnlineRLSAlpha:
             z = np.where(np.isfinite(x_row), x_row, 0.0)
         else:
             filled = np.where(np.isfinite(x_row), x_row, self._feat_mean)
-            if self._feat_count < self.min_std_updates or self._feat_weight <= 0.0:
-                z = filled - self._feat_mean
-            else:
-                z = (filled - self._feat_mean) / self._online_stds()
+            z = filled - self._feat_mean if self._feat_count < 2 else (filled - self._feat_mean) / self._online_stds()
         return self._clip_row(z)
 
     def _update_online_standardizer(self, x_row: NDArray[np.float64], lam: float) -> NDArray[np.float64]:
@@ -1328,8 +1119,6 @@ class OnlineRLSAlpha:
         self._feat_count += 1
         self._feat_std = None
 
-        if self._feat_count < self.min_std_updates:
-            return self._clip_row(clean - self._feat_mean)
         return self._clip_row((clean - self._feat_mean) / self._online_stds())
 
     def warm_start(
@@ -1379,8 +1168,6 @@ class OnlineRLSAlpha:
             weights = np.power(2.0, -dt_sec / self._half_life_seconds)
 
         w_sum = float(np.sum(weights))
-        if w_sum <= 0.0:
-            raise ValueError("Effective training weight sum must be positive")
 
         if self.standardize == "warm_start":
             self._fixed_standardizer = FoldStandardizer.fit(x_v, clip_z=self.clip_z)
@@ -1443,7 +1230,7 @@ class OnlineRLSAlpha:
         self._stabilize_p()
         return self
 
-    def _replenish_prior_coord(self, j: int, dger: object) -> None:
+    def _replenish_prior_coord(self, j: int) -> None:
         assert self._p is not None and self._theta is not None and self._last_reg_log_lambda is not None
         log_gap = self._cum_log_lambda - float(self._last_reg_log_lambda[j])
         self._last_reg_log_lambda[j] = self._cum_log_lambda
@@ -1454,17 +1241,14 @@ class OnlineRLSAlpha:
         p_j = self._p[:, j].copy()
         p_jj = float(p_j[j])
         denom = 1.0 + w_r * p_jj
-        if denom <= 1e-18:
-            return
         scale = w_r / denom
         self._theta -= (scale * float(self._theta[j])) * p_j
-        dger(-scale, p_j, p_j, a=self._p, overwrite_a=1)  # type: ignore[operator]
+        scipy_blas.dger(-scale, p_j, p_j, a=self._p, overwrite_a=1)
 
     def _update_z_fast(
         self,
         z: NDArray[np.float64],
         y_val: float,
-        dger: object,
         lam: float,
     ) -> None:
         assert self._p is not None and self._theta is not None and self._mu_z is not None
@@ -1488,7 +1272,7 @@ class OnlineRLSAlpha:
                     scale = gamma / denom
                     err = ey - float(np.dot(delta, theta))
                     theta += (scale * err) * u
-                    dger(-scale, u, u, a=p, overwrite_a=1)  # type: ignore[operator]
+                    scipy_blas.dger(-scale, u, u, a=p, overwrite_a=1)
                 if lam < 1.0:
                     p *= 1.0 / lam
         else:
@@ -1498,7 +1282,7 @@ class OnlineRLSAlpha:
                 inv_denom = 1.0 / denom
                 err = y_val - float(np.dot(z, theta))
                 theta += (err * inv_denom) * u
-                dger(-inv_denom, u, u, a=p, overwrite_a=1)  # type: ignore[operator]
+                scipy_blas.dger(-inv_denom, u, u, a=p, overwrite_a=1)
             if lam < 1.0:
                 p *= 1.0 / lam
             self._weight_sum = lam * self._weight_sum + 1.0
@@ -1510,9 +1294,9 @@ class OnlineRLSAlpha:
             d = int(theta.shape[0])
             if lam < 0.9:
                 for coord in range(d):
-                    self._replenish_prior_coord(coord, dger)
+                    self._replenish_prior_coord(coord)
             else:
-                self._replenish_prior_coord((self._n_updates - 1) % d, dger)
+                self._replenish_prior_coord((self._n_updates - 1) % d)
 
         self._stabilize_p()
 
@@ -1521,7 +1305,6 @@ class OnlineRLSAlpha:
         x_row: NDArray[np.float64],
         y_val: float,
         timestamp_ms: int | None,
-        dger: object,
     ) -> None:
         if not math.isfinite(y_val):
             return
@@ -1535,7 +1318,7 @@ class OnlineRLSAlpha:
             self._last_update_ts_ms = int(timestamp_ms)
 
         z = self._update_online_standardizer(x_row, lam) if self.standardize == "online" else self._transform_one(x_row)
-        self._update_z_fast(z, y_val, dger, lam)
+        self._update_z_fast(z, y_val, lam)
 
     def update(
         self,
@@ -1548,30 +1331,14 @@ class OnlineRLSAlpha:
         x_row = np.asarray(x, dtype=np.float64)
         if x_row.ndim != 1 or x_row.size == 0:
             raise ValueError(f"x must be non-empty 1D feature vector, got shape {x_row.shape}")
-        self._update_row_fast(x_row, float(y), timestamp_ms, scipy_blas.dger)
+        self._update_row_fast(x_row, float(y), timestamp_ms)
         return self
-
-    def predict_one(self, x: ArrayLike) -> float:
-        """Predict target for a single feature vector using current causal weights."""
-        x_row = np.asarray(x, dtype=np.float64)
-        if x_row.ndim != 1 or x_row.size == 0:
-            raise ValueError(f"x must be non-empty 1D feature vector, got shape {x_row.shape}")
-        if self._n_features is None or self._theta is None or self._mu_z is None:
-            return 0.0
-        if int(x_row.shape[0]) != self._n_features:
-            raise ValueError(f"Expected {self._n_features} features, got {x_row.shape[0]}")
-        z = self._transform_one(x_row)
-        if self.fit_intercept:
-            return float(self._mu_y + float(np.dot(self._theta, z - self._mu_z)))
-        return float(np.dot(self._theta, z))
 
     def predict(self, x: ArrayLike) -> NDArray[np.float64]:
         """Batch-predict with current frozen causal weights (does not mutate state)."""
         arr = np.asarray(x, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[1] == 0:
             raise ValueError(f"x must be 2D array, got shape {arr.shape}")
-        if arr.shape[0] == 0:
-            return np.empty(0, dtype=np.float64)
         if self._n_features is None or self._theta is None or self._mu_z is None:
             return np.zeros(arr.shape[0], dtype=np.float64)
         if int(arr.shape[1]) != self._n_features:
@@ -1586,7 +1353,7 @@ class OnlineRLSAlpha:
                 z = np.where(np.isfinite(arr), arr, 0.0)
             else:
                 filled = np.where(np.isfinite(arr), arr, self._feat_mean[None, :])
-                if self._feat_count < self.min_std_updates or self._feat_weight <= 0.0:
+                if self._feat_count < 2:
                     z = filled - self._feat_mean[None, :]
                 else:
                     var = self._feat_m2 / self._feat_weight
@@ -1616,7 +1383,7 @@ class OnlineRLSAlpha:
         1. Releases ONLY past observations ``k`` whose label has physically realized:
            ``exit_times_ms[k] <= decision_times_ms[t]`` (and ``decision_times_ms[k] < decision_times_ms[t]``
            if ``exit_times_ms[k] == decision_times_ms[t]``), ingesting ``(x[k], y[k])``
-           into the RLS filter via Sherman-Morrison.
+           into the causal feature scaler and the RLS filter via Sherman-Morrison.
         2. Predicts ``y_hat[t]`` using weights ``w_{t-1}`` strictly BEFORE ``y[t]`` can
            ever be observed.
         """
@@ -1630,8 +1397,6 @@ class OnlineRLSAlpha:
         n = int(x_arr.shape[0])
         if y_arr.shape != (n,) or d_ts.shape != (n,) or ex_ts.shape != (n,):
             raise ValueError("x, y, decision_times_ms, and exit_times_ms must have matching lengths")
-        if n == 0:
-            return np.empty(0, dtype=np.float64)
         if n > 1 and bool(np.any(d_ts[1:] < d_ts[:-1])):
             raise ValueError("decision_times_ms must be sorted in non-decreasing chronological order")
         finite_idx = np.flatnonzero(np.isfinite(y_arr)).astype(np.int64)
@@ -1646,48 +1411,13 @@ class OnlineRLSAlpha:
         # Sort release cursor over finite-target rows by (exit_times_ms, decision_times_ms)
         # so invalid NaN-target sentinel rows (e.g. exit_ts_ms == -1) still receive causal
         # predictions without crashing or ever releasing labels.
-        release_order = (
-            finite_idx[np.lexsort((d_ts[finite_idx], ex_ts[finite_idx]))]
-            if finite_idx.size > 0
-            else np.empty(0, dtype=np.int64)
-        )
+        release_order = finite_idx[np.lexsort((d_ts[finite_idx], ex_ts[finite_idx]))]
         n_release = int(release_order.shape[0])
         release_ptr = 0
         preds = np.empty(n, dtype=np.float64)
-        dger = scipy_blas.dger
         assert self._theta is not None and self._mu_z is not None
         theta = self._theta
         mu_z = self._mu_z
-
-        if self.standardize != "online":
-            # Pure row-wise transformation using frozen train-only scaler (or identity):
-            # zero cross-row dependence, strictly identical to per-row _transform_one.
-            if self.standardize == "warm_start" and self._fixed_standardizer is not None:
-                z_arr = np.ascontiguousarray(self._fixed_standardizer.transform(x_arr), dtype=np.float64)
-            else:
-                z_arr = np.ascontiguousarray(np.where(np.isfinite(x_arr), x_arr, 0.0), dtype=np.float64)
-                if self.standardize == "warm_start" and self.clip_z is not None:
-                    np.clip(z_arr, -self.clip_z, self.clip_z, out=z_arr)
-
-            fit_int = self.fit_intercept
-            intercept = float(self._mu_y - float(np.dot(theta, mu_z))) if fit_int else 0.0
-            for t in range(n):
-                dt = int(d_ts[t])
-                updated = False
-                while release_ptr < n_release:
-                    k = int(release_order[release_ptr])
-                    ex_k = int(ex_ts[k])
-                    if ex_k > dt or (ex_k == dt and int(d_ts[k]) >= dt):
-                        break
-                    release_ptr += 1
-                    lam = self._step_lambda(ex_k)
-                    self._last_update_ts_ms = ex_k
-                    self._update_z_fast(z_arr[k], float(y_arr[k]), dger, lam)
-                    updated = True
-                if updated and fit_int:
-                    intercept = float(self._mu_y - float(np.dot(theta, mu_z)))
-                preds[t] = (intercept + float(np.dot(theta, z_arr[t]))) if fit_int else float(np.dot(theta, z_arr[t]))
-            return preds
 
         fit_int = self.fit_intercept
         for t in range(n):
@@ -1698,7 +1428,7 @@ class OnlineRLSAlpha:
                 if ex_k > dt or (ex_k == dt and int(d_ts[k]) >= dt):
                     break
                 release_ptr += 1
-                self._update_row_fast(x_arr[k], float(y_arr[k]), ex_k, dger)
+                self._update_row_fast(x_arr[k], float(y_arr[k]), ex_k)
 
             zt = self._transform_one(x_arr[t])
             preds[t] = float(self._mu_y + float(np.dot(theta, zt - mu_z))) if fit_int else float(np.dot(theta, zt))
@@ -1732,8 +1462,6 @@ class RLSModelMetrics:
 
 @dataclass(frozen=True)
 class BatchVsOnlineRLSComparison:
-    target_col: str
-    ridge_alpha: float
     n_folds: int
     n_oos_obs: int
     oos_dates: tuple[str, ...]
@@ -1757,7 +1485,6 @@ def _summarize_rls_predictions(
     batch_early_mse: float | None,
     batch_late_mse: float | None,
     mean_weight_l2_drift: float,
-    hac_lags: int | None,
 ) -> tuple[RLSModelMetrics, dict[int, float], dict[int, float]]:
     sq_err = (y_true - y_pred) ** 2
     oos_mse = float(np.mean(sq_err))
@@ -1806,7 +1533,7 @@ def _summarize_rls_predictions(
         mse_imp = float(np.mean(mse_diff_series))
         batch_mse_val = float(np.mean(batch_sq_err))
         mse_imp_pct = (100.0 * mse_imp / batch_mse_val) if batch_mse_val > 1e-18 else 0.0
-        hac_res: HACResult | None = newey_west_hac(mse_diff_series, lags=hac_lags)
+        hac_res: HACResult | None = newey_west_hac(mse_diff_series)
         b_early = batch_early_mse if batch_early_mse is not None else early_mse
         b_late = batch_late_mse if batch_late_mse is not None else late_mse
         intraday_gain = (b_late - late_mse) - (b_early - early_mse)
@@ -1852,16 +1579,13 @@ def compare_batch_vs_online_rls(
     standardize: StandardizeMode = "online",
     clip_z: float | None = 10.0,
     maintain_ridge_prior: bool = True,
-    continuous_across_folds: bool = False,
-    hac_lags: int | None = None,
 ) -> BatchVsOnlineRLSComparison:
     """Compare daily-retrained batch Ridge vs strictly causal Online RLS across walk-forward folds.
 
     For each fold:
     - Batch Ridge is trained strictly on ``fold.train_idx`` and held static across ``fold.test_idx``.
     - Each Online RLS model (one per ``half_lives_sec``) is warm-started strictly on
-      ``fold.train_idx`` (or on ``folds[0].train_idx`` when ``continuous_across_folds=True``)
-      and adapts online across ``fold.test_idx`` ingesting labels ONLY after
+      ``fold.train_idx`` and adapts online across ``fold.test_idx`` ingesting labels ONLY after
       ``exit_ts_ms[k] <= decision_time_ms[t]``.
 
     Returns OOS R^2, Spearman/Pearson IC, per-day IC/MSE, intraday early-vs-late and
@@ -1877,12 +1601,7 @@ def compare_batch_vs_online_rls(
     if not half_lives_sec:
         raise ValueError("half_lives_sec cannot be empty")
 
-    x_all = np.ascontiguousarray(
-        np.column_stack(
-            [np.asarray(df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-        ),
-        dtype=np.float64,
-    )
+    x_all = _feature_matrix(df, feature_cols)
     y_all = np.ascontiguousarray(np.asarray(df[target_col].cast(pl.Float64).to_numpy(), dtype=np.float64))
     d_ts_all = np.ascontiguousarray(np.asarray(df["decision_time_ms"].to_numpy(), dtype=np.int64))
     ex_ts_all = np.ascontiguousarray(np.asarray(df["exit_ts_ms"].to_numpy(), dtype=np.int64))
@@ -1946,7 +1665,6 @@ def compare_batch_vs_online_rls(
         batch_early_mse=None,
         batch_late_mse=None,
         mean_weight_l2_drift=0.0,
-        hac_lags=hac_lags,
     )
 
     hourly_mse_diff_all: dict[str, dict[int, float]] = {"batch_ridge": batch_h_diff}
@@ -1960,7 +1678,6 @@ def compare_batch_vs_online_rls(
 
         rls_pred_chunks: list[NDArray[np.float64]] = []
         drifts: list[float] = []
-        persistent_rls: OnlineRLSAlpha | None = None
 
         for fold_idx, fold in enumerate(valid_folds):
             tr_idx = fold.train_idx
@@ -1970,21 +1687,16 @@ def compare_batch_vs_online_rls(
             if int(np.sum(tr_valid)) < 2 or not bool(te_valid.any()):
                 continue
 
-            if continuous_across_folds and persistent_rls is not None:
-                rls = persistent_rls
-            else:
-                rls = OnlineRLSAlpha(
-                    half_life_seconds=hl_sec,
-                    init_ridge_alpha=ridge_alpha,
-                    fit_intercept=True,
-                    standardize=standardize,
-                    clip_z=clip_z,
-                    maintain_ridge_prior=maintain_ridge_prior,
-                )
-                tr_v = tr_idx[tr_valid]
-                rls.warm_start(x_all[tr_v], y_all[tr_v], timestamps_ms=ex_ts_all[tr_v])
-                if continuous_across_folds:
-                    persistent_rls = rls
+            rls = OnlineRLSAlpha(
+                half_life_seconds=hl_sec,
+                init_ridge_alpha=ridge_alpha,
+                fit_intercept=True,
+                standardize=standardize,
+                clip_z=clip_z,
+                maintain_ridge_prior=maintain_ridge_prior,
+            )
+            tr_v = tr_idx[tr_valid]
+            rls.warm_start(x_all[tr_v], y_all[tr_v], timestamps_ms=ex_ts_all[tr_v])
 
             theta_start = rls.coef_
             te_preds_all = rls.predict_and_update_stream(
@@ -2010,7 +1722,6 @@ def compare_batch_vs_online_rls(
             batch_early_mse=batch_metrics.intraday_early_mse,
             batch_late_mse=batch_metrics.intraday_late_mse,
             mean_weight_l2_drift=float(np.mean(drifts)) if drifts else 0.0,
-            hac_lags=hac_lags,
         )
         rls_results.append(rls_metrics)
         hourly_mse_diff_all[model_name] = h_diff
@@ -2019,8 +1730,6 @@ def compare_batch_vs_online_rls(
     best_rls = min(rls_results, key=lambda item: item.oos_mse)
     oos_dates = tuple(sorted({str(d) for d in dates_oos}))
     return BatchVsOnlineRLSComparison(
-        target_col=target_col,
-        ridge_alpha=float(ridge_alpha),
         n_folds=len(valid_folds),
         n_oos_obs=int(y_oos.size),
         oos_dates=oos_dates,

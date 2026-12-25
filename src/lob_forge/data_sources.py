@@ -1,4 +1,4 @@
-"""Historical and live L2 order-book source registry, schema validation, and stream parsers."""
+"""Historical L2 order-book source registry, schema validation, and stream parsers."""
 
 from __future__ import annotations
 
@@ -10,21 +10,10 @@ import math
 import zipfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
-
-CANONICAL_L2_FIELDS: tuple[str, ...] = (
-    "event_type",
-    "exchange_timestamp",
-    "local_timestamp",
-    "side",
-    "price",
-    "size",
-    "sequence",
-    "update_id",
-)
 
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "event_type": (
@@ -75,108 +64,40 @@ REQUIRED_REPLAY_FIELDS: tuple[str, ...] = (
 @dataclass(frozen=True)
 class SourceDescriptor:
     source_id: str
-    name: str
-    priority: int
-    role: str
-    free_historical_l2: bool
-    live_l2: bool
     replay_grade: str
     canonical_urls: tuple[str, ...]
-    data_types: tuple[str, ...]
     required_fields: tuple[str, ...] = REQUIRED_REPLAY_FIELDS
-    optional_fields: tuple[str, ...] = ("local_timestamp", "sequence", "update_id")
-    limitations: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def needs_sequence_validation(self) -> bool:
-        return self.replay_grade in {"deterministic_if_sequence_valid", "live_replay_if_stitched"}
+        return self.replay_grade == "deterministic_if_sequence_valid"
 
 
 SOURCE_DESCRIPTORS: tuple[SourceDescriptor, ...] = (
     SourceDescriptor(
         source_id="bybit",
-        name="Bybit Historical Linear Perpetual L2 (ob500)",
-        priority=1,
-        role="primary free historical 500-level snapshot+delta L2 replay source",
-        free_historical_l2=True,
-        live_l2=True,
         replay_grade="deterministic_if_sequence_valid",
         canonical_urls=(
             "https://www.bybit.com/derivatives/en/history-data",
             "https://quote-saver.bycsi.com/orderbook/linear/",
             "https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook",
         ),
-        data_types=("ob500 snapshot+delta archives", "REST snapshots", "WebSocket L2 updates"),
-        optional_fields=("local_timestamp", "sequence", "update_id", "cts"),
-        limitations=("100ms published update cadence; verify native u/seq continuity on replay.",),
     ),
     SourceDescriptor(
         source_id="tardis",
-        name="Tardis.dev First-of-Month Incremental L2",
-        priority=2,
-        role="free 1st-of-month Binance USD-M Futures incremental L2 corpus",
-        free_historical_l2=True,
-        live_l2=False,
         replay_grade="deterministic_if_sequence_valid",
         canonical_urls=(
             "https://docs.tardis.dev/downloadable-csv-files/overview",
             "https://datasets.tardis.dev/v1/",
         ),
-        data_types=("incremental_book_L2", "book_snapshot_25"),
-        limitations=(
-            "Only the 1st UTC day of each month is free without an API key.",
-            "CSV rows carry microsecond timestamps without native exchange sequence IDs.",
-        ),
     ),
     SourceDescriptor(
         source_id="okx",
-        name="OKX Historical Market Data",
-        priority=3,
-        role="secondary historical crypto L2 venue",
-        free_historical_l2=True,
-        live_l2=True,
         replay_grade="schema_must_be_verified",
         canonical_urls=(
             "https://www.okx.com/en-gb/historical-data",
             "https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-order-book-channel",
         ),
-        data_types=("high-resolution L2 order book", "tick trades", "funding rates"),
-        limitations=(
-            "Verify downloaded CSV/archive schema exposes snapshot/delta semantics and sequence fields.",
-        ),
-    ),
-    SourceDescriptor(
-        source_id="binance",
-        name="Binance Data Vision And Live Diff Depth",
-        priority=4,
-        role="historical top-of-book bookTicker/aggTrades and live diff-depth collection",
-        free_historical_l2=True,
-        live_l2=True,
-        replay_grade="live_replay_if_stitched",
-        canonical_urls=(
-            "https://github.com/binance/binance-public-data",
-            "https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md",
-        ),
-        data_types=("bookTicker", "aggTrades", "diff-depth WebSocket"),
-        limitations=(
-            "Public Binance Vision futures bookDepth files are percentage bands, not L2 replay streams.",
-            "Replay-grade Binance L2 requires REST snapshot plus diff-depth WebSocket collection.",
-        ),
-    ),
-    SourceDescriptor(
-        source_id="coinbase",
-        name="Coinbase Advanced Trade / Exchange WebSocket",
-        priority=5,
-        role="live L2 WebSocket collection only",
-        free_historical_l2=False,
-        live_l2=True,
-        replay_grade="live_replay_if_stitched",
-        canonical_urls=(
-            "https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-overview",
-            "https://docs.cdp.coinbase.com/exchange/websocket-feed/channels",
-        ),
-        data_types=("level2 WebSocket", "heartbeat sequence checks"),
-        limitations=("No free historical L2 archive; live collection only.",),
     ),
 )
 
@@ -189,15 +110,12 @@ SOURCE_BY_ID: dict[str, SourceDescriptor] = {
 class ValidationIssue:
     field: str
     message: str
-    severity: str = "error"
 
 
 @dataclass(frozen=True)
 class L2RowValidation:
-    source_id: str | None
     row_index: int | None
     errors: tuple[ValidationIssue, ...]
-    warnings: tuple[ValidationIssue, ...]
 
     @property
     def ok(self) -> bool:
@@ -206,8 +124,6 @@ class L2RowValidation:
 
 @dataclass(frozen=True)
 class L2FileValidation:
-    source_id: str | None
-    path: Path
     rows_checked: int
     missing_columns: tuple[str, ...]
     row_errors: tuple[L2RowValidation, ...]
@@ -215,10 +131,6 @@ class L2FileValidation:
     @property
     def ok(self) -> bool:
         return not self.missing_columns and not self.row_errors
-
-    @property
-    def passed(self) -> bool:
-        return self.ok
 
 
 @dataclass(frozen=True)
@@ -236,38 +148,12 @@ class NormalizedL2Row:
     publisher_timestamp: int | None = None
 
 
-def list_sources() -> list[SourceDescriptor]:
-    return sorted(SOURCE_DESCRIPTORS, key=lambda source: source.priority)
-
-
 def get_source(source_id: str) -> SourceDescriptor:
     try:
         return SOURCE_BY_ID[source_id]
     except KeyError as exc:
         valid = ", ".join(sorted(SOURCE_BY_ID))
         raise ValueError(f"unknown source_id {source_id!r}; expected one of: {valid}") from exc
-
-
-def source_priority_markdown() -> str:
-    lines = [
-        "| Priority | Source | Role | Replay Grade | Free Historical L2 |",
-        "| --- | --- | --- | --- | --- |",
-    ]
-    for source in list_sources():
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    str(source.priority),
-                    source.name,
-                    source.role,
-                    source.replay_grade,
-                    "yes" if source.free_historical_l2 else "no",
-                ]
-            )
-            + " |"
-        )
-    return "\n".join(lines)
 
 
 def validate_l2_columns(columns: Iterable[str], *, source_id: str | None = None) -> tuple[str, ...]:
@@ -296,7 +182,6 @@ def validate_l2_row(
         else bool(require_sequence)
     )
     errors: list[ValidationIssue] = []
-    warnings: list[ValidationIssue] = []
 
     event_type = _event_type(row)
     if event_type not in {"snapshot", "delta"}:
@@ -333,21 +218,8 @@ def validate_l2_row(
             )
     if should_require_sequence and sequence is None and update_id is None:
         errors.append(ValidationIssue("sequence", "replay-grade source requires sequence or update_id"))
-    elif sequence is None and update_id is None:
-        warnings.append(
-            ValidationIssue(
-                "sequence",
-                "no sequence/update_id available; deterministic replay claim is gated",
-                "warning",
-            )
-        )
 
-    return L2RowValidation(
-        source_id=source_id,
-        row_index=row_index,
-        errors=tuple(errors),
-        warnings=tuple(warnings),
-    )
+    return L2RowValidation(row_index=row_index, errors=tuple(errors))
 
 
 def normalize_l2_row(
@@ -408,8 +280,6 @@ def validate_l2_csv(
                 row_errors.append(validation)
 
     return L2FileValidation(
-        source_id=source_id,
-        path=csv_path,
         rows_checked=rows_checked,
         missing_columns=missing_columns,
         row_errors=tuple(row_errors),
@@ -487,8 +357,6 @@ def validate_bybit_orderbook_data_zip(
         if not validation.ok:
             row_errors.append(validation)
     return L2FileValidation(
-        source_id="bybit",
-        path=archive_path,
         rows_checked=rows_checked,
         missing_columns=() if rows_checked else REQUIRED_REPLAY_FIELDS,
         row_errors=tuple(row_errors),

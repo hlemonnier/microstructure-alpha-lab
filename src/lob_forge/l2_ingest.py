@@ -1,10 +1,9 @@
-"""Deterministic historical L2 order-book acquisition, SHA-256 verification, and normalization."""
+"""Historical L2 order-book downloads, imports and normalization."""
 
 from __future__ import annotations
 
 import csv
 import gzip
-import hashlib
 import shutil
 import urllib.parse
 import urllib.request
@@ -41,21 +40,6 @@ TARDIS_DATASETS_BASE_URL = "https://datasets.tardis.dev/v1"
 
 
 @dataclass(frozen=True)
-class L2ArchiveRecord:
-    """Provenance record for a downloaded historical L2 archive (workstation-path-free)."""
-
-    source_id: str
-    venue: str
-    symbol: str
-    session_date: str
-    url: str
-    relative_path: str
-    sha256: str
-    bytes: int
-    archive_format: str
-
-
-@dataclass(frozen=True)
 class HistoricalL2ManifestEntry:
     source_id: str
     symbol: str
@@ -85,16 +69,13 @@ class HistoricalL2ImportResult:
     validation: L2FileValidation
 
 
-def _normalize_session_date(session_date: str | date) -> str:
-    if isinstance(session_date, date):
-        return session_date.isoformat()
-    parsed = date.fromisoformat(str(session_date).strip())
-    return parsed.isoformat()
+def _normalize_session_date(session_date: str) -> str:
+    return date.fromisoformat(session_date.strip()).isoformat()
 
 
 def bybit_orderbook_archive_url(
     symbol: str,
-    session_date: str | date,
+    session_date: str,
     *,
     market: str = "linear",
     depth: int = 500,
@@ -103,19 +84,14 @@ def bybit_orderbook_archive_url(
     clean_symbol = symbol.strip().upper().replace("-", "")
     if not clean_symbol:
         raise ValueError("symbol must be non-empty")
-    clean_market = market.strip().lower()
-    if clean_market not in {"linear", "spot", "inverse"}:
-        raise ValueError(f"unsupported Bybit orderbook market: {market!r}")
-    if depth <= 0:
-        raise ValueError("depth must be positive")
     day = _normalize_session_date(session_date)
-    return f"{BYBIT_ORDERBOOK_BASE_URL}/{clean_market}/{clean_symbol}/{day}_{clean_symbol}_ob{depth}.data.zip"
+    return f"{BYBIT_ORDERBOOK_BASE_URL}/{market}/{clean_symbol}/{day}_{clean_symbol}_ob{depth}.data.zip"
 
 
 def bybit_orderbook_archive_path(
     raw_root: Path | str,
     symbol: str,
-    session_date: str | date,
+    session_date: str,
     *,
     depth: int = 500,
 ) -> Path:
@@ -127,45 +103,23 @@ def bybit_orderbook_archive_path(
 
 def download_bybit_orderbook_archive(
     symbol: str,
-    session_date: str | date,
+    session_date: str,
     *,
     raw_root: Path | str,
     market: str = "linear",
     depth: int = 500,
-    overwrite: bool = False,
-    timeout_seconds: float = 180.0,
-) -> L2ArchiveRecord:
-    """Download and SHA-256 hash a Bybit multi-level `ob{depth}.data.zip` archive."""
-    clean_symbol = symbol.strip().upper().replace("-", "")
-    day = _normalize_session_date(session_date)
-    url = bybit_orderbook_archive_url(clean_symbol, day, market=market, depth=depth)
-    root = Path(raw_root)
-    dest = bybit_orderbook_archive_path(root, clean_symbol, day, depth=depth)
-    if overwrite or not dest.is_file():
-        digest, size_bytes = _stream_download_with_sha256(url, dest, timeout_seconds=timeout_seconds)
-    else:
-        digest = sha256_file(dest)
-        size_bytes = int(dest.stat().st_size)
+) -> None:
+    """Download a Bybit multi-level `ob{depth}.data.zip` archive."""
+    dest = bybit_orderbook_archive_path(raw_root, symbol, session_date, depth=depth)
+    _download_or_copy(bybit_orderbook_archive_url(symbol, session_date, market=market, depth=depth), dest)
     if not zipfile.is_zipfile(dest):
         raise ValueError(f"Downloaded Bybit archive is not a valid ZIP file: {dest.name}")
-    rel_path = dest.relative_to(root).as_posix()
-    return L2ArchiveRecord(
-        source_id="bybit",
-        venue=f"bybit-{market}",
-        symbol=clean_symbol,
-        session_date=day,
-        url=url,
-        relative_path=rel_path,
-        sha256=digest,
-        bytes=size_bytes,
-        archive_format=f"bybit_ob{depth}_data_zip",
-    )
 
 
 def tardis_incremental_book_url(
     exchange: str,
     symbol: str,
-    session_date: str | date,
+    session_date: str,
 ) -> str:
     """Deterministic Tardis.dev `incremental_book_L2` URL (1st of each month is free)."""
     clean_exchange = exchange.strip().lower()
@@ -181,7 +135,7 @@ def tardis_incremental_book_path(
     raw_root: Path | str,
     exchange: str,
     symbol: str,
-    session_date: str | date,
+    session_date: str,
 ) -> Path:
     """Canonical local path under gitignored `data/raw/l2/tardis/`."""
     clean_exchange = exchange.strip().lower()
@@ -193,40 +147,17 @@ def tardis_incremental_book_path(
 def download_tardis_incremental_book_archive(
     exchange: str,
     symbol: str,
-    session_date: str | date,
+    session_date: str,
     *,
     raw_root: Path | str,
-    overwrite: bool = False,
-    timeout_seconds: float = 300.0,
-) -> L2ArchiveRecord:
-    """Download and SHA-256 hash a Tardis.dev free 1st-of-month `incremental_book_L2` `.csv.gz`."""
-    clean_exchange = exchange.strip().lower()
-    clean_symbol = symbol.strip().upper()
-    day = _normalize_session_date(session_date)
-    url = tardis_incremental_book_url(clean_exchange, clean_symbol, day)
-    root = Path(raw_root)
-    dest = tardis_incremental_book_path(root, clean_exchange, clean_symbol, day)
-    if overwrite or not dest.is_file():
-        digest, size_bytes = _stream_download_with_sha256(url, dest, timeout_seconds=timeout_seconds)
-    else:
-        digest = sha256_file(dest)
-        size_bytes = int(dest.stat().st_size)
+) -> None:
+    """Download a Tardis.dev free 1st-of-month `incremental_book_L2` `.csv.gz`."""
+    dest = tardis_incremental_book_path(raw_root, exchange, symbol, session_date)
+    _download_or_copy(tardis_incremental_book_url(exchange, symbol, session_date), dest, timeout_seconds=300.0)
     with gzip.open(dest, "rt", encoding="utf-8") as handle:
         header = handle.readline().strip()
     if "is_snapshot" not in header or "price" not in header:
         raise ValueError(f"Unexpected Tardis incremental_book_L2 header: {header!r}")
-    rel_path = dest.relative_to(root).as_posix()
-    return L2ArchiveRecord(
-        source_id="tardis",
-        venue=clean_exchange,
-        symbol=clean_symbol,
-        session_date=day,
-        url=url,
-        relative_path=rel_path,
-        sha256=digest,
-        bytes=size_bytes,
-        archive_format="tardis_incremental_book_l2_csv_gz",
-    )
 
 
 def build_historical_l2_manifest(
@@ -553,30 +484,7 @@ def _raw_manifest_path(raw_root: Path | str, entry: HistoricalL2ManifestEntry) -
     return Path(raw_root) / "l2" / entry.source_id / safe_symbol / entry.session_date / filename
 
 
-def _stream_download_with_sha256(
-    url: str,
-    output_path: Path,
-    *,
-    timeout_seconds: float = 180.0,
-) -> tuple[str, int]:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = output_path.with_name(output_path.name + ".part")
-    digest = hashlib.sha256()
-    total_bytes = 0
-    request = urllib.request.Request(url, headers={"User-Agent": "microstructure-alpha-lab/0.1"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response, temp_path.open("wb") as handle:
-            for chunk in iter_response_chunks(response):
-                handle.write(chunk)
-                digest.update(chunk)
-                total_bytes += len(chunk)
-        temp_path.replace(output_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
-    return digest.hexdigest(), total_bytes
-
-
-def _download_or_copy(url: str, output_path: Path) -> None:
+def _download_or_copy(url: str, output_path: Path, *, timeout_seconds: float = 180.0) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     parsed = urllib.parse.urlparse(url)
     temp_path = output_path.with_name(output_path.name + ".part")
@@ -586,7 +494,7 @@ def _download_or_copy(url: str, output_path: Path) -> None:
             shutil.copyfile(source_path, temp_path)
         else:
             request = urllib.request.Request(url, headers={"User-Agent": "microstructure-alpha-lab/0.1"})
-            with urllib.request.urlopen(request, timeout=180.0) as response, temp_path.open("wb") as handle:
+            with urllib.request.urlopen(request, timeout=timeout_seconds) as response, temp_path.open("wb") as handle:
                 handle.writelines(iter_response_chunks(response))
         temp_path.replace(output_path)
     finally:

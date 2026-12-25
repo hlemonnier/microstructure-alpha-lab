@@ -123,32 +123,6 @@ AtomicOrderBook::AtomicOrderBook(const Config &config)
     build_metrics(L2_OK, 0.0, 0.0, last_metrics_);
 }
 
-void AtomicOrderBook::reset() noexcept {
-    bids_.clear();
-    asks_.clear();
-    scratch_bids_.clear();
-    scratch_asks_.clear();
-    staged_levels_.clear();
-    sorted_levels_.clear();
-    undo_log_.clear();
-    prev_top_bids_.clear();
-    prev_top_asks_.clear();
-    in_event_ = false;
-    staged_error_ = L2_OK;
-    initialized_ = false;
-    needs_resnapshot_ = false;
-    has_last_timestamp_ = false;
-    has_last_local_timestamp_ = false;
-    last_timestamp_ = -1;
-    last_local_timestamp_ = -1;
-    last_sequence_ = -1;
-    last_update_id_ = -1;
-    segment_ = -1;
-    events_applied_ = 0;
-    events_rejected_ = 0;
-    build_metrics(L2_OK, 0.0, 0.0, last_metrics_);
-}
-
 int32_t AtomicOrderBook::quantize_price(double price, int64_t scale, int64_t &out_ticks) noexcept {
     if (!std::isfinite(price) || price <= 0.0) {
         return L2_ERR_INVALID_PRICE;
@@ -232,103 +206,6 @@ const char *AtomicOrderBook::error_message(int32_t error_code) noexcept {
     }
 }
 
-int32_t AtomicOrderBook::begin_event(const L2EventHeader &header) noexcept {
-    staged_levels_.clear();
-    staged_header_ = header;
-    staged_error_ = L2_OK;
-    in_event_ = true;
-    return L2_OK;
-}
-
-int32_t AtomicOrderBook::add_level_ticks(uint8_t side, int64_t price_ticks, int64_t size_ticks) noexcept {
-    if (!in_event_) {
-        return L2_ERR_EVENT_NOT_BEGUN;
-    }
-    if (side != L2_SIDE_BID && side != L2_SIDE_ASK) {
-        if (staged_error_ == L2_OK) {
-            staged_error_ = L2_ERR_INVALID_SIDE;
-        }
-        return L2_ERR_INVALID_SIDE;
-    }
-    if (price_ticks <= 0 || price_ticks >= kMaxTickValue) {
-        if (staged_error_ == L2_OK) {
-            staged_error_ = L2_ERR_INVALID_PRICE;
-        }
-        return L2_ERR_INVALID_PRICE;
-    }
-    if (size_ticks < 0 || size_ticks >= kMaxTickValue) {
-        if (staged_error_ == L2_OK) {
-            staged_error_ = L2_ERR_INVALID_SIZE;
-        }
-        return L2_ERR_INVALID_SIZE;
-    }
-    L2LevelTicks lvl{};
-    lvl.side = side;
-    lvl.price_ticks = price_ticks;
-    lvl.size_ticks = size_ticks;
-    staged_levels_.push_back(lvl);
-    return L2_OK;
-}
-
-int32_t AtomicOrderBook::add_level_double(uint8_t side, double price, double size) noexcept {
-    if (!in_event_) {
-        return L2_ERR_EVENT_NOT_BEGUN;
-    }
-    if (side != L2_SIDE_BID && side != L2_SIDE_ASK) {
-        if (staged_error_ == L2_OK) {
-            staged_error_ = L2_ERR_INVALID_SIDE;
-        }
-        return L2_ERR_INVALID_SIDE;
-    }
-    int64_t price_ticks = 0;
-    const int32_t price_err = quantize_price(price, config_.price_scale, price_ticks);
-    if (price_err != L2_OK) {
-        if (staged_error_ == L2_OK) {
-            staged_error_ = price_err;
-        }
-        return price_err;
-    }
-    int64_t size_ticks = 0;
-    const int32_t size_err = quantize_size(size, config_.size_scale, size_ticks);
-    if (size_err != L2_OK) {
-        if (staged_error_ == L2_OK) {
-            staged_error_ = size_err;
-        }
-        return size_err;
-    }
-    return add_level_ticks(side, price_ticks, size_ticks);
-}
-
-void AtomicOrderBook::abort_event() noexcept {
-    staged_levels_.clear();
-    staged_error_ = L2_OK;
-    in_event_ = false;
-}
-
-int32_t AtomicOrderBook::commit_event(L2EventMetrics *out_metrics) noexcept {
-    if (!in_event_) {
-        if (out_metrics != nullptr) {
-            build_metrics(L2_ERR_EVENT_NOT_BEGUN, 0.0, 0.0, *out_metrics);
-        }
-        return L2_ERR_EVENT_NOT_BEGUN;
-    }
-    in_event_ = false;
-    if (staged_error_ != L2_OK) {
-        const int32_t err = staged_error_;
-        staged_error_ = L2_OK;
-        staged_levels_.clear();
-        return fail_closed(err, out_metrics);
-    }
-    const int32_t rc = apply_event_ticks(
-        staged_header_,
-        staged_levels_.empty() ? nullptr : staged_levels_.data(),
-        staged_levels_.size(),
-        out_metrics
-    );
-    staged_levels_.clear();
-    return rc;
-}
-
 int32_t AtomicOrderBook::validate_header(const L2EventHeader &header) const noexcept {
     if (header.event_type != L2_EVENT_SNAPSHOT && header.event_type != L2_EVENT_DELTA) {
         return L2_ERR_INVALID_EVENT_TYPE;
@@ -349,9 +226,6 @@ int32_t AtomicOrderBook::validate_header(const L2EventHeader &header) const noex
 }
 
 int32_t AtomicOrderBook::validate_staged_levels(const L2LevelTicks *&levels, size_t num_levels) noexcept {
-    if (num_levels == 0) {
-        return L2_ERR_EMPTY_EVENT;
-    }
     if (levels == nullptr) {
         return L2_ERR_NULL_POINTER;
     }
@@ -628,13 +502,8 @@ void AtomicOrderBook::build_metrics(
         out.spread_ticks = out.best_ask_ticks - out.best_bid_ticks;
         out.mid = 0.5 * (out.best_bid + out.best_ask);
         const double top_total = out.best_bid_size + out.best_ask_size;
-        if (top_total > 0.0) {
-            out.microprice = (out.best_bid * out.best_ask_size + out.best_ask * out.best_bid_size) / top_total;
-            out.top_imbalance = (out.best_bid_size - out.best_ask_size) / top_total;
-        } else {
-            out.microprice = nan;
-            out.top_imbalance = nan;
-        }
+        out.microprice = (out.best_bid * out.best_ask_size + out.best_ask * out.best_bid_size) / top_total;
+        out.top_imbalance = (out.best_bid_size - out.best_ask_size) / top_total;
 
         const size_t k = static_cast<size_t>(config_.ofi_levels);
         const size_t nb = std::min(k, bids_.size());
@@ -868,10 +737,6 @@ size_t AtomicOrderBook::copy_asks(L2BookLevelOut *out_levels, size_t max_levels)
 
 }  // namespace lob_forge
 
-// ============================================================================
-// C ABI Wrapper Implementation
-// ============================================================================
-
 struct L2BookHandle {
     lob_forge::AtomicOrderBook book;
     explicit L2BookHandle(const lob_forge::Config &cfg) : book(cfg) {}
@@ -885,12 +750,8 @@ L2BookHandle *l2_book_create(
     int64_t max_sequence_step,
     int32_t ofi_levels
 ) {
-    lob_forge::Config cfg;
-    cfg.price_scale = price_scale > 0 ? price_scale : lob_forge::kDefaultPriceScale;
-    cfg.size_scale = size_scale > 0 ? size_scale : lob_forge::kDefaultSizeScale;
-    cfg.max_sequence_step = max_sequence_step;
-    cfg.ofi_levels = ofi_levels;
-    if (price_scale <= 0 || size_scale <= 0 || !lob_forge::AtomicOrderBook::is_valid_config(cfg)) {
+    const lob_forge::Config cfg{price_scale, size_scale, max_sequence_step, ofi_levels};
+    if (!lob_forge::AtomicOrderBook::is_valid_config(cfg)) {
         return nullptr;
     }
     return new (std::nothrow) L2BookHandle(cfg);
@@ -898,56 +759,6 @@ L2BookHandle *l2_book_create(
 
 void l2_book_destroy(L2BookHandle *handle) {
     delete handle;
-}
-
-void l2_book_reset(L2BookHandle *handle) {
-    if (handle != nullptr) {
-        handle->book.reset();
-    }
-}
-
-int32_t l2_book_begin_event(L2BookHandle *handle, const L2EventHeader *header) {
-    if (handle == nullptr || header == nullptr) {
-        return L2_ERR_NULL_POINTER;
-    }
-    return handle->book.begin_event(*header);
-}
-
-int32_t l2_book_add_level_ticks(
-    L2BookHandle *handle,
-    uint8_t side,
-    int64_t price_ticks,
-    int64_t size_ticks
-) {
-    if (handle == nullptr) {
-        return L2_ERR_NULL_POINTER;
-    }
-    return handle->book.add_level_ticks(side, price_ticks, size_ticks);
-}
-
-int32_t l2_book_add_level_double(
-    L2BookHandle *handle,
-    uint8_t side,
-    double price,
-    double size
-) {
-    if (handle == nullptr) {
-        return L2_ERR_NULL_POINTER;
-    }
-    return handle->book.add_level_double(side, price, size);
-}
-
-int32_t l2_book_commit_event(L2BookHandle *handle, L2EventMetrics *out_metrics) {
-    if (handle == nullptr) {
-        return L2_ERR_NULL_POINTER;
-    }
-    return handle->book.commit_event(out_metrics);
-}
-
-void l2_book_abort_event(L2BookHandle *handle) {
-    if (handle != nullptr) {
-        handle->book.abort_event();
-    }
 }
 
 int32_t l2_book_reject_event(L2BookHandle *handle, int32_t error_code) {
@@ -1020,43 +831,6 @@ size_t l2_book_apply_stream_ticks(
     return processed;
 }
 
-size_t l2_book_apply_stream_doubles(
-    L2BookHandle *handle,
-    const L2EventHeader *headers,
-    const size_t *level_offsets,
-    size_t num_events,
-    const L2LevelDouble *levels,
-    size_t total_levels,
-    L2EventMetrics *out_metrics,
-    int32_t stop_on_error
-) {
-    if (handle == nullptr || headers == nullptr || level_offsets == nullptr) {
-        return 0;
-    }
-    size_t processed = 0;
-    for (size_t i = 0; i < num_events; ++i) {
-        const size_t start = level_offsets[i];
-        const size_t end = level_offsets[i + 1];
-        L2EventMetrics *dst = out_metrics != nullptr ? &out_metrics[i] : nullptr;
-        if (start > end || end > total_levels) {
-            handle->book.apply_event_doubles(headers[i], nullptr, 0, dst);
-            ++processed;
-            if (stop_on_error != 0) {
-                break;
-            }
-            continue;
-        }
-        const size_t count = end - start;
-        const L2LevelDouble *ptr = (count > 0 && levels != nullptr) ? (levels + start) : nullptr;
-        const int32_t rc = handle->book.apply_event_doubles(headers[i], ptr, count, dst);
-        ++processed;
-        if (rc != L2_OK && stop_on_error != 0) {
-            break;
-        }
-    }
-    return processed;
-}
-
 int32_t l2_book_get_metrics(const L2BookHandle *handle, L2EventMetrics *out_metrics) {
     if (handle == nullptr || out_metrics == nullptr) {
         return L2_ERR_NULL_POINTER;
@@ -1085,10 +859,6 @@ int64_t l2_book_events_applied(const L2BookHandle *handle) {
 
 int64_t l2_book_events_rejected(const L2BookHandle *handle) {
     return handle != nullptr ? handle->book.events_rejected() : 0;
-}
-
-const char *l2_book_error_message(int32_t error_code) {
-    return lob_forge::AtomicOrderBook::error_message(error_code);
 }
 
 size_t l2_book_abi_metrics_size(void) {

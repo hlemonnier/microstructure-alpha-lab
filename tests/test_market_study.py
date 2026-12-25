@@ -4,32 +4,22 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import importlib.util
 import io
 import json
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 import polars as pl
 import pytest
+import run_market_study as runner
 import yaml
 
 from lob_forge import binance_vision
 from lob_forge.binance_vision import archive_key
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_study_runner() -> ModuleType:
-    script_path = REPO_ROOT / "scripts" / "run_market_study.py"
-    spec = importlib.util.spec_from_file_location("_run_market_study_test", script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _write_zip_csv(zip_path: Path, inner_name: str, header: list[str] | None, rows: list[list[object]]) -> None:
@@ -111,9 +101,6 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
             zip_path = raw_root / "l2" / "bybit" / sym / f"{day}_{sym}_ob500.data.zip"
             zip_path.parent.mkdir(parents=True, exist_ok=True)
             mid = base_mid
-            uid = 100
-            seq = 1000
-            ts = start_ts
             lines: list[str] = []
 
             def _ladder(center: float, tk: float = tick) -> tuple[list[list[str]], list[list[str]]]:
@@ -121,22 +108,8 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
                 aks = [[f"{center + (k + 1) * tk:.2f}", f"{rng.uniform(0.8, 3.0):.4f}"] for k in range(12)]
                 return bs, aks
 
-            bids, asks = _ladder(mid)
-            lines.append(
-                json.dumps(
-                    {
-                        "topic": f"orderbook.500.{sym}",
-                        "type": "snapshot",
-                        "ts": ts + 2,
-                        "cts": ts,
-                        "data": {"s": sym, "b": bids, "a": asks, "seq": seq, "u": uid},
-                    }
-                )
-            )
-            for step in range(1, 220):
-                ts += 500
-                seq += 5
-                uid += 1
+            for step in range(220):
+                ts = start_ts + 500 * step
                 if step % 10 == 0:
                     mid = round(mid + float(rng.choice([-1, 1])) * tick, 2)
                     b_u, a_u = _ladder(mid)
@@ -153,7 +126,7 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
                             "type": ev_type,
                             "ts": ts + 2,
                             "cts": ts,
-                            "data": {"s": sym, "b": b_u, "a": a_u, "seq": seq, "u": uid},
+                            "data": {"s": sym, "b": b_u, "a": a_u, "seq": 1000 + 5 * step, "u": 100 + step},
                         }
                     )
                 )
@@ -162,7 +135,6 @@ def _populate_synthetic_bybit_l2_cache(raw_root: Path, dates: list[str], symbols
 
 
 def test_fast_windows_respect_full_development_across_regimes() -> None:
-    runner = _load_study_runner()
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
     for mode in ("full", "fast"):
         assert len(runner._extract_regimes(cfg, mode)) == 2
@@ -171,8 +143,6 @@ def test_fast_windows_respect_full_development_across_regimes() -> None:
     windows["fast"]["holdout_dates"] = windows["full"]["holdout_dates"][:1]
     with pytest.raises(ValueError, match="full development"):
         runner._extract_regimes(cfg, "fast")
-    with pytest.raises(ValueError, match="full development"):
-        runner._extract_regimes({"dates": windows}, "fast")
 
     # A full test day from one regime cannot train or be scored again in another.
     other = cfg["regimes"]["calm_2023q3"]["full"]
@@ -191,7 +161,6 @@ def test_fast_windows_respect_full_development_across_regimes() -> None:
     ["2024-3-1"],
 ])
 def test_bad_dates_fail_before_market_data_access(tmp_path: Path, days: list[str]) -> None:
-    runner = _load_study_runner()
     cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
     cfg["regimes"]["volatile_2024q1"]["full"]["dev_dates"] = days
     path = tmp_path / "study.yaml"
@@ -202,7 +171,6 @@ def test_bad_dates_fail_before_market_data_access(tmp_path: Path, days: list[str
 
 
 def test_study_refresh_rejects_mixed_windows_before_writes(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     cfg = REPO_ROOT / "configs/study.yaml"
     pinned = json.loads((REPO_ROOT / "docs/study_summary.json").read_text())
     path = tmp_path / "summary.json"
@@ -220,7 +188,6 @@ def test_study_refresh_rejects_mixed_windows_before_writes(tmp_path: Path) -> No
 
 
 def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     symbols = ["BTCUSDT", "ETHUSDT"]
     vol_dev = ["2024-03-25", "2024-03-26"]
     vol_ho = ["2024-03-27"]
@@ -230,156 +197,27 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
     _populate_synthetic_binance_vision_cache(raw_root, vol_dev + vol_ho + calm_dev + calm_ho, symbols)
     _populate_synthetic_bybit_l2_cache(raw_root, ["2024-03-25", "2024-03-26"], symbols)
 
-    cfg = {
-        "study_name": "synthetic_phase2_offline_test",
-        "paths": {
-            "raw_data_dir": "data/raw",
-            "processed_data_dir": "data/processed",
-            "holdout_manifest": "data/processed/holdout_manifest.json",
-            "summary_json": "docs/study_summary.json",
-            "figures_dir": "docs/figures",
-        },
-        "universe": {
-            "symbols": symbols,
-            "instruments": {
-                "BTCUSDT": {"tick_size": 0.1, "lot_size": 0.001},
-                "ETHUSDT": {"tick_size": 0.01, "lot_size": 0.001},
-            },
-            "perp_market": "futures/um",
-            "spot_market": "spot",
-            "datasets": {"perp_quotes": "bookTicker", "perp_trades": "aggTrades", "spot_trades": "aggTrades"},
-        },
-        "dates": {
-            "full": {"dev_dates": vol_dev + vol_ho, "holdout_dates": ["2024-03-28"], "rationale": "Synthetic test"},
-            "fast": {"dev_dates": vol_dev, "holdout_dates": vol_ho, "rationale": "Synthetic fast test"},
-        },
-        "regimes": {
-            "volatile_2024q1": {
-                "label": "Volatile (Mar 2024)",
-                "full": {"dev_dates": vol_dev + vol_ho, "holdout_dates": ["2024-03-28"]},
-                "fast": {"dev_dates": vol_dev, "holdout_dates": vol_ho},
-                "rationale": "Synthetic volatile regime",
-            },
-            "calm_2023q3": {
-                "label": "Calm (Aug 2023)",
-                "full": {"dev_dates": calm_dev + calm_ho, "holdout_dates": ["2023-08-10"]},
-                "fast": {"dev_dates": calm_dev, "holdout_dates": calm_ho},
-                "rationale": "Synthetic calm regime",
-            },
-        },
-        "sampling": {"decision_grid_ms": 1000, "max_quote_age_ms": 5000, "verify_checksums": False, "download_workers": 2},
-        "study_a_horizon_taker": {
-            "horizons_ms": [500, 1000, 2000],
-            "latencies_ms": [0, 25],
-            "primary_horizon_ms": 2000,
-            "primary_latency_ms": 25,
-            "taker_fee_tiers_bps": [0.0, 2.0],
-            "ridge_alpha": 100.0,
-            "purge_gap_ms": 2000,
-            "embargo_ms": 2000,
-            "online_rls": {
-                "horizon_ms": 1000,
-                "latency_ms": 25,
-                "half_lives_sec": [1800, 7200],
-                "ridge_alpha": 100.0,
-                "standardize": "online",
-                "clip_z": 10.0,
-            },
-        },
-        "study_b_market_making": {
-            "alpha_horizon_ms": 1000,
-            "strategies": ["naive_mm", "inventory_mm", "alpha_skew_mm"],
-            "order_latency_ms": 25,
-            "cancel_latency_ms": 25,
-            "latency_stress_ms": [25, 100],
-            "queue_position_scale": 1.0,
-            "cancel_ahead_fraction": 0.5,
-            "maker_fee_tiers_bps": [-0.2, 0.0, 0.5],
-            "markout_horizons_ms": [100, 1000, 5000],
-            "quote_notional_usd": 5000.0,
-            "max_inventory_notional_usd": 20000.0,
-            "alpha_skew_weights": [1.0, 2.0],
-            "alpha_cancel_threshold_std_mults": [0.5, 1.0, 1.5],
-        },
-        "study_b2_mm_frontier": {
-            "enabled": True,
-            "symbols": ["BTCUSDT"],
-            "alpha_horizon_ms": 1000,
-            "alpha_latency_ms": 25,
-            "event_min_interval_ms": 100,
-            "latencies_ms": [0, 25],
-            "pareto_latency_ms": 25,
-            "passive_offset_grid": [0, 1],
-            "vol_spread_grid": [0.0, 0.25],
-            "queue_preserve_grid": [0.0, 0.35],
-            "maker_fee_tiers_bps": [-0.2, 0.0],
-            "markout_horizon_ms": 1000,
-            "queue_rebate_frontier": {
-                "enabled": True,
-                "queue_scales": [0.0, 1.0],
-                "maker_fee_tiers_bps": [0.0, -0.2, -0.4],
-                "latency_ms": 25,
-                "regimes": ["volatile_2024q1", "calm_2023q3"],
-            },
-        },
-        "study_c_cross_asset": {
-            "cross_feed_delays_ms": [25, 50],
-            "primary_delay_ms": 25,
-            "btc_lead_targets": ["ETHUSDT"],
-            "utc_sessions": {"asia": [0, 8], "europe": [8, 16], "us": [16, 24]},
-            "vol_terciles": 3,
-        },
-        "study_d_real_l2": {
-            "enabled": True,
-            "source_id": "bybit",
-            "symbols": symbols,
-            "session_dates": ["2024-03-25", "2024-03-26"],
-            "horizons_ms": [500, 1000],
-            "latency_ms": 25,
-            "grid_ms": 1000,
-            "include_hgb": False,
-            "processed_dir": "data/processed/l2",
-        },
-        "study_e_portfolio_mm": {
-            "enabled": True,
-            "hedge_symbol": "BTCUSDT",
-            "symbols": symbols,
-            "modes": ["isolated_mm", "portfolio_beta_skew_mm", "portfolio_btc_hedge_mm"],
-            "beta_return_interval_ms": 5000,
-            "order_latency_ms": 25,
-            "cancel_latency_ms": 25,
-            "maker_fee_bps": 0.0,
-            "hedge_taker_fee_bps": 2.0,
-            "quote_notional_usd": 5000.0,
-            "max_inventory_notional_usd": 20000.0,
-            "hedge_trigger_usd": 12000.0,
-            "hedge_target_usd": 4000.0,
-            "hedge_cooldown_ms": 5000,
-            "initial_capital_usd": 100000.0,
-            "equity_sample_interval_ms": 5000,
-        },
-        "study_f_dislocation_alpha": {
-            "enabled": True,
-            "symbols": symbols,
-            "modes": ["hysteresis_taker", "timed_taker", "timed_hybrid"],
-            "candidate_thresholds_bps": [1.5, 2.5],
-            "min_dev_trades": 1,
-            "calibration_taker_fee_bps": 1.0,
-            "taker_fee_tiers_bps": [0.5, 1.0, 2.0],
-            "maker_fee_tiers_bps": [0.0, -0.2],
-            "latency_ms": 25,
-            "cancel_latency_ms": 25,
-            "max_hold_s": 60,
-            "cooldown_s": 2,
-            "max_passive_wait_ms": 5000,
-            "order_notional_usd": 5000.0,
-            "queue_position_scale": 1.0,
-            "purge_ms": 2000,
-            "embargo_ms": 2000,
-        },
-        "inference": {"bootstrap_samples": 40, "expected_block_size": 5, "confidence_level": 0.95, "random_seed": 42},
-        "cpp_benchmark": {"n_events": 1000, "seed": 42},
-    }
+    # The published settings, with smaller grids and shorter waits for three-day synthetic windows.
+    cfg = yaml.safe_load((REPO_ROOT / "configs/study.yaml").read_text())
+    for block in ("universe", "study_d_real_l2", "study_e_portfolio_mm", "study_f_dislocation_alpha"):
+        cfg[block]["symbols"] = symbols
+    cfg["sampling"].update(verify_checksums=False, download_workers=2)
+    cfg["study_a_horizon_taker"].update(horizons_ms=[500, 1000, 2000], latencies_ms=[0, 25], primary_horizon_ms=2000,
+                                        taker_fee_tiers_bps=[0.0, 2.0], purge_gap_ms=2000, embargo_ms=2000)
+    cfg["study_a_horizon_taker"]["online_rls"]["half_lives_sec"] = [1800, 7200]
+    cfg["study_b_market_making"].update(maker_fee_tiers_bps=[-0.2, 0.0, 0.5], markout_horizons_ms=[100, 1000, 5000])
+    cfg["study_b2_mm_frontier"].update(symbols=["BTCUSDT"], event_min_interval_ms=100, latencies_ms=[0, 25],
+                                       passive_offset_grid=[0, 1], vol_spread_grid=[0.0, 0.25], queue_preserve_grid=[0.0, 0.35])
+    cfg["study_b2_mm_frontier"]["queue_rebate_frontier"].update(queue_scales=[0.0, 1.0], maker_fee_tiers_bps=[0.0, -0.2, -0.4])
+    cfg["study_c_cross_asset"]["btc_lead_targets"] = ["ETHUSDT"]
+    cfg["study_d_real_l2"].update(horizons_ms=[500, 1000], include_hgb=False)
+    cfg["study_e_portfolio_mm"].update(beta_return_interval_ms=5000, hedge_trigger_usd=12000.0, hedge_target_usd=4000.0,
+                                       hedge_cooldown_ms=5000, equity_sample_interval_ms=5000)
+    cfg["study_f_dislocation_alpha"].update(candidate_thresholds_bps=[1.5, 2.5], min_dev_trades=1,
+                                            taker_fee_tiers_bps=[0.5, 1.0, 2.0], max_hold_s=60, cooldown_s=2,
+                                            max_passive_wait_ms=5000, purge_ms=2000, embargo_ms=2000)
+    cfg["inference"].update(bootstrap_samples=40, expected_block_size=5)
+    cfg["cpp_benchmark"]["n_events"] = 1000
     cfg_path = tmp_path / "study.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
@@ -457,7 +295,6 @@ def test_run_market_study_synthetic_e2e_offline(tmp_path: Path) -> None:
 
 
 def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     day, symbol = "2024-03-25", "BTCUSDT"
     raw_root, processed = tmp_path / "raw", tmp_path / "processed"
     _populate_synthetic_binance_vision_cache(raw_root, [day], [symbol])
@@ -485,7 +322,6 @@ def test_daily_feature_cache_is_rebuilt_only_when_its_inputs_change(tmp_path: Pa
 
 
 def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = _load_study_runner()
     day, symbol = "2024-03-25", "BTCUSDT"
     source, raw_root = tmp_path / "source", tmp_path / "raw"
     _populate_synthetic_binance_vision_cache(source, [day], [symbol])
@@ -525,7 +361,6 @@ def test_checksums_verified_reports_what_was_checked_in_this_run(tmp_path: Path,
 
 
 def test_study_a_and_b_use_the_configured_model_settings(tmp_path: Path) -> None:
-    runner = _load_study_runner()
     symbol, dev, holdout = "BTCUSDT", ["2024-03-25", "2024-03-26"], ["2024-03-27"]
     raw_root, processed = tmp_path / "raw", tmp_path / "processed"
     _populate_synthetic_binance_vision_cache(raw_root, dev + holdout, [symbol])

@@ -19,7 +19,6 @@ from lob_forge.l2_replay import (
     DEFAULT_PRICE_SCALE,
     DEFAULT_SIZE_SCALE,
     INT64_MAX,
-    MAX_TICK_VALUE,
     AtomicOrderBookReplayer,
     BookLevel,
     BookMetrics,
@@ -94,49 +93,9 @@ class _L2EventMetricsC(ctypes.Structure):
     ]
 
 
-EVENT_HEADER_DTYPE = np.dtype(
-    [
-        ("event_type", "u1"),
-        ("_pad", "u1", (7,)),
-        ("exchange_timestamp", "=i8"),
-        ("local_timestamp", "=i8"),
-        ("sequence", "=i8"),
-        ("update_id", "=i8"),
-    ]
-)
-
-LEVEL_TICKS_DTYPE = np.dtype(
-    [
-        ("side", "u1"),
-        ("_pad", "u1", (7,)),
-        ("price_ticks", "=i8"),
-        ("size_ticks", "=i8"),
-    ]
-)
-
-EVENT_METRICS_DTYPE = np.dtype(
-    [
-        ("error_code", "=i4"),
-        ("bid_levels", "=i4"),
-        ("ask_levels", "=i4"),
-        ("segment", "=i4"),
-        ("initialized", "=i4"),
-        ("needs_resnapshot", "=i4"),
-        ("best_bid_ticks", "=i8"),
-        ("best_ask_ticks", "=i8"),
-        ("spread_ticks", "=i8"),
-        ("best_bid", "=f8"),
-        ("best_ask", "=f8"),
-        ("best_bid_size", "=f8"),
-        ("best_ask_size", "=f8"),
-        ("mid", "=f8"),
-        ("microprice", "=f8"),
-        ("top_imbalance", "=f8"),
-        ("ofi_l1", "=f8"),
-        ("multi_level_ofi", "=f8"),
-        ("depth_imbalance_k", "=f8"),
-    ]
-)
+EVENT_HEADER_DTYPE = np.dtype(_L2EventHeaderC)
+LEVEL_TICKS_DTYPE = np.dtype(_L2LevelTicksC)
+EVENT_METRICS_DTYPE = np.dtype(_L2EventMetricsC)
 
 
 # Packed views of the ctypes structs above. One pack call is faster than setting each field and, unlike a
@@ -166,8 +125,6 @@ def _default_shared_lib_name() -> str:
     system = platform.system()
     if system == "Darwin":
         return "libl2_replay.dylib"
-    if system == "Windows":
-        return "l2_replay.dll"
     return "libl2_replay.so"
 
 
@@ -187,7 +144,6 @@ def find_library_path(library_path: Path | str | None = None) -> Path | None:
     candidates = [
         module_root / "cpp" / lib_name,
         Path.cwd() / "cpp" / lib_name,
-        module_root / "build" / lib_name,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -202,33 +158,13 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_void_p = ctypes.c_void_p
     c_int64 = ctypes.c_int64
     c_int32 = ctypes.c_int32
-    c_uint8 = ctypes.c_uint8
     c_size_t = ctypes.c_size_t
-    c_double = ctypes.c_double
 
     lib.l2_book_create.argtypes = [c_int64, c_int64, c_int64, c_int32]
     lib.l2_book_create.restype = c_void_p
 
     lib.l2_book_destroy.argtypes = [c_void_p]
     lib.l2_book_destroy.restype = None
-
-    lib.l2_book_reset.argtypes = [c_void_p]
-    lib.l2_book_reset.restype = None
-
-    lib.l2_book_begin_event.argtypes = [c_void_p, ctypes.POINTER(_L2EventHeaderC)]
-    lib.l2_book_begin_event.restype = c_int32
-
-    lib.l2_book_add_level_ticks.argtypes = [c_void_p, c_uint8, c_int64, c_int64]
-    lib.l2_book_add_level_ticks.restype = c_int32
-
-    lib.l2_book_add_level_double.argtypes = [c_void_p, c_uint8, c_double, c_double]
-    lib.l2_book_add_level_double.restype = c_int32
-
-    lib.l2_book_commit_event.argtypes = [c_void_p, ctypes.POINTER(_L2EventMetricsC)]
-    lib.l2_book_commit_event.restype = c_int32
-
-    lib.l2_book_abort_event.argtypes = [c_void_p]
-    lib.l2_book_abort_event.restype = None
 
     if not hasattr(lib, "l2_book_reject_event"):
         raise RuntimeError(
@@ -267,18 +203,6 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.l2_book_apply_stream_ticks.restype = c_size_t
 
-    lib.l2_book_apply_stream_doubles.argtypes = [
-        c_void_p,
-        ctypes.POINTER(_L2EventHeaderC),
-        ctypes.POINTER(c_size_t),
-        c_size_t,
-        ctypes.POINTER(_L2LevelDoubleC),
-        c_size_t,
-        ctypes.POINTER(_L2EventMetricsC),
-        c_int32,
-    ]
-    lib.l2_book_apply_stream_doubles.restype = c_size_t
-
     lib.l2_book_get_metrics.argtypes = [c_void_p, ctypes.POINTER(_L2EventMetricsC)]
     lib.l2_book_get_metrics.restype = c_int32
 
@@ -294,36 +218,27 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.l2_book_events_rejected.argtypes = [c_void_p]
     lib.l2_book_events_rejected.restype = c_int64
 
-    lib.l2_book_error_message.argtypes = [c_int32]
-    lib.l2_book_error_message.restype = ctypes.c_char_p
-
     lib.l2_book_abi_metrics_size.argtypes = []
     lib.l2_book_abi_metrics_size.restype = c_size_t
 
     abi_size = int(lib.l2_book_abi_metrics_size())
     py_size = ctypes.sizeof(_L2EventMetricsC)
-    if abi_size != py_size or EVENT_METRICS_DTYPE.itemsize != py_size:
-        raise RuntimeError(
-            f"C++ ABI struct size mismatch: C++={abi_size}, ctypes={py_size}, numpy={EVENT_METRICS_DTYPE.itemsize}"
-        )
+    if abi_size != py_size:
+        raise RuntimeError(f"C++ ABI struct size mismatch: C++={abi_size}, ctypes={py_size}")
     return lib
 
 
-def load_cpp_library(library_path: Path | str | None = None) -> tuple[ctypes.CDLL, Path] | None:
+def load_cpp_library(library_path: Path | str | None = None) -> ctypes.CDLL | None:
     resolved = find_library_path(library_path)
     if resolved is None:
         return None
     cached = _LIB_CACHE.get(resolved)
     if cached is not None:
-        return cached, resolved
+        return cached
     # The loader searches system directories for a bare file name, so pass an absolute path.
     lib = _configure_library(ctypes.CDLL(str(resolved.resolve())))
     _LIB_CACHE[resolved] = lib
-    return lib, resolved
-
-
-def is_cpp_available(library_path: Path | str | None = None) -> bool:
-    return find_library_path(library_path) is not None
+    return lib
 
 
 class CppOrderBook:
@@ -339,31 +254,21 @@ class CppOrderBook:
         library_path: Path | str | None = None,
         allow_fallback: bool = True,
     ) -> None:
-        self.price_scale = price_scale
-        self.size_scale = size_scale
-        self.max_sequence_step = max_sequence_step
-        self.ofi_levels = ofi_levels
         self._identity: tuple[str | None, str | None] | None = None
         self._lib: ctypes.CDLL | None = None
-        self._lib_path: Path | None = None
         self._handle: int | None = None
         self._fallback: AtomicOrderBookReplayer | None = None
-        self._staged_header: tuple[int, int, int, int, int] | None = None
-        self._staged_levels_ticks: list[tuple[int, int, int]] = []
-        self._staged_error: L2ErrorCode = L2ErrorCode.OK
         self._ticks_buf = (_L2LevelTicksC * 64)()
         self._doubles_buf = (_L2LevelDoubleC * 64)()
         self._hdr_buf = _L2EventHeaderC()
         self._metrics_buf = _L2EventMetricsC()
 
-        loaded = load_cpp_library(library_path)
-        if loaded is not None:
-            lib, resolved_path = loaded
+        lib = load_cpp_library(library_path)
+        if lib is not None:
             handle = lib.l2_book_create(price_scale, size_scale, max_sequence_step, ofi_levels)
             if not handle:
                 raise ValueError("invalid order book configuration")
             self._lib = lib
-            self._lib_path = resolved_path
             self._handle = int(handle)
         elif allow_fallback:
             self._fallback = AtomicOrderBookReplayer(
@@ -380,10 +285,6 @@ class CppOrderBook:
     @property
     def backend(self) -> str:
         return "cpp" if self._handle is not None else "python"
-
-    @property
-    def library_path(self) -> Path | None:
-        return self._lib_path
 
     @property
     def events_applied(self) -> int:
@@ -417,17 +318,6 @@ class CppOrderBook:
         if self._lib is not None and self._handle is None:
             raise RuntimeError("CppOrderBook handle has been closed")
 
-    def reset(self) -> None:
-        self._require_open()
-        self._identity = None
-        self._staged_header = None
-        self._staged_levels_ticks.clear()
-        self._staged_error = L2ErrorCode.OK
-        if self._lib is not None and self._handle is not None:
-            self._lib.l2_book_reset(self._handle)
-        elif self._fallback is not None:
-            self._fallback.reset()
-
     def _fill_header(
         self, event_type: int, exchange_timestamp: int, local_timestamp: int, sequence: int, update_id: int
     ) -> None:
@@ -436,106 +326,6 @@ class CppOrderBook:
             _EVENT_HEADER_FORMAT.pack_into(self._hdr_buf, 0, event_type, *fields)
         except struct.error:
             _EVENT_HEADER_FORMAT.pack_into(self._hdr_buf, 0, _uint8(event_type), *map(_int64, fields))
-
-    def begin_event(
-        self,
-        *,
-        event_type: int,
-        exchange_timestamp: int,
-        local_timestamp: int = -1,
-        sequence: int = -1,
-        update_id: int = -1,
-    ) -> int:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            self._fill_header(event_type, exchange_timestamp, local_timestamp, sequence, update_id)
-            return int(self._lib.l2_book_begin_event(self._handle, ctypes.byref(self._hdr_buf)))
-        self._staged_header = (
-            int(event_type),
-            int(exchange_timestamp),
-            int(local_timestamp),
-            int(sequence),
-            int(update_id),
-        )
-        self._staged_levels_ticks = []
-        self._staged_error = L2ErrorCode.OK
-        return int(L2ErrorCode.OK)
-
-    def add_level_ticks(self, side: int, price_ticks: int, size_ticks: int) -> int:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            return int(
-                self._lib.l2_book_add_level_ticks(self._handle, _uint8(side), _int64(price_ticks), _int64(size_ticks))
-            )
-        if self._staged_header is None:
-            return int(L2ErrorCode.EVENT_NOT_BEGUN)
-        if side not in (L2Side.BID, L2Side.ASK):
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_SIDE
-            return int(L2ErrorCode.INVALID_SIDE)
-        if price_ticks <= 0 or price_ticks >= MAX_TICK_VALUE:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_PRICE
-            return int(L2ErrorCode.INVALID_PRICE)
-        if size_ticks < 0 or size_ticks >= MAX_TICK_VALUE:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_SIZE
-            return int(L2ErrorCode.INVALID_SIZE)
-        self._staged_levels_ticks.append((int(side), int(price_ticks), int(size_ticks)))
-        return int(L2ErrorCode.OK)
-
-    def add_level(self, side: int, price: float, size: float) -> int:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            return int(self._lib.l2_book_add_level_double(self._handle, _uint8(side), float(price), float(size)))
-        if self._staged_header is None:
-            return int(L2ErrorCode.EVENT_NOT_BEGUN)
-        from lob_forge.l2_replay import quantize_price, quantize_size
-
-        if side not in (L2Side.BID, L2Side.ASK):
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_SIDE
-            return int(L2ErrorCode.INVALID_SIDE)
-        p_err, p_ticks = quantize_price(float(price), self.price_scale)
-        if p_err != L2ErrorCode.OK:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = p_err
-            return int(p_err)
-        s_err, s_ticks = quantize_size(float(size), self.size_scale)
-        if s_err != L2ErrorCode.OK:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = s_err
-            return int(s_err)
-        return self.add_level_ticks(side, p_ticks, s_ticks)
-
-    def abort_event(self) -> None:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            self._lib.l2_book_abort_event(self._handle)
-        else:
-            self._staged_header = None
-            self._staged_levels_ticks.clear()
-            self._staged_error = L2ErrorCode.OK
-
-    def commit_event(self) -> BookMetrics:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            out = _L2EventMetricsC()
-            self._lib.l2_book_commit_event(self._handle, ctypes.byref(out))
-            return _metrics_from_c(out)
-        assert self._fallback is not None
-        if self._staged_header is None:
-            return self._fallback._build_metrics(L2ErrorCode.EVENT_NOT_BEGUN, 0.0, 0.0)
-        hdr = self._staged_header
-        self._staged_header = None
-        if self._staged_error != L2ErrorCode.OK:
-            err = self._staged_error
-            self._staged_error = L2ErrorCode.OK
-            self._staged_levels_ticks.clear()
-            return self._fallback._fail_closed(err)
-        levels = self._staged_levels_ticks
-        self._staged_levels_ticks = []
-        return self._fallback.apply_raw_ticks(hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], levels)
 
     def apply_event_ticks(
         self,
@@ -773,23 +563,17 @@ class CppOrderBook:
         return self._fallback.snapshot(depth=max_levels).asks
 
     def snapshot(self, *, depth: int = 20) -> L2BookSnapshot:
-        bid_levels = self.bids(max_levels=depth)
-        ask_levels = self.asks(max_levels=depth)
-        crossed = bool(bid_levels and ask_levels and bid_levels[0].price >= ask_levels[0].price)
-        return L2BookSnapshot(bids=bid_levels, asks=ask_levels, crossed=crossed)
+        return L2BookSnapshot(bids=self.bids(max_levels=depth), asks=self.asks(max_levels=depth))
 
 
 @dataclass(frozen=True)
 class SyntheticL2Stream:
-    num_events: int
-    depth: int
     price_scale: int
     size_scale: int
     headers: np.ndarray
     offsets: np.ndarray
     levels: np.ndarray
     py_events: list[tuple[int, int, int, int, int, list[tuple[int, int, int]]]]
-    injected_fault_events: int
 
 
 def generate_synthetic_l2_stream(
@@ -845,7 +629,6 @@ def generate_synthetic_l2_stream(
     pool_pos = 0
     seq = 1
     ts_base = 1_700_000_000_000
-    injected_faults = 0
 
     def _build_snapshot_levels(mid_px: int) -> list[tuple[int, int, int]]:
         snap: list[tuple[int, int, int]] = []
@@ -867,17 +650,14 @@ def generate_synthetic_l2_stream(
             ev_type = int(L2EventType.DELTA)
             ev_seq = seq + 5  # Sequence gap!
             ev_levels = [(int(L2Side.BID), bid_cap - 1, 25_000)]
-            injected_faults += 1
         elif i in post_gap_indices:
             ev_type = int(L2EventType.DELTA)
             ev_seq = seq + 1  # Valid next sequence, but MUST fail closed with NEEDS_RESNAPSHOT!
             ev_levels = [(int(L2Side.ASK), ask_floor + 1, 22_000)]
-            injected_faults += 1
         elif i in dup_seq_indices:
             ev_type = int(L2EventType.DELTA)
             ev_seq = seq  # Duplicate sequence!
             ev_levels = [(int(L2Side.BID), bid_cap - 2, 18_000)]
-            injected_faults += 1
         else:
             ev_type = int(L2EventType.DELTA)
             seq += 1
@@ -896,36 +676,29 @@ def generate_synthetic_l2_stream(
                 if key not in used_keys:
                     used_keys.add(key)
                     ev_levels.append((side, px, sz))
-            if not ev_levels:
-                ev_levels.append((int(L2Side.BID), bid_cap, 15_000))
 
         headers[i]["event_type"] = ev_type
         headers[i]["exchange_timestamp"] = ts
         headers[i]["local_timestamp"] = local_ts
         headers[i]["sequence"] = ev_seq
         headers[i]["update_id"] = ev_seq
-        offsets[i] = len(level_rows)
         level_rows.extend(ev_levels)
         offsets[i + 1] = len(level_rows)
         py_events.append((ev_type, ts, local_ts, ev_seq, ev_seq, ev_levels))
 
     levels_arr = np.zeros(len(level_rows), dtype=LEVEL_TICKS_DTYPE)
-    if level_rows:
-        arr_2d = np.asarray(level_rows, dtype=np.int64)
-        levels_arr["side"] = arr_2d[:, 0].astype(np.uint8)
-        levels_arr["price_ticks"] = arr_2d[:, 1]
-        levels_arr["size_ticks"] = arr_2d[:, 2]
+    arr_2d = np.asarray(level_rows, dtype=np.int64)
+    levels_arr["side"] = arr_2d[:, 0].astype(np.uint8)
+    levels_arr["price_ticks"] = arr_2d[:, 1]
+    levels_arr["size_ticks"] = arr_2d[:, 2]
 
     return SyntheticL2Stream(
-        num_events=num_events,
-        depth=depth,
         price_scale=price_scale,
         size_scale=size_scale,
         headers=headers,
         offsets=offsets,
         levels=levels_arr,
         py_events=py_events,
-        injected_fault_events=injected_faults,
     )
 
 
@@ -1130,7 +903,6 @@ def benchmark_l2_replay(
         allow_fallback=False,
     ) as cpp_ev_book:
         t0 = time.perf_counter()
-        last_ev_metrics: BookMetrics | None = None
         for ev_type, ts, local_ts, seq, upd_id, lvls in stream.py_events:
             last_ev_metrics = cpp_ev_book.apply_event_ticks(
                 event_type=ev_type,
@@ -1141,16 +913,7 @@ def benchmark_l2_replay(
                 levels=lvls,
             )
         cpp_ev_seconds = time.perf_counter() - t0
-        if (
-            last_ev_metrics != py_metrics[-1]
-            and (
-                last_ev_metrics is None
-                or last_ev_metrics.error_code != py_metrics[-1].error_code
-                or last_ev_metrics.best_bid_ticks != py_metrics[-1].best_bid_ticks
-                or last_ev_metrics.best_ask_ticks != py_metrics[-1].best_ask_ticks
-                or _float_diff(last_ev_metrics.multi_level_ofi, py_metrics[-1].multi_level_ofi) > 1e-9
-            )
-        ):
+        if repr(last_ev_metrics) != repr(py_metrics[-1]):
             mismatches += 1
 
     cpp_batch_eps = num_events / cpp_batch_seconds

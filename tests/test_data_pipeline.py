@@ -13,10 +13,7 @@ from lob_forge.data_pipeline import (
     attach_target,
     build_microstructure_features,
     compute_forward_target,
-    compute_forward_targets,
-    concat_quote_streams,
     concat_trade_streams,
-    export_raw_ticks,
     make_decision_grid,
     read_agg_trades,
     read_book_ticker,
@@ -281,41 +278,26 @@ def test_forward_targets_exact_alignment_and_decimal_label_parity() -> None:
     quotes = QuoteTickStream(q_ts, bid, ask, qty, qty)
 
     d_ts = np.array([1000, 1100], dtype=np.int64)
-    grid = compute_forward_targets(
-        d_ts,
-        quotes,
-        latencies_ms=[0, 25],
-        horizons_ms=[500, 1000],
-        min_tick=0.1,
-    )
-    assert set(grid.keys()) == {(0, 500), (0, 1000), (25, 500), (25, 1000)}
-
-    t_25_500 = grid[(25, 500)]
+    target = compute_forward_target(d_ts, quotes, latency_ms=25, horizon_ms=500, min_tick=0.1)
     # For d=1000, L=25 -> entry at 1025 (100.1/100.3); exit at 1525 (100.5/100.7).
-    assert bool(t_25_500.valid[0]) is True
-    assert int(t_25_500.entry_ts_ms[0]) == 1025
-    assert int(t_25_500.exit_ts_ms[0]) == 1525
-    assert float(t_25_500.long_gross_bps[0]) == pytest.approx(10_000.0 * (100.5 - 100.3) / 100.3)
-    assert float(t_25_500.short_gross_bps[0]) == pytest.approx(10_000.0 * (100.1 - 100.7) / 100.1)
-    assert t_25_500.label is not None
-    assert int(t_25_500.label[0]) == price_movement_label(100.1, 100.3, 100.5, 100.7, min_tick=0.1)
+    assert bool(target.valid[0]) is True
+    assert int(target.entry_ts_ms[0]) == 1025
+    assert int(target.exit_ts_ms[0]) == 1525
+    assert float(target.long_gross_bps[0]) == pytest.approx(10_000.0 * (100.5 - 100.3) / 100.3)
+    assert float(target.short_gross_bps[0]) == pytest.approx(10_000.0 * (100.1 - 100.7) / 100.1)
+    assert target.label is not None
+    assert int(target.label[0]) == price_movement_label(100.1, 100.3, 100.5, 100.7, min_tick=0.1)
 
-    # Check attach_target, export_raw_ticks, concat streams, and event-driven decision grid.
-    df = build_microstructure_features(quotes, decision_times_ms=d_ts)
-    attached = attach_target(df, compute_forward_target(d_ts, quotes, latency_ms=25, horizon_ms=500, min_tick=0.1))
-    assert "mid_ret_bps" in attached.columns
-    assert "long_gross_bps" in attached.columns
-    assert "label" in attached.columns
+    attached = attach_target(build_microstructure_features(quotes, decision_times_ms=d_ts), target)
+    np.testing.assert_array_equal(attached["target_valid"], target.valid)
+    for name in (
+        "entry_ts_ms", "exit_ts_ms", "entry_bid", "entry_ask", "exit_bid", "exit_ask",
+        "mid_ret_bps", "long_gross_bps", "short_gross_bps", "label",
+    ):  # fmt: skip
+        np.testing.assert_array_equal(attached[name], getattr(target, name), err_msg=name)
 
-    exported = export_raw_ticks(quotes, TradeTickStream(q_ts[:2], bid[:2], qty[:2], np.array([True, False])))
-    assert set(exported.keys()) == {"ts", "bid", "ask", "bid_qty", "ask_qty", "trade_ts", "trade_price", "trade_qty", "trade_is_sell"}
-
-    merged_q = concat_quote_streams([quotes, quotes])
-    assert len(merged_q) == 2 * len(quotes)
-    assert bool(np.all(merged_q.ts_ms[1:] >= merged_q.ts_ms[:-1]))
-
-    merged_t = concat_trade_streams([TradeTickStream(q_ts[:2], bid[:2], qty[:2], np.array([True, False]))])
-    assert len(merged_t) == 2
+    late, early = (TradeTickStream(ts, bid[:2], qty[:2], np.array([True, False])) for ts in (q_ts[2:4], q_ts[:2]))
+    np.testing.assert_array_equal(concat_trade_streams([late, early]).ts_ms, q_ts[:4])
 
     ev_grid = make_decision_grid(quotes, event_step=2)
     assert len(ev_grid) == 3

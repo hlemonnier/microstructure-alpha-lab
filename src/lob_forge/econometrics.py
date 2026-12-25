@@ -6,7 +6,7 @@ Implements:
 - Paired calendar-date cluster/block bootstrap confidence intervals.
 - Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR) with non-normality adjustment.
 - White's (2000) Reality Check for data snooping across M tested strategies.
-- Benjamini-Hochberg (FDR) and Bonferroni (FWER) multiple-testing adjustments.
+- Benjamini-Hochberg (FDR) multiple-testing adjustment.
 - Exact 3-class log-loss decomposition into movement (volatility) and conditional direction.
 - Finite-validated sample lag-k autocorrelation for return and risk diagnostics.
 """
@@ -85,21 +85,12 @@ class DeflatedSharpeResult:
 @dataclass(frozen=True)
 class RealityCheckResult:
     p_value: float
-    test_statistic: float
     best_strategy_index: int
-    best_mean_diff: float
-    strategy_means: tuple[float, ...]
-    n_obs: int
     n_strategies: int
-    expected_block_size: float
-    samples: int
 
 
 @dataclass(frozen=True)
 class MultipleTestingResult:
-    method: str
-    threshold: float
-    raw_p_values: tuple[float, ...]
     adjusted_p_values: tuple[float, ...]
     rejected: tuple[bool, ...]
     n_rejected: int
@@ -546,14 +537,8 @@ def whites_reality_check(
     p_val = float((1 + exceedances) / (samples + 1))
     return RealityCheckResult(
         p_value=p_val,
-        test_statistic=obs_stat,
         best_strategy_index=best_idx,
-        best_mean_diff=best_mean,
-        strategy_means=tuple(float(v) for v in obs_means),
-        n_obs=n_obs,
         n_strategies=n_strats,
-        expected_block_size=float(expected_block_size),
-        samples=samples,
     )
 
 
@@ -587,27 +572,6 @@ def benjamini_hochberg(p_values: ArrayLike, q: float = 0.05) -> MultipleTestingR
         rejected[order[: max_k + 1]] = True
 
     return MultipleTestingResult(
-        method="benjamini_hochberg",
-        threshold=float(q),
-        raw_p_values=tuple(float(v) for v in p),
-        adjusted_p_values=tuple(float(v) for v in adjusted),
-        rejected=tuple(bool(v) for v in rejected),
-        n_rejected=int(np.sum(rejected)),
-    )
-
-
-def bonferroni(p_values: ArrayLike, alpha: float = 0.05) -> MultipleTestingResult:
-    """Bonferroni FWER multiple-testing correction."""
-    if not (0.0 < alpha <= 1.0):
-        raise ValueError("alpha must lie in (0, 1]")
-    p = _validate_p_values(p_values)
-    m = int(p.size)
-    adjusted = np.clip(p * m, 0.0, 1.0)
-    rejected = p <= (alpha / m)
-    return MultipleTestingResult(
-        method="bonferroni",
-        threshold=float(alpha),
-        raw_p_values=tuple(float(v) for v in p),
         adjusted_p_values=tuple(float(v) for v in adjusted),
         rejected=tuple(bool(v) for v in rejected),
         n_rejected=int(np.sum(rejected)),

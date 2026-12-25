@@ -7,7 +7,6 @@ from scipy import stats
 from lob_forge.econometrics import (
     autocorrelation,
     benjamini_hochberg,
-    bonferroni,
     decompose_log_loss,
     deflated_sharpe_ratio,
     newey_west_hac,
@@ -135,22 +134,14 @@ def test_whites_reality_check_controls_snooping_and_detects_true_alpha() -> None
     assert rc_loss.p_value < 0.01
 
 
-def test_benjamini_hochberg_and_bonferroni() -> None:
+def test_benjamini_hochberg() -> None:
     pvals = [0.001, 0.008, 0.039, 0.041, 0.042, 0.06, 0.50]
     bh = benjamini_hochberg(pvals, q=0.05)
-    # Ranks 1..5 have p <= k/7 * 0.05? Wait: 5/7*0.05 = 0.0357 < 0.042; 2/7*0.05 = 0.01428 >= 0.008!
-    # Check 3/7*0.05 = 0.0214 < 0.039 -> so exactly first 2 rejected!
+    # Rank 2 passes (0.008 <= 2/7 * 0.05 = 0.0143). Rank 3 (0.039 > 0.0214) and later ones do not.
     assert bh.rejected == (True, True, False, False, False, False, False)
     assert bh.n_rejected == 2
     assert bh.adjusted_p_values[0] == pytest.approx(0.007)
     assert bh.adjusted_p_values[1] == pytest.approx(0.028)
-
-    bonf = bonferroni(pvals, alpha=0.05)
-    # Threshold 0.05 / 7 = 0.00714 -> only index 0 (0.001) rejected.
-    assert bonf.rejected == (True, False, False, False, False, False, False)
-    assert bonf.n_rejected == 1
-    assert bonf.adjusted_p_values[0] == pytest.approx(0.007)
-    assert bonf.adjusted_p_values[-1] == pytest.approx(1.0)
 
 
 def test_decompose_log_loss_exact_identity_and_volatility_vs_direction_separation() -> None:
