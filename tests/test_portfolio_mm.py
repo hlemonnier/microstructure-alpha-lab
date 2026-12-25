@@ -910,7 +910,7 @@ def test_prepared_stream_without_signals_matches_uncoalesced_with_midgap_signals
         )
 
 
-def test_band_edge_hedge_target_and_max_clip_behavior() -> None:
+def test_band_edge_hedge_target() -> None:
     btc = _make_stream(
         quotes=[
             (0, 50_000.0, 50_002.0, 10.0, 10.0),
