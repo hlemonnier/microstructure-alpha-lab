@@ -376,12 +376,16 @@ Studies A and F pay taker fees on moves of a few basis points. Study G looks at 
 ### 8.2 Reasons for Caution
 
 1. **The gains are concentrated.** The `139` trades fall on `78` days. `2024-08-05` alone has `13` trades and `21%` of the total, which drops from `+9,109` to `+4,619 bps` without the five best days. The first trade of each day earns `+36.2 bps` on its own, which is not significant (`t = +1.47`). This check was added after the test.
-2. **The gain per trade is shrinking.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`).
+2. **The gain per trade is shrinking.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`). 2026 is not significant on its own (`t = +0.90`).
 3. **The risk inside a trade is large, and no live order was sent.** The lowest price during a trade is `1.1%` below the entry in the median and `23.7%` at worst, so a leveraged position can be liquidated before any rebound. The worst trade loses `1,088 bps` and the largest drawdown is `1,217 bps`. The fills assume that the exchange accepts orders normally during a crash.
+4. **One crash can hold dozens of trades.** On `2022-11-09`, during the FTX collapse, the rule buys `43` times. With the same amount in each trade, the day ends down `30%` of that amount after being down `56%` at its lowest point (one-minute bars, `5 bps` per side). This day is in the selection period, so the test figures above do not show it.
+5. **Older data does not confirm the rule.** The same rule was run once on the 10 most traded USDT pairs of Binance spot from `2017-09` to `2020-09`, before the SOL perpetual existed. It earns `+6.7 bps` net over `6,971` trades (one-minute bars, `5 bps` per side, daily `t = +1.08`), and `-3.3 bps` at `10 bps` per side.
+
+Points 4 and 5, and the `t` of 2026, come from an audit made after the test and are not part of the script. A rebuild from the written rule, made without reading this code, found the same `139` trades and the same `+65.5 bps`.
 
 Two further points limit what the test shows:
 
-- **Fills are optimistic by a few bps.** On the `73` trades of August 2023 to March 2024, where quotes exist, buying the ask and selling the bid earns `81.5 bps` gross against `86.4 bps` along the trades (median absolute difference `1.1 bps`). That comparison is not part of the script.
+- **Fills are optimistic by a few bps.** On the `73` trades of August 2023 to March 2024, where quotes exist, buying the ask and selling the bid earns `81.5 bps` gross against `86.4 bps` along the trades (median absolute difference `1.1 bps`). That comparison uses a `25 ms` delay and `$1,000` per trade, not the `1 s` and `$10,000` of the main test, and is not part of the script.
 - **Small falls do not pay.** On test-period bars, `25` of the 35 triggers are positive after fees, but only `9` have a daily `t` above `1.645`, all on rare, large falls. A 15-minute fall of `100 bps` loses `5.7 bps` per trade over `4,108` trades. This period is now used, so a rule tuned on it needs data after `2026-12-23`.
 
 ### 8.3 Paper Trading
