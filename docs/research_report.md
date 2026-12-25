@@ -16,7 +16,7 @@
 
 Short-horizon order-book and trade-flow signals in liquid cryptocurrency perpetuals exhibit substantial statistical predictability, yet routinely fail to generate positive net returns when monetized through naive fixed-horizon liquidity-taking execution. This study investigates both sides of that economic boundary across **seven empirical studies**, **two contrasting market regimes (20 full 24h UTC days: 14 development + 6 untouched holdout)**, and **real 500-level exchange L2 feeds replayed natively in C++17**, under strict prefix causality (`t < d`), purged/embargoed chronological splits, and dependence-aware inference (Newey-West HAC, Politis-Romano stationary bootstrap, Deflated Sharpe Ratio, White's Reality Check, and Benjamini-Hochberg FDR).
 
-Nine empirical findings anchor the study:
+Ten empirical findings anchor the study:
 
 1. **Taker profitability collapses below fees in both volatile and calm regimes (Study A).** On the volatile March 2024 holdout (`L = 25 ms`), 1s Ridge OOS $R^2$ reaches `+6.33%` (`BTCUSDT`), `+5.65%` (`ETHUSDT`), and `+3.59%` (`SOLUSDT`), dropping to `+3.59% / +3.54% / +2.99%` in the `2.28x`-calmer August 2023 holdout. At `0.0 bps` fees (`H = 5s`, `L = 25ms`), Ridge and HGB earn `+12.9k` to `+15.2k bps` in March 2024 (`HAC t = +25.6 to +52.4`, `DSR = 1.000`) and `+2.0k` to `+3.3k bps` in August 2023 (`HAC t = +7.5 to +30.5`). Across both regimes combined, Benjamini-Hochberg FDR (`q = 0.05`) rejects **12/12 zero-fee cells** and **0/48 positive-fee cells** (`>= 0.5 bps` one-way).
 2. **Strictly causal delayed-release Online RLS beats daily-retrained Batch Ridge on all 6 regime-asset holdouts, with largest gains during high-volatility drift (Study A-RLS).** Releasing labels strictly after `exit_ts_ms <= decision_time_ms` and selecting forgetting half-lives strictly on development data, Online RLS improves volatile March 2024 holdout 1s OOS $R^2$ from `6.79% -> 8.24%` on `BTCUSDT` (`dMSE = +1.561%`, `HAC t = +19.68`), `6.15% -> 7.20%` on `ETHUSDT` (`+1.123%`, `t = +28.18`), and `3.78% -> 3.92%` on `SOLUSDT` (`+0.142%`, `t = +5.83`). In the stationary August 2023 regime, gains naturally compress (`+0.283%` BTC, `+0.629%` ETH, `+0.137%` SOL), demonstrating regime-appropriate adaptation without overfitting calm markets.
@@ -26,7 +26,8 @@ Nine empirical findings anchor the study:
 6. **Real 500-level exchange L2 depth adds statistically significant OOS lift over L1-only, driven by price-distance-normalized book slope rather than raw L2..L5 level counts (Study D).** Replaying `3,455,112` real Bybit 500-level atomic events (`281,852,244` level updates) directly through our C++17 engine runs at **`17.28M` level updates/sec (`57.9 ns/level`)** with **`0` parity mismatches** vs Python on `2,000` sampled events per archive (`29.5x` real-exchange speedup), `0` sequence gaps, and `0` crossed books. On purged cross-day OOS (`2024-03-25 -> 2024-03-26`, `L = 25 ms`), adding multi-level `L2..L10` features improves 1s OOS $R^2$ by **`+37.59 bps` (`HAC t = +7.25`)** on `BTCUSDT` (`HGB +55.55 bps`, `t = +8.09`) and **`+48.83 bps` (`HAC t = +9.46`)** on `ETHUSDT` (`HGB +37.64 bps`, `t = +5.61`). On tight-tick BTC, unweighted `L2..L5` OFI alone adds noise (`-2.51 bps`), whereas `book_slope_imbalance` and `ofi_l6_l10_1s` deliver the full gain.
 7. **Synchronized portfolio beta-aware skewing cuts correlated peak net delta by 64–66% and hourly PnL variance by 25% at zero taker cost, outperforming explicit `2 bps` BTC taker hedging (Study E).** Across synchronized `BTCUSDT + ETHUSDT + SOLUSDT` holdout replay with strictly causal dev-estimated betas, `portfolio_beta_skew_mm` cuts peak net BTC-equivalent delta by **`64.3%`** in March 2024 (`$159.0k -> $56.8k`) and **`65.9%`** in August 2023 (`$156.2k -> $53.2k`), reduces max drawdown by **`10.9%`** (`+$26.8k`, `HAC t = +8.36`) and **`11.3%`** (`+$5.0k`, `t = +4.49`), and cuts hourly PnL variance by **`24.8%`** and **`24.7%`** with `$0` hedge cost. Adding thresholded `2 bps`-fee BTC taker hedges (`portfolio_btc_hedge_mm`) maintains near-identical `64.4%–66.0%` peak delta compression but incurs `$14,448` (volatile) and `$3,147` (calm) in explicit spread+fee drag, trailing passive beta-skewing (`-$10.9k`, `t = -7.79` volatile; `-$2.6k`, `t = -4.62` calm).
 8. **The two-horizon dislocation alpha of Study F cleared the taker fee wall on 6 holdout days and does not hold on 292 days it had never seen.** On the published holdout, `timed_hybrid` earns `+125.86 bps` (`HAC t = +2.88`, `77` trades) at `1.0 bps` taker and `0.0 bps` maker fees, and `13/16` pooled cells survive BH-FDR. A replication whose test was fixed in advance then rolled the same protocol through every other archived day (`2023-05-24..2024-03-20`): the same cell returns **`-2,774 bps`** (`HAC t = -1.16`, `16,145` trades, `160/292` positive days) and `0/16` cells pass. Section 7.3 has the details. Complementarily, the passive MM queue-rebate frontier shows continuous `L = 25 ms` touch MM flips net positive at front-of-queue (`q = 0.00`) on calm BTC (`+0.194 bps` at `-0.2` rebate, BE `-0.006 bps`), calm ETH (`+0.040 bps`), and volatile BTC (`+0.035 bps`), while back-of-queue (`q = 1.00`) calm BTC requires `-0.342 bps` DMM rebates (`+0.058 bps` at `-0.4`).
-9. **Buying SOL after a sharp fall passes one out-of-sample test at retail taker fees (Study G).** The rule buys `SOLUSDT` when its 15-minute return is `-300 bps` or lower and sells 15 minutes later. It was fixed on data up to March 2024 and run once on `2024-04-01..2026-12-23`: `139` trades earn **`+65.5 bps`** each after `5 bps` per side (daily `t = +3.05`), and `+56.0 bps` with a 60-second delay. Three cautions apply: the gains sit on `78` days, one of which holds `21%` of them; the yearly average falls from `+93.6` to `+60.8` to `+39.0 bps`; and the price went as low as `23.7%` below the entry during a trade. No live order has been sent. Section 8 has the details.
+9. **Buying SOL after a sharp fall passes one out-of-sample test at retail taker fees (Study G).** The rule buys `SOLUSDT` when its 15-minute return is `-300 bps` or lower and sells 15 minutes later. It was fixed on data up to March 2024 and run once on `2024-04-01..2026-12-23`: `139` trades earn **`+65.5 bps`** each after `5 bps` per side (daily `t = +3.05`), and `+56.0 bps` with a 60-second delay. Three cautions apply: the gains sit on `78` days, one of which holds `21%` of them; the yearly average falls from `+93.6` to `+60.8` to `+39.0 bps`, which chance alone could explain (section 9.4); and the price went as low as `23.7%` below the entry during a trade. No live order has been sent. Section 8 has the details.
+10. **Forced selling is not shown to cause that rebound, and no filter for it is validated (Study H).** Over `181,320` falls among the 100 most traded coins of each month, none of six tests written in advance survives Holm's correction: the rebound does not reliably grow with the open interest closed, the volume liquidated or the gap between perpetual and Spot. Binance Spot already returned `+19.2 bps` in 15 minutes (`t = +5.64`) in 2017 to 2019, before the exchange offered leverage. A rule that keeps the falls extending an earlier decline passes its test after March 2024 (`+12.3 bps`, `t = +2.63`), but the gap shrinks to `+3.0` (`t = +0.57`) once BTC's own fall is held fixed. SOL is the third best of the 275 coins with enough falls since April 2024, so its future gain is likely well below that of Study G. Section 9 has the details.
 
 ---
 
@@ -376,7 +377,7 @@ Studies A and F pay taker fees on moves of a few basis points. Study G looks at 
 ### 8.2 Reasons for Caution
 
 1. **The gains are concentrated.** The `139` trades fall on `78` days. `2024-08-05` alone has `13` trades and `21%` of the total, which drops from `+9,109` to `+4,619 bps` without the five best days. The first trade of each day earns `+36.2 bps` on its own, which is not significant (`t = +1.47`). This check was added after the test.
-2. **The gain per trade is shrinking.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`).
+2. **The gain per trade is lower each year.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`). Study H finds that chance alone produces a decline this steep in 13% of cases (section 9.4).
 3. **The risk inside a trade is large, and no live order was sent.** The lowest price during a trade is `1.1%` below the entry in the median and `23.7%` at worst, so a leveraged position can be liquidated before any rebound. The worst trade loses `1,088 bps` and the largest drawdown is `1,217 bps`. The fills assume that the exchange accepts orders normally during a crash.
 
 Two further points limit what the test shows:
@@ -396,7 +397,70 @@ The rule is rare. SOLUSDT gave `25` signals from December 2025 to November 2026 
 
 ---
 
-## 9. Systems Architecture: C++17 Integer-Tick Atomic L2 Order-Book Benchmark
+## 9. Study H: Why Sharp Falls Come Back
+
+![Study H: reversal after 3% moves by sample, by open interest closed and by year](figures/rebound_mechanism.png)
+
+Study G buys a rebound without saying where it comes from. The usual story is forced selling: leveraged longs are liquidated at any price, the price overshoots, and it returns once they are gone. Study H tests that story on every 15-minute move of `300 bps` in the 100 most traded crypto perpetuals of the month before, delisted ones included. Stock, gold and index contracts are left out, as are five contracts with names in Chinese characters.
+
+### 9.1 Design
+
+- **Outcome:** the return from the open after the signal bar to the open 15 minutes later, in bps **before fees**, positive when the move reverses. Spot enters one minute later, which reduces the bid-ask bounce. About `3 bps` of it may remain in the Spot mean †.
+- **Samples:** development `2020-10..2024-03`, later `2024-04..2026-11`, and two that no other study here uses: perpetuals of `2020-02..2020-09` and Binance Spot of `2017-08..2019-06`, before Binance offered margin or perpetuals.
+- **Six primary tests** were written down on 2026-12-25, before any outcome was split by the variables they use, with Holm's correction over the six. The later average, SOL's yearly means and the link with BTC's fall were already known. Errors are clustered by calendar day, because coins crash together. One-sided p-values come from a wild cluster bootstrap, except in test 4, which uses the normal approximation.
+- **Two rules for which falls come back** were frozen on development falls and then run on the other samples. By then, side checks on liquidations and on single seconds had already split some outcomes after March 2024.
+
+`scripts/run_rebound_mechanism.py` rebuilds the events from public archives and reproduces tests 1, 3, 5 and 6, both rules and the figure. Results are in [rebound_mechanism.json](rebound_mechanism.json). Tests 2 and 4 and the results marked † come from separate analyses that are not in this repository.
+
+### 9.2 Forced Selling Is Not Shown to Be the Cause
+
+| Primary test | Forced selling predicts | Sample | Slope (bps) | `t` |
+|---|---|---|---:|---:|
+| 1. Open interest closed during the fall, per 1% | Larger rebound | 2021-12 to 2024-03 | `+0.8` | `+0.35` |
+| | | 2024-04 to 2026-11 | `+0.3` | `+0.12` |
+| 2. Liquidated share of volume, per point, coin-margined † | Larger rebound | 2023-06 to 2024-10 | `0.0` | `0.00` |
+| 3. Perpetual falling further than the Spot index, per `10 bps` | Larger rebound | 2020-10 to 2024-03 | `+4.6` | `+2.25` |
+| | | 2024-04 to 2026-11 | `-0.5` | `-0.86` |
+| 4. Spot rebound after the coin's perpetual is listed, against before † | Larger rebound | 2020 to 2025 | `+4.3` | `+2.31` |
+| 5. Rises in which positions close, per 1% of open interest | Larger reversal | 2021-12 to 2024-03 | `-0.0` | `-0.07` |
+| | | 2024-04 to 2026-11 | `+0.7` | `+1.10` |
+| 6. Change per year in the same coin, at equal size, volatility and BTC move | Fading, if forced sales shrink | 2020-10 to 2026-11 | `-3.9` | `-1.29` |
+
+- **None of the six survives Holm's correction.** Test 3 fails its bootstrap (`p = 0.34`). Test 4 comes closest (one-sided `p = 0.011`, or `0.063` after correction), but the rebound had already grown in the weeks before the listing and does not step up on the day.
+- **Falls came back before Binance offered leverage.** Its Spot market of 2017 to 2019 returns `+19.2 bps` (`t = +5.64`, `10,125` falls). US stocks show the same pattern in published work ([Zawadowski et al.](https://arxiv.org/abs/cond-mat/0406696), [Rif and Utz](https://opus.bibliothek.uni-augsburg.de/opus4/files/94257/1-s2.0-S1062976921000922-main.pdf)). Other exchanges already offered leverage on BTC and a few large coins.
+- **Falls without a coin-margined liquidation come back as much †.** They return `+44.9 bps`, against `+39.9` for the more liquidated half. The measure is noisy: Binance published only these liquidations, on contracts with about 7% of the volume of the USDT perpetuals, and 57% of such falls in four large coins still show signs of forced closures on the USDT perpetual.
+- **One secondary result points the other way †.** Open interest is published every five minutes, so the last snapshot before the signal misses more than half of the closing. Measured at the next snapshot, with the entry after it, the later rebound grows by `+2.7 bps` per 1% closed (`t = +2.66`). It does not grow from one fifth of the falls to the next, and development gives `+1.6` (`t = +0.95`).
+- **Coins with a Binance Spot market rebound there too †.** On the same falls the perpetual returns `+23.0 bps` and Spot `+19.7` in development, then `+14.0` and `+11.7` later. The other coins, more than half of the later falls, hardly rebound (`+4.1 bps`, `t = +1.89`), and the index of the exchanges that list them keeps falling by `13.2`. This is why the index over all coins, which is in the JSON, returns `+14.5` in development and `-4.4` later.
+- **Forced selling is not ruled out.** The liquidation test cannot exclude an effect of `30 bps`, and open interest stays flat when new longs buy from liquidated ones. A plain shortage of buyers during a rush, with or without leverage, fits the results at least as well.
+
+### 9.3 Which Falls Come Back
+
+The path rule keeps a fall if the price was not already rising in the 45 minutes before it. The ridge rule uses five features: the size of the fall, BTC's 15-minute move, the 45 minutes and the 24 hours before the fall, and volatility. It is the best of 21 candidates in cross-validation. Both were chosen on the development sample, so that column only describes the fit.
+
+| Falls kept minus falls dropped (bps, `t`) | Development | Later | Perps 2020 | Spot 2017-19 | SOL, later |
+|---|---:|---:|---:|---:|---:|
+| Path rule | `+24.6` (`+3.73`) | `+12.3` (`+2.63`) | `+16.0` (`+0.58`) | `+14.4` (`+2.64`) | `+35.7` (`+0.95`) |
+| Path rule, BTC's last hour held fixed | `+13.3` (`+1.88`) | `+3.0` (`+0.57`) | `+27.0` (`+1.90`) | `+18.6` (`+2.63`) | `+39.0` (`+0.75`) |
+| Ridge rule | `+30.8` (`+5.27`) | `+11.4` (`+1.96`) | `+18.7` (`+0.62`) | `+5.9` (`+0.93`) | `-14.2` (`-0.33`) |
+| Ridge rule, BTC's last hour held fixed | `+21.7` (`+3.56`) | `-0.5` (`-0.07`) | `+42.1` (`+2.69`) | `+9.1` (`+1.45`) | `+4.9` (`+0.10`) |
+
+- **Both rules pass their pre-stated test on the later period (one-sided `p = 0.008` and `0.044`), but neither holds up there.** An independent check found that nearly all of the later gap reflects BTC's own fall over the hour. In the older samples it does not, so something in the path may have mattered then. For the path rule, windows of 30 or 60 minutes instead of 45 give `+1.7` and `+5.4 bps` in the later period †.
+- **BTC's fall over the hour does not generalise either †.** That idea came from the check, so it was tested on falls it had not been drawn from: 2020 (`t = -0.32`) and Spot (`t = -0.43`) show nothing.
+- **No filter is validated.** Neither rule improves SOL measurably on its `136` later falls, so the rule of Study G is unchanged.
+
+### 9.4 Fading, and What to Expect From SOL
+
+- **The decline of Study G's yearly means can be chance.** Shuffling its trading days gives a slope as steep as that of `93.6`, `60.8`, `39.0` in 13% of cases †. Without `2024-08-05` the means are `66`, `61` and `39` †. At equal size, volatility and BTC move, SOL's rebound changes by `+2.9 bps` a year since October 2020 (`t = +0.61`).
+- **Stability is not proven either.** Detecting a halving on SOL would take at least 133 new signal days, or `4.6` years, even if the old mean were known exactly †.
+- **Over all coins the average did drop, from `+23.4` to `+8.6 bps` (`t = -2.95`), partly because other coins now fall.** The 111 coins with 30 falls in both periods go from `+27.2` to `+19.8` (`t = -0.98`), and the 13 coins of Study G from `+34.1` to `+38.1`. This comparison was added after the tests.
+- **On all coins the later rebound does not cover fees:** `+8.6 bps` against `10 bps` for a round trip at `5 bps` per side.
+- **SOL was partly lucky †.** Its later gross mean of `+72.8 bps` is the third highest of the 275 coins with at least 60 falls on 25 days, whose median is `+11`. Shrinking it towards the others gives about `36 bps` gross, or `26 bps` after fees, against `65.5` in Study G.
+
+All these samples are now used, rises, Spot and early perpetuals included. Only data after `2026-12-25` can confirm a filter.
+
+---
+
+## 10. Systems Architecture: C++17 Integer-Tick Atomic L2 Order-Book Benchmark
 
 ![C++17 Integer-Tick Atomic L2 Engine Benchmark](figures/cpp_replay_benchmark.png)
 
@@ -414,7 +478,7 @@ Depth scaling (`25,000` events/depth): `depth = 5` (`11.63M/s`, `86.0 ns/ev`, **
 
 ---
 
-## 10. Limitations & Reproducibility
+## 11. Limitations & Reproducibility
 
 1. **L1-only historical depth on Binance Vision:** Studies B, B2, E, and F's passive FIFO unwind use Binance Vision L1 `bookTicker` + `aggTrades` queues (top-of-book FIFO depth), whereas Study D establishes multi-level `L2..L10` predictive lift on Bybit 500-level L2 archives. Combining full 500-level L2 queue-position tracking with multi-asset passive MM and dislocation unwinds is a natural next production step.
 2. **Study F does not replicate:** the published 6-day holdout clears BH-FDR on `13/16` cells, and the same protocol fails on the `292` other archived days (section 7.3). Studies A to E still rest on 6 or fewer holdout days and have not been replicated in this way.

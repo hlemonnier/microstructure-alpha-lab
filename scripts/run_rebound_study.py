@@ -124,12 +124,12 @@ def period_keys(dataset: str, symbol: str, first: str, last: str, interval: str 
 class Archives:
     """Downloads archives in parallel, requires a published checksum for each and records what was read."""
 
-    def __init__(self, raw: Path) -> None:
-        self.raw = raw
+    def __init__(self, raw: Path, threads: int = 16) -> None:
+        self.raw, self.threads = raw, threads
         self.sha256: dict[str, str] = {}
 
     def fetch(self, keys: Sequence[str]) -> list[Path]:
-        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        with concurrent.futures.ThreadPoolExecutor(self.threads) as pool:
             return list(pool.map(self._fetch_one, keys))
 
     def _fetch_one(self, name: str) -> Path:

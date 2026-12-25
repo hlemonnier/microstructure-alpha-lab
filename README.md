@@ -58,7 +58,7 @@ flowchart LR
 
 ## Key Verified Empirical Findings
 
-Except for Study G, which covers `2020-10..2026-12`, all metrics below come directly from our pinned, SHA-256-verified **20-day multi-regime Binance Vision study** (`2024-03-21..2024-03-30` volatile bull + `2023-08-03..2023-08-12` calm range-bound: **14 dev + 6 untouched terminal holdout days, 612.00M raw events**) and **4-day real 500-level Bybit L2 C++17 study** (**281.85M level updates**). Full methodology & tables: [docs/research_report.md](docs/research_report.md) | Raw metrics: [docs/study_summary.json](docs/study_summary.json).
+Except for Studies G and H, which cover `2020-10..2026-12` and `2017-08..2026-11`, all metrics below come directly from our pinned, SHA-256-verified **20-day multi-regime Binance Vision study** (`2024-03-21..2024-03-30` volatile bull + `2023-08-03..2023-08-12` calm range-bound: **14 dev + 6 untouched terminal holdout days, 612.00M raw events**) and **4-day real 500-level Bybit L2 C++17 study** (**281.85M level updates**). Full methodology & tables: [docs/research_report.md](docs/research_report.md) | Raw metrics: [docs/study_summary.json](docs/study_summary.json).
 
 | Study | Core Metric (Untouched Holdout / Purged OOS) | `BTCUSDT` | `ETHUSDT` | `SOLUSDT` | Key Takeaway |
 |---|---|---:|---:|---:|---|
@@ -72,7 +72,8 @@ Except for Study G, which covers `2020-10..2026-12`, all metrics below come dire
 | **E. Portfolio MM** | `portfolio_beta_skew_mm` vs `isolated_mm` (Vol / Calm) | Peak $\Delta$ **-64% / -66%** | MaxDD **-10.9% / -11.3%** | HrVar **-24.8% / -24.7%** | `$0` hedge cost beats `2 bps` BTC taker hedging (`+$10.9k`, `t = +7.79` vol) |
 | **F. Dislocation Hybrid** | Published 6d Holdout (`timed_hybrid`, `0.0bp` Maker, `L=25ms`) | `1.0bp`: +125.9 bps (`t=+2.88`) | `1.7bp`: +106.8 bps (`t=+2.47`) | `2.0bp`: +98.6 bps (`t=+2.29`) | **13/16** pooled BH-FDR pass on `77` trades, but see the next row |
 | **F. Replication** | Same Protocol on `292` Unused Days (`2023-05-24..2024-03-20`) | `1.0bp`: **-2,774 bps** (`t=-1.16`) | `1.7bp`: **-6,783 bps** (`t=-2.58`) | `2.0bp`: **-8,502 bps** (`t=-3.11`) | **0/16** cells pass; `16,145` trades: the 6-day result does not replicate |
-| **G. SOL Crash Rebound** | Buy a 15-min Fall of `300 bps`, Sell 15 min Later, `5 bps` per Side (`2024-04..2026-12`) | BTC, bars: +65.0 bps (`t=+1.94`) | ETH, bars: +34.5 bps (`t=+2.49`) | **+65.5 bps** (`t=+3.05`) | Passes its single test on `139` SOL trades, but the gains are concentrated, shrinking and exposed to deep drawdowns |
+| **G. SOL Crash Rebound** | Buy a 15-min Fall of `300 bps`, Sell 15 min Later, `5 bps` per Side (`2024-04..2026-12`) | BTC, bars: +65.0 bps (`t=+1.94`) | ETH, bars: +34.5 bps (`t=+2.49`) | **+65.5 bps** (`t=+3.05`) | Passes its single test on `139` SOL trades, but the gains are concentrated and exposed to deep drawdowns; see Study H for what to expect |
+| **H. Why Falls Come Back** | Reversal 15 min after a Fall of `300 bps`, Before Fees, Top 100 Coins (`181,320` Falls, `2020-10..2026-11`) | Spot 2017-19: +19.2 bps (`t=+5.64`) | Perps to 2024-03: +23.4 bps (`t=+5.60`) | Perps from 2024-04: +8.6 bps (`t=+3.10`) | Forced selling is not shown to be the cause: **0/6** tests survive Holm, and the rebound predates leverage on Binance; no filter is validated |
 | **B2. MM Queue Map** | Front-of-Queue (`q=0.00`) vs Back (`q=1.00`) Breakeven | Calm `-0.006` / `-0.342` | Calm `-0.160` / `-0.785` | Calm `-0.650` / `-0.891` | Front-of-queue flips net positive at `-0.2` VIP9 rebate on BTC (`+0.194` calm / `+0.035` vol) & calm ETH (`+0.040`) |
 | **C++17 L2 Engine** | Zero-Copy Batch (`100k` ev, `depth=20`, `0` mismatches) | **9.52M ev/s** (`105 ns`) | **94.5x** vs Python | **174.0x** at `depth=100` | Real Bybit 500-level parity `4/4` PASS on the first `2,000` events of each archive (`max_abs_diff = 0.0`) |
 
@@ -83,6 +84,8 @@ Except for Study G, which covers `2020-10..2026-12`, all metrics below come dire
 ![Study F replication: cumulative net PnL on 292 unused days](docs/figures/study_f_replication.png)
 
 ![Study G: net PnL of buying sharp SOL falls, and the same rule on other coins](docs/figures/rebound_study.png)
+
+![Study H: reversal after 3% moves by sample, open interest and year](docs/figures/rebound_mechanism.png)
 
 ![Study F: Two-Horizon Dislocation Alpha, Hybrid FIFO Passive Unwind & Passive MM Breakeven Map](docs/figures/dislocation_alpha_hybrid.png)
 
@@ -160,15 +163,16 @@ src/lob_forge/
 scripts/
   replicate_study_f.py    Pre-specified replication of Study F on every other archived day
   run_rebound_study.py    Study G: selection and single out-of-sample test of the SOL crash rebound
+  run_rebound_mechanism.py  Study H: why sharp moves come back, tested on 100 coins, Spot and rises
   paper_trade_rebound.py  Study G on live prices, on paper: no order, no account
   modal_paper_trade.py    Runs the paper trader on Modal until a fixed end time
   run_market_study.py     One-command reproducible multi-regime + real L2 + portfolio MM + Study F runner & 9-figure generator
   build_cpp_l2_replay.sh  Cross-platform clang++/g++ C++17 shared library & binary build script
   check_repository.py     Repo hygiene, secret, link, workstation-path, and anti-slop verifier
 docs/
-  research_report.md      Full empirical quant research memo (Studies A, A-RLS, B, B2, C, D, E, F, G)
+  research_report.md      Full empirical quant research memo (Studies A, A-RLS, B, B2, C, D, E, F, G, H)
   study_summary.json      Compact verified metrics & SHA-256 archive provenance
-  figures/*.png           9 publication-grade 300-DPI figures generated directly from real data
+  figures/*.png           Publication-grade 300-DPI figures generated directly from real data
 ```
 
 Additional guides: [Documentation Index](docs/README.md) · [Market Data Guide](data/README.md) · [Contributing Guide](CONTRIBUTING.md) · [Citation](CITATION.cff) · [MIT License](LICENSE).
