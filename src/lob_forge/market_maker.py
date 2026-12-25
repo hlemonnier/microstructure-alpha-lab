@@ -75,7 +75,7 @@ class RawTickStream:
 
     @classmethod
     def from_raw_dict(cls, data: dict[str, Any]) -> RawTickStream:
-        """Build from `data_pipeline.export_raw_ticks(quotes, trades)` dictionary."""
+        """Build from a dictionary of quote arrays and optional trade arrays."""
         return cls(
             quote_ts_ms=np.asarray(data["ts"], dtype=np.int64),
             bid=np.asarray(data["bid"], dtype=np.float64),

@@ -106,24 +106,12 @@ BASE_FEATURE_COLS: tuple[str, ...] = (
     "quote_updates_1s",
     "bid_age_ms",
     "ask_age_ms",
-    "ofi_100ms",
-    "ofi_200ms",
-    "ofi_500ms",
-    "ofi_1s",
-    "ofi_5s",
-    "ofi_15s",
-    "ofi_60s",
-    "tfi_200ms",
-    "tfi_1s",
-    "tfi_5s",
-    "tfi_15s",
+    *(name for name, _ in OFI_WINDOWS_MS),
+    *(name for name, _ in TFI_WINDOWS_MS),
     "trade_intensity_1s",
     "signed_trade_vol_ratio_1s",
     "vwap_dev_bps_1s",
-    "ret_1s_bps",
-    "ret_5s_bps",
-    "ret_15s_bps",
-    "ret_60s_bps",
+    *(name for name, _ in RETURN_WINDOWS_MS),
     "rv_5s_bps",
     "rv_60s_bps",
     "ofi_x_imbalance",
@@ -151,7 +139,6 @@ class QuoteTickStream:
     ask: NDArray[np.float64]
     bid_qty: NDArray[np.float64]
     ask_qty: NDArray[np.float64]
-    update_id: NDArray[np.int64] | None = None
 
     @property
     def mid(self) -> NDArray[np.float64]:
@@ -178,8 +165,6 @@ class TradeTickStream:
 class ForwardTarget:
     """Exact forward execution targets aligned to a decision-time grid."""
 
-    latency_ms: int
-    horizon_ms: int
     valid: NDArray[np.bool_]
     entry_ts_ms: NDArray[np.int64]
     exit_ts_ms: NDArray[np.int64]
@@ -324,7 +309,7 @@ def read_book_ticker(
         if not parts:
             empty_i = np.empty(0, dtype=np.int64)
             empty_f = np.empty(0, dtype=np.float64)
-            return QuoteTickStream(empty_i, empty_f, empty_f, empty_f, empty_f, empty_i)
+            return QuoteTickStream(empty_i, empty_f, empty_f, empty_f, empty_f)
         frame = pl.concat(parts)
         del parts
 
@@ -345,11 +330,6 @@ def read_book_ticker(
     ask = np.asarray(frame[ask_col].cast(pl.Float64).to_numpy(), dtype=np.float64)
     bid_qty = np.asarray(frame[bid_qty_col].cast(pl.Float64).to_numpy(), dtype=np.float64)
     ask_qty = np.asarray(frame[ask_qty_col].cast(pl.Float64).to_numpy(), dtype=np.float64)
-    update_id = (
-        np.asarray(frame["update_id"].cast(pl.Int64).to_numpy(), dtype=np.int64)
-        if "update_id" in cols
-        else None
-    )
 
     valid = (
         np.isfinite(bid)
@@ -367,8 +347,6 @@ def read_book_ticker(
         ask = ask[valid]
         bid_qty = bid_qty[valid]
         ask_qty = ask_qty[valid]
-        if update_id is not None:
-            update_id = update_id[valid]
 
     if ts_ms.size > 1 and bool(np.any(ts_ms[1:] < ts_ms[:-1])):
         order = np.argsort(ts_ms, kind="mergesort")
@@ -377,8 +355,6 @@ def read_book_ticker(
         ask = ask[order]
         bid_qty = bid_qty[order]
         ask_qty = ask_qty[order]
-        if update_id is not None:
-            update_id = update_id[order]
 
     return QuoteTickStream(
         ts_ms=np.ascontiguousarray(ts_ms, dtype=np.int64),
@@ -386,7 +362,6 @@ def read_book_ticker(
         ask=np.ascontiguousarray(ask, dtype=np.float64),
         bid_qty=np.ascontiguousarray(bid_qty, dtype=np.float64),
         ask_qty=np.ascontiguousarray(ask_qty, dtype=np.float64),
-        update_id=np.ascontiguousarray(update_id, dtype=np.int64) if update_id is not None else None,
     )
 
 
@@ -519,32 +494,6 @@ def read_agg_trades(path: Path | str) -> TradeTickStream:
     )
 
 
-def concat_quote_streams(streams: Sequence[QuoteTickStream]) -> QuoteTickStream:
-    """Concatenate multiple chronological QuoteTickStreams into one contiguous stream."""
-    non_empty = [s for s in streams if len(s) > 0]
-    if not non_empty:
-        empty_i = np.empty(0, dtype=np.int64)
-        empty_f = np.empty(0, dtype=np.float64)
-        return QuoteTickStream(empty_i, empty_f, empty_f, empty_f, empty_f, empty_i)
-    ts_ms = np.concatenate([s.ts_ms for s in non_empty])
-    bid = np.concatenate([s.bid for s in non_empty])
-    ask = np.concatenate([s.ask for s in non_empty])
-    bid_qty = np.concatenate([s.bid_qty for s in non_empty])
-    ask_qty = np.concatenate([s.ask_qty for s in non_empty])
-    has_uid = all(s.update_id is not None for s in non_empty)
-    update_id = np.concatenate([s.update_id for s in non_empty if s.update_id is not None]) if has_uid else None
-    if ts_ms.size > 1 and bool(np.any(ts_ms[1:] < ts_ms[:-1])):
-        order = np.argsort(ts_ms, kind="mergesort")
-        ts_ms = ts_ms[order]
-        bid = bid[order]
-        ask = ask[order]
-        bid_qty = bid_qty[order]
-        ask_qty = ask_qty[order]
-        if update_id is not None:
-            update_id = update_id[order]
-    return QuoteTickStream(ts_ms, bid, ask, bid_qty, ask_qty, update_id)
-
-
 def concat_trade_streams(streams: Sequence[TradeTickStream]) -> TradeTickStream:
     """Concatenate multiple chronological TradeTickStreams into one contiguous stream."""
     non_empty = [s for s in streams if len(s) > 0]
@@ -566,26 +515,6 @@ def concat_trade_streams(streams: Sequence[TradeTickStream]) -> TradeTickStream:
         qty = qty[order]
         is_sell = is_sell[order]
     return TradeTickStream(ts_ms, price, qty, is_sell)
-
-
-def export_raw_ticks(
-    quotes: QuoteTickStream,
-    trades: TradeTickStream | None = None,
-) -> dict[str, NDArray[Any]]:
-    """Export minimal contiguous NumPy arrays for high-speed execution/MM replay."""
-    payload: dict[str, NDArray[Any]] = {
-        "ts": quotes.ts_ms,
-        "bid": quotes.bid,
-        "ask": quotes.ask,
-        "bid_qty": quotes.bid_qty,
-        "ask_qty": quotes.ask_qty,
-    }
-    if trades is not None:
-        payload["trade_ts"] = trades.ts_ms
-        payload["trade_price"] = trades.price
-        payload["trade_qty"] = trades.qty
-        payload["trade_is_sell"] = trades.is_sell
-    return payload
 
 
 def make_decision_grid(
@@ -764,7 +693,6 @@ def build_microstructure_features(
     last_ask_change_ts = np.maximum.accumulate(np.where(ask_changed, q_ts, np.iinfo(np.int64).min))
     ask_age_ms = np.where(has_q, (d_ts - last_ask_change_ts[safe_q]).astype(np.float64), np.nan)
 
-    # Top-of-book state features.
     spread_bps = np.where(has_q, 10_000.0 * (cur_ask - cur_bid) / cur_mid, np.nan)
     depth_sum_now = cur_bqty + cur_aqty
     top_imbalance = np.where(has_q & (depth_sum_now > 0.0), (cur_bqty - cur_aqty) / np.where(depth_sum_now > 0.0, depth_sum_now, 1.0), np.where(has_q, 0.0, np.nan))
@@ -808,10 +736,10 @@ def build_microstructure_features(
         ofi_features[col_name] = np.where(has_q, scaled, np.nan)
 
     # Multi-scale aggressive trade flow features (strictly t < d).
-    tfi_features: dict[str, NDArray[np.float64]] = {col: np.zeros(n_d, dtype=np.float64) for col, _ in TFI_WINDOWS_MS}
+    tfi_features: dict[str, NDArray[np.float64]] = {col: np.where(has_q, 0.0, np.nan) for col, _ in TFI_WINDOWS_MS}
     trade_intensity_1s = np.zeros(n_d, dtype=np.float64)
     signed_trade_vol_ratio_1s = np.zeros(n_d, dtype=np.float64)
-    vwap_dev_bps_1s = np.zeros(n_d, dtype=np.float64)
+    vwap_dev_bps_1s = np.where(has_q, 0.0, np.nan)
 
     if trades is not None and len(trades) > 0:
         t_ts = trades.ts_ms
@@ -852,10 +780,6 @@ def build_microstructure_features(
             10_000.0 * (vwap_1s - cur_mid) / np.where(has_q, cur_mid, 1.0),
             np.where(has_q, 0.0, np.nan),
         )
-    else:
-        for col_name in tfi_features:
-            tfi_features[col_name] = np.where(has_q, 0.0, np.nan)
-        vwap_dev_bps_1s = np.where(has_q, 0.0, np.nan)
 
     # Wall-clock aligned returns with explicit gap guarding.
     ret_features: dict[str, NDArray[np.float64]] = {}
@@ -885,11 +809,9 @@ def build_microstructure_features(
     rv_5s_bps = np.where(~is_stale, np.sqrt(np.maximum(cum_r2[q_end] - cum_r2[q_start_5s], 0.0)), np.nan)
     rv_60s_bps = np.where(~is_stale, np.sqrt(np.maximum(cum_r2[q_end] - cum_r2[q_start_60s], 0.0)), np.nan)
 
-    # Interaction terms.
     ofi_x_imbalance = ofi_features["ofi_1s"] * top_imbalance
     ofi_x_spread_bps = ofi_features["ofi_1s"] * spread_bps
 
-    # UTC calendar metadata.
     dt_series = pl.Series("decision_time_ms", d_ts, dtype=pl.Int64).cast(pl.Datetime("ms", "UTC"))
     source_date = dt_series.dt.strftime("%Y-%m-%d").alias("source_date")
     utc_hour = dt_series.dt.hour().cast(pl.Int8).alias("utc_hour")
@@ -1182,25 +1104,7 @@ def compute_forward_target(
     mid_ret_bps = np.full(n_d, np.nan, dtype=np.float64)
     long_gross_bps = np.full(n_d, np.nan, dtype=np.float64)
     short_gross_bps = np.full(n_d, np.nan, dtype=np.float64)
-    valid = np.zeros(n_d, dtype=np.bool_)
     labels: NDArray[np.int8] | None = np.zeros(n_d, dtype=np.int8) if compute_labels else None
-
-    if n_d == 0 or n_q == 0:
-        return ForwardTarget(
-            latency_ms=latency_ms,
-            horizon_ms=horizon_ms,
-            valid=valid,
-            entry_ts_ms=entry_ts,
-            exit_ts_ms=exit_ts,
-            entry_bid=entry_bid,
-            entry_ask=entry_ask,
-            exit_bid=exit_bid,
-            exit_ask=exit_ask,
-            mid_ret_bps=mid_ret_bps,
-            long_gross_bps=long_gross_bps,
-            short_gross_bps=short_gross_bps,
-            label=labels,
-        )
 
     q_ts = quotes.ts_ms
     entry_idx = np.searchsorted(q_ts, d_ts + int(latency_ms), side="left")
@@ -1231,8 +1135,6 @@ def compute_forward_target(
             labels[valid] = exact_label_array(eb, ea, xb, xa, min_tick=min_tick, mode=label_mode)
 
     return ForwardTarget(
-        latency_ms=latency_ms,
-        horizon_ms=horizon_ms,
         valid=valid,
         entry_ts_ms=entry_ts,
         exit_ts_ms=exit_ts,
@@ -1247,49 +1149,13 @@ def compute_forward_target(
     )
 
 
-def compute_forward_targets(
-    decision_times_ms: NDArray[np.int64] | Sequence[int],
-    quotes: QuoteTickStream,
-    *,
-    latencies_ms: Sequence[int],
-    horizons_ms: Sequence[int],
-    min_tick: float | int | str = 0.01,
-    label_mode: str = "half_spread",
-    compute_labels: bool = True,
-) -> dict[tuple[int, int], ForwardTarget]:
-    """Compute forward targets over a full ``(latency_ms, horizon_ms)`` grid."""
-    d_ts = np.asarray(decision_times_ms, dtype=np.int64)
-    results: dict[tuple[int, int], ForwardTarget] = {}
-    for latency in latencies_ms:
-        for horizon in horizons_ms:
-            results[(int(latency), int(horizon))] = compute_forward_target(
-                d_ts,
-                quotes,
-                latency_ms=int(latency),
-                horizon_ms=int(horizon),
-                min_tick=min_tick,
-                label_mode=label_mode,
-                compute_labels=compute_labels,
-            )
-    return results
-
-
-def attach_target(df: pl.DataFrame, target: ForwardTarget, *, suffix: str = "") -> pl.DataFrame:
+def attach_target(df: pl.DataFrame, target: ForwardTarget) -> pl.DataFrame:
     """Attach a ForwardTarget's columns to a feature DataFrame."""
     if df.height != target.valid.shape[0]:
         raise ValueError(f"Row count mismatch: DataFrame has {df.height}, target has {target.valid.shape[0]}")
-    cols: list[pl.Series] = [
-        pl.Series(f"target_valid{suffix}", target.valid, dtype=pl.Boolean),
-        pl.Series(f"entry_ts_ms{suffix}", target.entry_ts_ms, dtype=pl.Int64),
-        pl.Series(f"exit_ts_ms{suffix}", target.exit_ts_ms, dtype=pl.Int64),
-        pl.Series(f"entry_bid{suffix}", target.entry_bid, dtype=pl.Float64),
-        pl.Series(f"entry_ask{suffix}", target.entry_ask, dtype=pl.Float64),
-        pl.Series(f"exit_bid{suffix}", target.exit_bid, dtype=pl.Float64),
-        pl.Series(f"exit_ask{suffix}", target.exit_ask, dtype=pl.Float64),
-        pl.Series(f"mid_ret_bps{suffix}", target.mid_ret_bps, dtype=pl.Float64),
-        pl.Series(f"long_gross_bps{suffix}", target.long_gross_bps, dtype=pl.Float64),
-        pl.Series(f"short_gross_bps{suffix}", target.short_gross_bps, dtype=pl.Float64),
-    ]
+    names = ["entry_ts_ms", "exit_ts_ms", "entry_bid", "entry_ask", "exit_bid", "exit_ask"]
+    names += ["mid_ret_bps", "long_gross_bps", "short_gross_bps"]
     if target.label is not None:
-        cols.append(pl.Series(f"label{suffix}", target.label, dtype=pl.Int8))
-    return df.with_columns(cols)
+        names.append("label")
+    columns = {name: getattr(target, name) for name in names}
+    return df.with_columns(pl.DataFrame({"target_valid": target.valid, **columns}))
