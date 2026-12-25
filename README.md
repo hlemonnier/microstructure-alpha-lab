@@ -160,6 +160,8 @@ src/lob_forge/
 scripts/
   replicate_study_f.py    Pre-specified replication of Study F on every other archived day
   run_rebound_study.py    Study G: selection and single out-of-sample test of the SOL crash rebound
+  paper_trade_rebound.py  Study G on live prices, on paper: no order, no account
+  modal_paper_trade.py    Runs the paper trader on Modal until a fixed end time
   run_market_study.py     One-command reproducible multi-regime + real L2 + portfolio MM + Study F runner & 9-figure generator
   build_cpp_l2_replay.sh  Cross-platform clang++/g++ C++17 shared library & binary build script
   check_repository.py     Repo hygiene, secret, link, workstation-path, and anti-slop verifier

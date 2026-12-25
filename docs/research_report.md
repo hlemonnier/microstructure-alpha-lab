@@ -384,6 +384,16 @@ Two further points limit what the test shows:
 - **Fills are optimistic by a few bps.** On the `73` trades of August 2023 to March 2024, where quotes exist, buying the ask and selling the bid earns `81.5 bps` gross against `86.4 bps` along the trades (median absolute difference `1.1 bps`). That comparison is not part of the script.
 - **Small falls do not pay.** On test-period bars, `25` of the 35 triggers are positive after fees, but only `9` have a daily `t` above `1.645`, all on rare, large falls. A 15-minute fall of `100 bps` loses `5.7 bps` per trade over `4,108` trades. This period is now used, so a rule tuned on it needs data after `2026-12-23`.
 
+### 8.3 Paper Trading
+
+`scripts/paper_trade_rebound.py` runs the frozen rule on live prices, on SOLUSDT and the 12 other coins. Every minute it reads the last bars and, on a signal, buys `10,000 USD` on paper by walking the live order book, then sells 15 minutes after the signal the same way. It sends no order and needs no account. Fees are `5 bps` per side and funding is charged.
+
+It measures what the archives cannot show: the real delay, the depth of the book at the moment of the signal and the uptime. Its `report` command lists the signals that the archived bars contain and the live run missed. On the bars of 4 to 6 August 2024 and 10 to 11 October 2025, the program takes the same `129` signals as the study.
+
+The rule is rare. SOLUSDT gave `25` signals from December 2025 to November 2026 and the 13 coins gave `340`, on `76` days. One month of paper trading checks the execution and cannot confirm or reject the gain.
+
+`scripts/modal_paper_trade.py` runs it on Modal in Europe until a fixed end time, because Binance refuses servers in the United States.
+
 ---
 
 ## 9. Systems Architecture: C++17 Integer-Tick Atomic L2 Order-Book Benchmark
