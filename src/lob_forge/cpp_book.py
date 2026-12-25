@@ -773,10 +773,7 @@ class CppOrderBook:
         return self._fallback.snapshot(depth=max_levels).asks
 
     def snapshot(self, *, depth: int = 20) -> L2BookSnapshot:
-        bid_levels = self.bids(max_levels=depth)
-        ask_levels = self.asks(max_levels=depth)
-        crossed = bool(bid_levels and ask_levels and bid_levels[0].price >= ask_levels[0].price)
-        return L2BookSnapshot(bids=bid_levels, asks=ask_levels, crossed=crossed)
+        return L2BookSnapshot(bids=self.bids(max_levels=depth), asks=self.asks(max_levels=depth))
 
 
 @dataclass(frozen=True)

@@ -278,6 +278,17 @@ def test_fail_closed_sequence_gap_duplicate_crossed_and_recovery(backend: str) -
         assert m_cross.best_bid == pytest.approx(101.00)
         assert m_cross.best_ask == pytest.approx(101.50)
 
+        # 8. A crossed snapshot is rejected and leaves the previous book in place.
+        m_cross_snap = book.apply_event_doubles(
+            event_type=L2EventType.SNAPSHOT,
+            exchange_timestamp=1040,
+            sequence=40,
+            update_id=40,
+            levels=[(L2Side.BID, 101.00, 1.0), (L2Side.ASK, 100.00, 1.0)],
+        )
+        assert m_cross_snap.error_code == L2ErrorCode.CROSSED_BOOK
+        assert m_cross_snap.best_ask == pytest.approx(101.50)
+
 
 @pytest.mark.parametrize("backend", ["cpp", "python"])
 def test_validation_rejects_bad_timestamps_sizes_and_large_duplicates(backend: str) -> None:
@@ -404,6 +415,7 @@ def test_fixture_csv_parity_across_python_cpp_library_and_cli() -> None:
                 with pytest.raises(ValueError, match="sequence gap"):
                     cpp_book.apply_event(event)
                 assert py_book.snapshot() == cpp_book.snapshot()
+                assert py_book.last_sequence == 4
                 assert cpp_book.metrics().best_bid == pytest.approx(100.1)
                 assert cpp_book.metrics().best_ask == pytest.approx(100.6)
                 assert cpp_book.metrics().needs_resnapshot
@@ -612,6 +624,10 @@ def test_integers_beyond_c_field_width_are_rejected_not_wrapped(backend: str) ->
         ([{"venue": None}], "requires venue and symbol"),
         ([{}, {"exchange_timestamp": 9}], "inconsistent message identity"),
         ([{"sequence": -1}], "sequence must be a non-negative integer"),
+        ([{"price": 0.0}], "price must be finite and positive"),
+        ([{"exchange_timestamp": 0}], "exchange_timestamp moved backward"),
+        ([{"sequence": 1, "update_id": 1}], "duplicate update"),
+        ([{"side": "ask"}], "crossed book"),
     ],
 )
 def test_invalid_rows_fail_closed_on_both_engines(bad_rows: list[dict[str, object]], message: str) -> None:
