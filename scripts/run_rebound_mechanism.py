@@ -3,7 +3,7 @@
 Study G buys SOLUSDT after a 15-minute fall of 300 bps. This study takes every such fall and every rise of the same
 size on the 100 most traded crypto perpetuals of the month before, delisted ones included, and asks what the reversal
 depends on. The plan was written on 2026-12-25 before any outcome was split by the variables tested here:
-  - Samples: development 2020-10..2024-03, later 2024-04..2026-11, and two that no other study here uses:
+  - Samples: development 2020-10..2024-03, later 2024-04..2026-11, and two older ones that chose nothing:
     perpetuals of 2020-02..2020-09 and Binance Spot of 2017-08..2019-06, before Binance offered margin or perpetuals.
   - Outcome: open after the signal bar to the open 15 minutes later, in bps before fees, positive when the move
     reverses. Spot enters one minute later, which reduces the bid-ask bounce.

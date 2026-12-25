@@ -377,7 +377,7 @@ Studies A and F pay taker fees on moves of a few basis points. Study G looks at 
 ### 8.2 Reasons for Caution
 
 1. **The gains are concentrated.** The `139` trades fall on `78` days. `2024-08-05` alone has `13` trades and `21%` of the total, which drops from `+9,109` to `+4,619 bps` without the five best days. The first trade of each day earns `+36.2 bps` on its own, which is not significant (`t = +1.47`). This check was added after the test.
-2. **The gain per trade is lower each year.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`). Study H finds that chance alone produces a decline this steep in 13% of cases (section 9.4).
+2. **The gain per trade is shrinking.** It is `+93.6 bps` in 2024 (`38` trades), `+60.8` in 2025 (`74`) and `+39.0` in 2026 (`27`).
 3. **The risk inside a trade is large, and no live order was sent.** The lowest price during a trade is `1.1%` below the entry in the median and `23.7%` at worst, so a leveraged position can be liquidated before any rebound. The worst trade loses `1,088 bps` and the largest drawdown is `1,217 bps`. The fills assume that the exchange accepts orders normally during a crash.
 
 Two further points limit what the test shows:
@@ -406,7 +406,7 @@ Study G buys a rebound without saying where it comes from. The usual story is fo
 ### 9.1 Design
 
 - **Outcome:** the return from the open after the signal bar to the open 15 minutes later, in bps **before fees**, positive when the move reverses. Spot enters one minute later, which reduces the bid-ask bounce. About `3 bps` of it may remain in the Spot mean †.
-- **Samples:** development `2020-10..2024-03`, later `2024-04..2026-11`, and two that no other study here uses: perpetuals of `2020-02..2020-09` and Binance Spot of `2017-08..2019-06`, before Binance offered margin or perpetuals.
+- **Samples:** development `2020-10..2024-03`, later `2024-04..2026-11`, and two older ones that played no part in choosing the rules: perpetuals of `2020-02..2020-09` and Binance Spot of `2017-08..2019-06`, before Binance offered margin or perpetuals.
 - **Six primary tests** were written down on 2026-12-25, before any outcome was split by the variables they use, with Holm's correction over the six. The later average, SOL's yearly means and the link with BTC's fall were already known. Errors are clustered by calendar day, because coins crash together. One-sided p-values come from a wild cluster bootstrap, except in test 4, which uses the normal approximation.
 - **Two rules for which falls come back** were frozen on development falls and then run on the other samples. By then, side checks on liquidations and on single seconds had already split some outcomes after March 2024.
 
