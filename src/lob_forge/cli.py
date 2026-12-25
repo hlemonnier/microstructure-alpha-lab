@@ -28,7 +28,7 @@ from lob_forge.data_pipeline import (
     read_agg_trades,
     read_book_ticker,
 )
-from lob_forge.data_sources import NormalizedL2Row, normalize_l2_row
+from lob_forge.data_sources import normalize_l2_row
 from lob_forge.dislocation_strategy import (
     DislocationConfig,
     ExecutionMode,
@@ -74,23 +74,17 @@ from lob_forge.portfolio_mm import (
 
 
 def _parse_int_list(raw: str) -> list[int]:
-    values = [int(token.strip()) for token in raw.split(",") if token.strip()]
-    if not values:
-        raise argparse.ArgumentTypeError("expected a non-empty comma-separated list of integers")
-    return values
+    return [int(token) for token in _parse_str_list(raw, of="integers")]
 
 
 def _parse_float_list(raw: str) -> list[float]:
-    values = [float(token.strip()) for token in raw.split(",") if token.strip()]
-    if not values:
-        raise argparse.ArgumentTypeError("expected a non-empty comma-separated list of floats")
-    return values
+    return [float(token) for token in _parse_str_list(raw, of="floats")]
 
 
-def _parse_str_list(raw: str) -> list[str]:
+def _parse_str_list(raw: str, *, of: str = "strings") -> list[str]:
     values = [token.strip() for token in raw.split(",") if token.strip()]
     if not values:
-        raise argparse.ArgumentTypeError("expected a non-empty comma-separated list of strings")
+        raise argparse.ArgumentTypeError(f"expected a non-empty comma-separated list of {of}")
     return values
 
 
@@ -147,6 +141,15 @@ def _dump_json(payload: Any) -> str:
 def _write_json(payload: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_dump_json(payload) + "\n", encoding="utf-8")
+
+
+def _emit(args: argparse.Namespace, payload: Any) -> bool:
+    """Write the payload to --output and print it for --json. Returns False if the table is still to print."""
+    if args.output is not None:
+        _write_json(payload, args.output)
+    if args.json:
+        print(_dump_json(payload))
+    return bool(args.json)
 
 
 def _load_alpha_signals(path: Path) -> AlphaSignalStream:
@@ -365,11 +368,7 @@ def _cmd_backtest_taker(args: argparse.Namespace) -> int:
         seed=args.seed,
     )
     records = [asdict(item) for item in summaries]
-    if args.output is not None:
-        _write_json(records, args.output)
-    if args.json:
-        print(_dump_json(records))
-    else:
+    if not _emit(args, records):
         print(f"{'Fee(bps)':>9} {'Trades':>8} {'Win%':>7} {'Net(bps)':>10} {'Mean/Trd':>10} {'HAC_t':>8} {'DSR':>7}")
         for item in summaries:
             print(
@@ -442,11 +441,7 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
         payload: dict[str, Any] = sweep.to_dict()
         if event_weights is not None:
             payload["event_alpha_weights"] = event_weights.to_dict()
-        if args.output is not None:
-            _write_json(payload, args.output)
-        if args.json:
-            print(_dump_json(payload))
-        else:
+        if not _emit(args, payload):
             print(
                 f"MM Latency & Pareto Sweep: {len(sweep.latency_curve)} latency points, "
                 f"{len(sweep.pareto_grid)} Pareto grid points ({len(sweep.pareto_frontier)} frontier)"
@@ -469,11 +464,7 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
         strategies=tuple(args.strategies),
     )
     payload = {name: res.to_dict() for name, res in results.items()}
-    if args.output is not None:
-        _write_json(payload, args.output)
-    if args.json:
-        print(_dump_json(payload))
-    else:
+    if not _emit(args, payload):
         print(
             f"{'Strategy':<18} {'Fills':>7} {'Turnover($)':>13} {'AS_1s(bps)':>11} "
             f"{'RS_1s(bps)':>11} {'NetPnL($)':>11} {'Net(bps)':>9}"
@@ -488,17 +479,9 @@ def _cmd_backtest_mm(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_normalized_l2_csv(path: Path) -> list[NormalizedL2Row]:
-    rows: list[NormalizedL2Row] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        for raw in reader:
-            rows.append(normalize_l2_row(raw))
-    return rows
-
-
 def _cmd_replay_l2(args: argparse.Namespace) -> int:
-    rows = _load_normalized_l2_csv(args.input)
+    with args.input.open("r", encoding="utf-8", newline="") as handle:
+        rows = [normalize_l2_row(raw) for raw in csv.DictReader(handle)]
     if len({(row.venue, row.symbol) for row in rows}) > 1:
         raise ValueError("mixed venue/symbol in one replay stream; split the input by instrument")
     events = list(iter_l2_events(rows))
@@ -556,11 +539,7 @@ def _cmd_replay_l2(args: argparse.Namespace) -> int:
         "final_best_ask": snap.best_ask.price if snap.best_ask else None,
         "final_metrics": last_metrics,
     }
-    if args.output is not None:
-        _write_json(payload, args.output)
-    if args.json:
-        print(_dump_json(payload))
-    else:
+    if not _emit(args, payload):
         print(
             f"Replayed {len(events)} L2 events ({len(rows)} rows) via {backend_used}: "
             f"applied={events_applied}, rejected={events_rejected}, "
@@ -591,11 +570,7 @@ def _cmd_l2_study(args: argparse.Namespace) -> int:
         require_cpp=not args.allow_python_fallback,
     )
     payload = result.to_dict()
-    if args.output is not None:
-        _write_json(payload, args.output)
-    if args.json:
-        print(_dump_json(payload))
-    else:
+    if not _emit(args, payload):
         tel = result.pooled_summary["telemetry"]
         print(
             f"Real L2 Multi-Level Study ({result.source_id}, symbols={','.join(result.symbols)}, "
@@ -708,11 +683,7 @@ def _cmd_backtest_portfolio_mm(args: argparse.Namespace) -> int:
         "beta_estimate": beta_est_dict,
         "modes": {mode: res.to_dict(include_series=False) for mode, res in results.items()},
     }
-    if args.output is not None:
-        _write_json(payload, args.output)
-    if args.json:
-        print(_dump_json(payload))
-    else:
+    if not _emit(args, payload):
         print(
             f"{'Mode':<24} {'NetPnL($)':>11} {'MaxDD($)':>10} {'PeakDelta($)':>13} "
             f"{'Hedges':>7} {'HedgeCost($)':>13} {'DD_Red%':>8}"
@@ -737,11 +708,7 @@ def _cmd_benchmark_cpp(args: argparse.Namespace) -> int:
         include_depth_scaling=args.depth_scaling,
     )
     payload = result.to_dict()
-    if args.output is not None:
-        _write_json(payload, args.output)
-    if args.json:
-        print(_dump_json(payload))
-    else:
+    if not _emit(args, payload):
         print(
             f"L2 Replay Benchmark ({result.num_events:,d} events, depth={result.depth}, "
             f"parity={result.parity_verified}, mismatches={result.mismatches}):"
@@ -765,18 +732,12 @@ def _cmd_benchmark_cpp(args: argparse.Namespace) -> int:
 def _cmd_run_study(args: argparse.Namespace) -> int:
     script = args.script
     if script is None:
-        repo_root = Path(__file__).resolve().parents[2]
-        candidate = repo_root / "scripts" / "run_market_study.py"
-        if candidate.is_file():
-            script = candidate
+        for root in (Path(__file__).resolve().parents[2], Path.cwd()):
+            script = root / "scripts" / "run_market_study.py"
+            if script.is_file():
+                break
         else:
-            local_candidate = Path.cwd() / "scripts" / "run_market_study.py"
-            if local_candidate.is_file():
-                script = local_candidate
-            else:
-                raise FileNotFoundError(
-                    "Could not locate scripts/run_market_study.py; pass --script explicitly."
-                )
+            raise FileNotFoundError("Could not locate scripts/run_market_study.py; pass --script explicitly.")
     cmd = [sys.executable, str(script), "--config", str(args.config)]
     if args.fast:
         cmd.append("--fast")
@@ -846,16 +807,10 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
     eval_dates = [str(d) for d in eval_df["source_date"].to_list()]
     exec_quotes = extract_executable_quotes_at_latency(eval_ts, quotes, latency_ms=int(args.latency_ms))
 
-    raw_by_day = (
-        {d: (quotes, trades) for d in sorted(set(eval_dates))}
-        if trades is not None
-        else None
-    )
+    raw_by_day = {day: (quotes, trades) for day in eval_dates} if trades is not None else None
 
     results_by_mode: dict[str, dict[str, object]] = {}
     for raw_mode in args.modes:
-        if raw_mode not in ("hysteresis_taker", "timed_taker", "timed_hybrid"):
-            raise ValueError(f"Unsupported mode: {raw_mode!r}")
         mode_typed = cast(ExecutionMode, raw_mode)
         if mode_typed == "timed_hybrid" and raw_by_day is None:
             raise ValueError("--eval-trades is required when mode includes 'timed_hybrid'")
@@ -894,11 +849,7 @@ def _cmd_backtest_dislocation(args: argparse.Namespace) -> int:
         "n_eval": int(eval_df.height),
         "modes": results_by_mode,
     }
-    if args.output is not None:
-        _write_json(payload, args.output)
-    if args.json:
-        print(_dump_json(payload))
-    else:
+    if not _emit(args, payload):
         for mode_name, mdata in results_by_mode.items():
             hac = cast(dict[str, float], mdata["hourly_hac"])
             print(
@@ -926,7 +877,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--root", type=Path, default=Path("data/raw"), help="Local cache root directory.")
     p_fetch.add_argument("--no-verify-checksum", action="store_true", help="Skip official SHA-256 checksum check.")
     p_fetch.add_argument("--overwrite", action="store_true", help="Redownload existing archives.")
-    p_fetch.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_fetch.set_defaults(func=_cmd_fetch)
 
     p_feat = sub.add_parser("build-features", help="Build strictly causal microstructure features from raw ticks.")
@@ -945,7 +895,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_feat.add_argument("--min-tick", type=float, default=0.1, help="Instrument minimum tick size.")
     p_feat.add_argument("--source-date", default=None, help="Optional UTC calendar date label (YYYY-MM-DD).")
     p_feat.add_argument("--output", type=Path, required=True, help="Output feature path (.parquet or .csv).")
-    p_feat.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_feat.set_defaults(func=_cmd_build_features)
 
     p_decay = sub.add_parser("horizon-decay", help="Measure OOS signal predictability across horizons and latencies.")
@@ -969,7 +918,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_decay.add_argument("--min-tick", type=float, default=0.1, help="Instrument tick size for exact decimal labels.")
     p_decay.add_argument("--no-decomposition", action="store_true", help="Skip 3-class movement/direction decomposition.")
     p_decay.add_argument("--output", type=Path, default=None, help="Optional output path (.json, .parquet, .csv).")
-    p_decay.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_decay.set_defaults(func=_cmd_horizon_decay)
 
     p_taker = sub.add_parser("backtest-taker", help="Run purged walk-forward expected-edge taker backtest.")
@@ -982,8 +930,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_taker.add_argument("--ridge-alpha", type=float, default=100.0, help="Ridge L2 penalty.")
     p_taker.add_argument("--bootstrap-samples", type=int, default=500, help="Stationary bootstrap resamples.")
     p_taker.add_argument("--seed", type=int, default=42, help="Random seed.")
-    p_taker.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
-    p_taker.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_taker.set_defaults(func=_cmd_backtest_taker)
 
     p_mm = sub.add_parser("backtest-mm", help="Run FIFO passive MM, event-driven alpha, and latency/Pareto sweep.")
@@ -1018,8 +964,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_mm.add_argument("--passive-offset-ticks", type=int, default=0)
     p_mm.add_argument("--vol-spread-mult", type=float, default=0.0)
     p_mm.add_argument("--min-spread-bps", type=float, default=0.0)
-    p_mm.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
-    p_mm.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_mm.set_defaults(func=_cmd_backtest_mm)
 
     p_l2 = sub.add_parser("replay-l2", help="Replay a normalized L2 snapshot/delta CSV via the atomic book engine.")
@@ -1031,7 +975,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_l2.add_argument("--price-scale", type=int, default=DEFAULT_PRICE_SCALE)
     p_l2.add_argument("--size-scale", type=int, default=DEFAULT_SIZE_SCALE)
     p_l2.add_argument("--output", type=Path, default=None, help="Optional JSON output path.")
-    p_l2.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_l2.set_defaults(func=_cmd_replay_l2)
 
     p_l2_study = sub.add_parser(
@@ -1053,8 +996,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_l2_study.add_argument("--no-download", action="store_true", help="Require L2 archives to exist locally.")
     p_l2_study.add_argument("--recompute", action="store_true", help="Ignore cached L2 feature parquets.")
     p_l2_study.add_argument("--allow-python-fallback", action="store_true", help="Allow Python L2 fallback if C++ unavailable.")
-    p_l2_study.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
-    p_l2_study.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_l2_study.set_defaults(func=_cmd_l2_study)
 
     p_pmm = sub.add_parser(
@@ -1094,8 +1035,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_pmm.add_argument("--hedge-target-usd", type=float, default=15000.0)
     p_pmm.add_argument("--hedge-cooldown-ms", type=int, default=15000)
     p_pmm.add_argument("--initial-capital", type=float, default=150000.0)
-    p_pmm.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
-    p_pmm.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_pmm.set_defaults(func=_cmd_backtest_portfolio_mm)
 
     p_disloc = sub.add_parser(
@@ -1138,8 +1077,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_disloc.add_argument("--cross-asset-delay-ms", type=int, default=1000)
     p_disloc.add_argument("--bootstrap-samples", type=int, default=500)
     p_disloc.add_argument("--seed", type=int, default=42)
-    p_disloc.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
-    p_disloc.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_disloc.set_defaults(func=_cmd_backtest_dislocation)
 
     p_bench = sub.add_parser("benchmark-cpp", help="Benchmark C++17 integer-tick L2 engine vs pure Python.")
@@ -1150,7 +1087,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--depth-scaling", action="store_true", help="Include 4-point depth scaling sweep.")
     p_bench.add_argument("--no-faults", action="store_true", help="Disable injected protocol fault events.")
     p_bench.add_argument("--output", type=Path, default=None, help="Optional JSON output path.")
-    p_bench.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_bench.set_defaults(func=_cmd_benchmark_cpp)
 
     p_study = sub.add_parser("run-study", help="Run the full reproducible real-market microstructure study.")
@@ -1161,6 +1097,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_study.add_argument("--figures-dir", type=Path, default=None, help="Override figures output directory.")
     p_study.add_argument("--script", type=Path, default=None, help="Optional explicit path to run_market_study.py.")
     p_study.set_defaults(func=_cmd_run_study)
+
+    for p in (p_taker, p_mm, p_l2_study, p_pmm, p_disloc):
+        p.add_argument("--output", type=Path, default=None, help="Optional JSON summary path.")
+    for p in (p_fetch, p_feat, p_decay, p_taker, p_mm, p_l2, p_l2_study, p_pmm, p_disloc, p_bench):
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     return parser
 
