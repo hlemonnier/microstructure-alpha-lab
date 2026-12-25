@@ -3184,9 +3184,12 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     )
     generated: list[str] = []
 
-    # -------------------------------------------------------------------------
+    def _save(fig: Any, name: str) -> None:
+        fig.savefig(figures_dir / name)
+        plt.close(fig)
+        generated.append(name)
+
     # Figure 1: Signal Horizon & Latency Decay + Movement vs Direction AUC
-    # -------------------------------------------------------------------------
     sa = summary["study_a_horizon_taker"]
     symbols = list(sa["symbols"].keys())
     primary_sym = "BTCUSDT" if "BTCUSDT" in sa["symbols"] else symbols[0]
@@ -3204,8 +3207,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         by_h = {int(r["horizon_ms"]): r for r in btc_decay if int(r["latency_ms"]) == lat}
         ys = [float(by_h[h]["decile_spread_bps"]) for h in horizons if h in by_h]
         xs = [i for i, h in enumerate(horizons) if h in by_h]
-        if ys:
-            max_markout = max(max_markout, max(ys))
+        max_markout = max(max_markout, max(ys))
         ax1.plot(
             xs,
             ys,
@@ -3258,14 +3260,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     ax2.legend(loc="lower left", ncol=2, fontsize=8.0)
 
     fig.suptitle(f"Study A: Microstructure Signal Decay & Volatility vs Direction Decomposition\n{date_subtitle}", fontsize=12, fontweight="bold")
-    p1 = figures_dir / "horizon_latency_decay.png"
-    fig.savefig(p1)
-    plt.close(fig)
-    generated.append(p1.name)
+    _save(fig, "horizon_latency_decay.png")
 
-    # -------------------------------------------------------------------------
     # Figure 2: Passive Market-Making Adverse Selection & Holdout Net PnL
-    # -------------------------------------------------------------------------
     sb = summary["study_b_market_making"]
     mk_horizons = [int(h) for h in sb["markout_horizons_ms"]]
     mk_x = np.arange(len(mk_horizons))
@@ -3283,8 +3280,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     max_as = 0.0
     for strat_key, (label, color, marker, ls) in strat_styles.items():
         ys = [float(btc_mm_ho[strat_key]["adverse_selection_bps"].get(str(h), 0.0)) for h in mk_horizons]
-        if ys:
-            max_as = max(max_as, max(ys))
+        max_as = max(max_as, max(ys))
         ax1.plot(mk_x, ys, label=label, color=color, marker=marker, linestyle=ls, linewidth=2.2, markersize=6)
 
     ax1.axhline(0.20, color=PALETTE["emerald"], linestyle=":", linewidth=1.6, label="VIP9 Maker Rebate Breakeven (0.20 bps)")
@@ -3346,14 +3342,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     ax2.legend(loc="lower left", fontsize=8.2, ncol=2)
 
     fig.suptitle(f"Study B: FIFO Passive Market-Making & Adverse Selection (Back-of-Queue Scale = 1.0)\n{date_subtitle}", fontsize=12, fontweight="bold")
-    p2 = figures_dir / "maker_adverse_selection.png"
-    fig.savefig(p2)
-    plt.close(fig)
-    generated.append(p2.name)
+    _save(fig, "maker_adverse_selection.png")
 
-    # -------------------------------------------------------------------------
     # Figure 3: Cross-Asset & Spot-Perp Lead-Lag + Regime Attribution
-    # -------------------------------------------------------------------------
     sc = summary["study_c_cross_asset"]
     p_delay = int(sc["primary_delay_ms"])
     delays = [int(d) for d in sc["cross_feed_delays_ms"]]
@@ -3460,14 +3451,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
     ax2.legend(loc="upper right", fontsize=8.4)
 
     fig.suptitle(f"Study C: Cross-Asset Lead-Lag & Intraday Regime Attribution\n{date_subtitle}", fontsize=12, fontweight="bold")
-    p3 = figures_dir / "cross_asset_regime_attribution.png"
-    fig.savefig(p3)
-    plt.close(fig)
-    generated.append(p3.name)
+    _save(fig, "cross_asset_regime_attribution.png")
 
-    # -------------------------------------------------------------------------
     # Figure 4: C++17 Integer-Tick Atomic L2 Engine Benchmark
-    # -------------------------------------------------------------------------
     cpp = summary["cpp_benchmark"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.4, 5.1), constrained_layout=True)
 
@@ -3545,14 +3531,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         fontsize=12,
         fontweight="bold",
     )
-    p4 = figures_dir / "cpp_replay_benchmark.png"
-    fig.savefig(p4)
-    plt.close(fig)
-    generated.append(p4.name)
+    _save(fig, "cpp_replay_benchmark.png")
 
-    # -------------------------------------------------------------------------
-    # Figure 5 (NEW): Study B2 — MM Latency Breakeven Curve & Pareto Frontier
-    # -------------------------------------------------------------------------
+    # Figure 5: Study B2 — MM Latency Breakeven Curve & Pareto Frontier
     sb2 = summary.get("study_b2_mm_frontier")
     if isinstance(sb2, Mapping) and sb2.get("symbols"):
         b2_syms = list(sb2["symbols"].keys())
@@ -3653,14 +3634,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             fontsize=12,
             fontweight="bold",
         )
-        p5 = figures_dir / "mm_latency_pareto.png"
-        fig.savefig(p5)
-        plt.close(fig)
-        generated.append(p5.name)
+        _save(fig, "mm_latency_pareto.png")
 
-    # -------------------------------------------------------------------------
-    # Figure 6 (NEW): Study D — Real Multi-Level L2 Order-Book Study (C++17)
-    # -------------------------------------------------------------------------
+    # Figure 6: Study D — Real Multi-Level L2 Order-Book Study (C++17)
     sd = summary.get("study_d_real_l2")
     if isinstance(sd, Mapping) and sd.get("by_symbol"):
         l2_syms = list(sd["by_symbol"].keys())
@@ -3762,14 +3738,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             fontsize=12,
             fontweight="bold",
         )
-        p6 = figures_dir / "real_l2_multilevel_ofi.png"
-        fig.savefig(p6)
-        plt.close(fig)
-        generated.append(p6.name)
+        _save(fig, "real_l2_multilevel_ofi.png")
 
-    # -------------------------------------------------------------------------
-    # Figure 7 (NEW): Multi-Regime Comparison & Online RLS vs Daily Batch Ridge
-    # -------------------------------------------------------------------------
+    # Figure 7: Multi-Regime Comparison & Online RLS vs Daily Batch Ridge
     mr = summary.get("multi_regime")
     if isinstance(mr, Mapping) and mr.get("regimes"):
         reg_map = mr["regimes"]
@@ -3868,10 +3839,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         ax2.axhline(0.0, color=PALETTE["crimson"], linestyle="--", linewidth=1.3, label="Daily Batch Ridge Baseline (0.0%)")
         ax2.set_xticks(hx_rls)
         ax2.set_xticklabels(hl_labels)
-        if all_dmse:
-            lo_y = min(min(all_dmse) - 0.28, -0.28)
-            hi_y = max(max(all_dmse) + 0.26, 0.28)
-            ax2.set_ylim(lo_y, hi_y)
+        lo_y = min(min(all_dmse) - 0.28, -0.28)
+        hi_y = max(max(all_dmse) + 0.26, 0.28)
+        ax2.set_ylim(lo_y, hi_y)
         ax2.set_xlabel("Online RLS Exponential Forgetting Half-Life")
         ax2.set_ylabel("Holdout OOS MSE Improvement vs Daily Batch Ridge (%)")
         ax2.set_title("B. Strictly Causal Delayed-Release Online RLS vs Batch Ridge")
@@ -3886,14 +3856,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             fontsize=11.8,
             fontweight="bold",
         )
-        p7 = figures_dir / "multi_regime_rls.png"
-        fig.savefig(p7)
-        plt.close(fig)
-        generated.append(p7.name)
+        _save(fig, "multi_regime_rls.png")
 
-    # -------------------------------------------------------------------------
-    # Figure 8 (NEW): Study E — Multi-Asset Beta-Neutral Portfolio MM & Hedging
-    # -------------------------------------------------------------------------
+    # Figure 8: Study E — Multi-Asset Beta-Neutral Portfolio MM & Hedging
     se = summary.get("study_e_portfolio_mm")
     if isinstance(se, Mapping) and se.get("modes") and se.get("plot_series"):
         modes_dict = se["modes"]
@@ -3972,14 +3937,9 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             fontsize=11.8,
             fontweight="bold",
         )
-        p8 = figures_dir / "portfolio_mm_hedging.png"
-        fig.savefig(p8)
-        plt.close(fig)
-        generated.append(p8.name)
+        _save(fig, "portfolio_mm_hedging.png")
 
-    # -------------------------------------------------------------------------
     # Figure 9: Study F — Two-Horizon Dislocation Alpha, Hybrid FIFO Unwind & MM Profitability Boundary
-    # -------------------------------------------------------------------------
     sf = summary.get("study_f_dislocation_alpha")
     qr_front = (summary.get("study_b2_mm_frontier") or {}).get("queue_rebate_frontier")
     if isinstance(sf, Mapping) and sf.get("pooled_holdout"):
@@ -4002,18 +3962,11 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
         all_y_a: list[float] = [0.0]
         for m_key, mk_f, lbl, col, mk, ls in series_defs:
             m_map = pooled_f.get(m_key, {})
-            ys_f: list[float] = []
-            rej_list: list[bool] = []
-            valid_line = True
-            for tf in taker_fees_f:
-                fkey = f"taker_{tf:.1f}_maker_{mk_f:+.1f}"
-                if fkey not in m_map:
-                    valid_line = False
-                    break
-                ys_f.append(float(m_map[fkey]["portfolio_net_bps"]))
-                rej_list.append(bool(bh_p.get(f"pooled:{m_key}:{fkey}", {}).get("rejected", False)))
-            if not valid_line:
+            fkeys = [f"taker_{tf:.1f}_maker_{mk_f:+.1f}" for tf in taker_fees_f]
+            if any(fkey not in m_map for fkey in fkeys):
                 continue
+            ys_f = [float(m_map[fkey]["portfolio_net_bps"]) for fkey in fkeys]
+            rej_list = [bool(bh_p.get(f"pooled:{m_key}:{fkey}", {}).get("rejected", False)) for fkey in fkeys]
             all_y_a.extend(ys_f)
             ax1.plot(x_idx, ys_f, marker=mk, linestyle=ls, linewidth=2.2, markersize=6.5, color=col, label=lbl)
             for xi, yv, rej in zip(x_idx, ys_f, rej_list, strict=True):
@@ -4109,10 +4062,7 @@ def generate_all_figures(summary: Mapping[str, Any], figures_dir: Path) -> list[
             fontsize=11.4,
             fontweight="bold",
         )
-        p9 = figures_dir / "dislocation_alpha_hybrid.png"
-        fig.savefig(p9)
-        plt.close(fig)
-        generated.append(p9.name)
+        _save(fig, "dislocation_alpha_hybrid.png")
 
     return generated
 
