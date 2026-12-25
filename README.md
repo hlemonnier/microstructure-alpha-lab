@@ -155,7 +155,7 @@ src/lob_forge/
   market_maker.py         Continuous-time FIFO MM, event-driven alpha, queue_preserve_mm hysteresis, Pareto & queue-rebate maps
   portfolio_mm.py         Synchronized multi-asset FIFO portfolio MM, causal OLS betas, beta-skew & latency BTC hedging
   l2_study.py             Real Bybit/Tardis multi-level L2 C++17 replay, depth-band OFI/book-slope features & OOS study
-  l2_ingest.py / data_sources.py   Deterministic SHA-256 L2 archive loaders & canonical row normalizers
+  l2_ingest.py / data_sources.py   L2 archive downloads, imports & canonical row normalizers
   execution_sim.py / portfolio.py  Stateful execution simulator & mark-to-market accounting
   cpp_book.py / l2_replay.py       Zero-copy ctypes CSR bridge & pure-Python reference replayer
   holdout.py / protocol.py / label_math.py   Immutable holdout manifests, purging, exact decimal labels
