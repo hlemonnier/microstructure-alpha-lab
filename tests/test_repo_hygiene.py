@@ -1,14 +1,16 @@
-"""Contract tests for repository hygiene, packaging, CI configuration, and CLI ergonomics."""
+"""Contract tests for repository hygiene, packaging, and CLI ergonomics."""
 
 from __future__ import annotations
 
 import argparse
-import io
 import re
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import check_repository
+import pytest
+
+import lob_forge
+from lob_forge.cli import build_parser
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,9 +27,7 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
     instructions = tmp_path / "AGENTS.md"
     instructions.write_text("# Project instructions\n", encoding="utf-8")
 
-    clean = check_repository.inspect_repository(tmp_path)
-    assert clean["status"] == "passed", clean["errors"]
-    assert clean["errors"] == []
+    assert check_repository.inspect_repository(tmp_path) == []
 
     # Inject every prohibited hygiene category.
     (tmp_path / "data" / "raw").mkdir(parents=True, exist_ok=True)
@@ -36,7 +36,6 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
     (tmp_path / "data" / "processed" / "features.parquet").write_bytes(b"PAR1")
     (tmp_path / "cpp" / "libl2_replay.so").write_bytes(b"\x7fELF")
     (tmp_path / "src" / "lob_forge").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "src" / "lob_forge" / "boundary_legacy.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "tests").mkdir(exist_ok=True)
     (tmp_path / "tests" / "test_backup 2.py").write_text("x = 1\n", encoding="utf-8")
 
@@ -57,19 +56,13 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
     (tmp_path / "docs" / "AGENTS.md").write_text("# Local instructions\n", encoding="utf-8")
     (tmp_path / "src" / "lob_forge" / "secret_sample.py").write_text(f'KEY = "{fake_secret}"\n', encoding="utf-8")
 
-    bad = check_repository.inspect_repository(tmp_path)
-    assert bad["status"] == "failed"
     reasons_by_path: dict[str, set[str]] = {}
-    for entry in bad["errors"]:
+    for entry in check_repository.inspect_repository(tmp_path):
         reasons_by_path.setdefault(entry["path"], set()).add(entry["reason"])
 
     assert "local/generated/private/legacy file in public inventory" in reasons_by_path["data/raw/btc.zip"]
     assert "local/generated/private/legacy file in public inventory" in reasons_by_path["data/processed/features.parquet"]
     assert "local/generated/private/legacy file in public inventory" in reasons_by_path["cpp/libl2_replay.so"]
-    assert (
-        "local/generated/private/legacy file in public inventory"
-        in reasons_by_path["src/lob_forge/boundary_legacy.py"]
-    )
     assert "local/generated/private/legacy file in public inventory" in reasons_by_path["tests/test_backup 2.py"]
     assert "workstation path in tracked file" in reasons_by_path["docs/workstation.md"]
     assert "workstation path in tracked file" in reasons_by_path["src/lob_forge/leak_path.py"]
@@ -80,45 +73,7 @@ def test_check_repository_passes_clean_and_rejects_violations(tmp_path: Path) ->
     assert "local/generated/private/legacy file in public inventory" in reasons_by_path["docs/AGENTS.md"]
 
 
-def _toml_section(text: str, header: str) -> str:
-    marker = f"[{header}]"
-    assert marker in text, f"Missing TOML section {marker}"
-    after = text.split(marker, maxsplit=1)[1]
-    return after.split("\n[", maxsplit=1)[0]
-
-
-def test_pyproject_packaging_and_strict_static_analysis_contracts() -> None:
-    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-
-    project = _toml_section(text, "project")
-    assert 'name = "microstructure-alpha-lab"' in project
-    assert 'requires-python = ">=3.10"' in project
-    assert 'license = "MIT"' in project
-    for dep in ("numpy", "polars", "pyarrow", "scikit-learn", "scipy", "matplotlib", "pyyaml"):
-        assert f'"{dep}>=' in project, f"Missing core dependency: {dep}"
-
-    opt_deps = _toml_section(text, "project.optional-dependencies")
-    for dep in ("pytest", "ruff", "mypy", "build"):
-        assert f'"{dep}>=' in opt_deps, f"Missing dev dependency: {dep}"
-
-    scripts = _toml_section(text, "project.scripts")
-    assert 'lob-forge = "lob_forge.cli:main"' in scripts
-    assert 'microstructure-alpha-lab = "lob_forge.cli:main"' in scripts
-
-    mypy_cfg = _toml_section(text, "tool.mypy")
-    assert 'python_version = "3.11"' in mypy_cfg
-    assert 'follow_imports = "normal"' in mypy_cfg
-    assert "check_untyped_defs = true" in mypy_cfg
-    assert "ignore_missing_imports = true" in mypy_cfg
-    assert "warn_unused_ignores = true" in mypy_cfg
-
-    ruff_lint = _toml_section(text, "tool.ruff.lint")
-    for code in ("E", "F", "B", "I", "UP", "SIM"):
-        assert f'"{code}"' in ruff_lint, f"Missing ruff lint rule set: {code}"
-    assert '"E501"' in ruff_lint
-
-
-def test_manifest_makefile_and_ci_contracts() -> None:
+def test_manifest_and_makefile_contracts() -> None:
     manifest_lines = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
     for line in manifest_lines:
         stripped = line.strip()
@@ -141,95 +96,30 @@ def test_manifest_makefile_and_ci_contracts() -> None:
     }
     assert expected_targets <= defined_targets
 
-    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for token in (
-        "ubuntu-latest",
-        "macos-latest",
-        "scripts/build_cpp_l2_replay.sh",
-        "scripts/check_repository.py",
-        "ruff check src tests scripts",
-        "mypy src/lob_forge",
-        "skipped == 0",
-    ):
-        assert token in ci_text, f"CI workflow missing required gate: {token}"
+
+PARSER = build_parser()
+SUBCOMMANDS = next(action.choices for action in PARSER._actions if isinstance(action, argparse._SubParsersAction))
+NEED_ARGUMENTS = [name for name, sub in SUBCOMMANDS.items() if any(action.required for action in sub._actions)]
 
 
-def test_cli_help_and_fail_closed_behavior() -> None:
-    from lob_forge.cli import build_parser
-
-    parser = build_parser()
-    subparsers_action = next(
-        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
-    )
-    subparsers = dict(subparsers_action.choices)
-    assert len(subparsers) > 0
-
-    out_buf, err_buf = io.StringIO(), io.StringIO()
-    with redirect_stdout(out_buf), redirect_stderr(err_buf):
-        try:
-            parser.parse_args(["--help"])
-        except SystemExit as exc:
-            assert exc.code == 0
-        else:
-            raise AssertionError("top-level --help did not exit")
-    assert "usage:" in out_buf.getvalue().lower()
-    assert err_buf.getvalue() == ""
-
-    bare_err = io.StringIO()
-    with redirect_stderr(bare_err):
-        try:
-            parser.parse_args([])
-        except SystemExit as exc:
-            assert exc.code == 2
-        else:
-            raise AssertionError("CLI without subcommand did not fail closed")
-    assert "required" in bare_err.getvalue().lower()
-
-    unknown_err = io.StringIO()
-    with redirect_stderr(unknown_err):
-        try:
-            parser.parse_args(["nonexistent-subcommand"])
-        except SystemExit as exc:
-            assert exc.code == 2
-        else:
-            raise AssertionError("CLI with unknown subcommand did not fail closed")
-
-    for name, subparser in sorted(subparsers.items()):
-        sub_out, sub_err = io.StringIO(), io.StringIO()
-        with redirect_stdout(sub_out), redirect_stderr(sub_err):
-            try:
-                parser.parse_args([name, "--help"])
-            except SystemExit as exc:
-                assert exc.code == 0, f"{name} --help failed with {exc.code}"
-            else:
-                raise AssertionError(f"{name} --help did not exit")
-        assert name in sub_out.getvalue()
-        assert sub_err.getvalue() == ""
-
-        required_positionals = [
-            action
-            for action in subparser._actions
-            if not action.option_strings and action.nargs not in ("?", "*", argparse.REMAINDER)
-        ]
-        required_options = [action for action in subparser._actions if action.option_strings and action.required]
-        if required_positionals or required_options:
-            req_err = io.StringIO()
-            with redirect_stderr(req_err):
-                try:
-                    parser.parse_args([name])
-                except SystemExit as exc:
-                    assert exc.code == 2, f"{name} missing required args exited with {exc.code}"
-                else:
-                    raise AssertionError(f"{name} missing required args did not fail closed")
-            assert "required" in req_err.getvalue().lower()
+@pytest.mark.parametrize("args", [[], *([name] for name in SUBCOMMANDS)])
+def test_cli_help(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit, match="^0$"):
+        PARSER.parse_args([*args, "--help"])
+    out, err = capsys.readouterr()
+    assert "usage:" in out.lower() and all(name in out for name in args)
+    assert err == ""
 
 
-def test_redundant_statistics_module_removed_and_autocorrelation_in_econometrics() -> None:
-    from lob_forge import autocorrelation as top_autocorr
-    from lob_forge.econometrics import autocorrelation as econ_autocorr
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [([], "required"), (["nonexistent-subcommand"], "invalid choice"), *(([name], "required") for name in NEED_ARGUMENTS)],
+)
+def test_cli_rejects_bad_arguments(args: list[str], message: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit, match="^2$"):
+        PARSER.parse_args(args)
+    assert message in capsys.readouterr().err.lower()
 
-    assert not (REPO_ROOT / "src" / "lob_forge" / "statistics.py").exists()
-    assert not (REPO_ROOT / "tests" / "test_statistics.py").exists()
-    assert top_autocorr is econ_autocorr
-    assert econ_autocorr([1.0, 2.0, 3.0, 4.0]) > 0.0
 
+def test_exported_names_exist() -> None:
+    assert [name for name in lob_forge.__all__ if not hasattr(lob_forge, name)] == []

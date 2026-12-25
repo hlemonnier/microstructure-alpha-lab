@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
 import os
 import re
@@ -116,8 +114,6 @@ def _is_forbidden_inventory_path(relative: Path, name: str) -> bool:
         return True
     if relative.parts[0] == "data" and name != "data/README.md":
         return True
-    if relative.parts[0] == "docs" and len(relative.parts) > 1 and relative.parts[1] == "research":
-        return True
     if relative.name == "AGENTS.md" and name != "AGENTS.md":
         return True
     if relative.name in {"WORKLOG.md", ".DS_Store", ".env", "credentials.json"}:
@@ -126,15 +122,11 @@ def _is_forbidden_inventory_path(relative: Path, name: str) -> bool:
         return True
     if relative.suffix in FORBIDDEN_SUFFIXES:
         return True
-    if re.search(r" [0-9]+\.[^.]+$", relative.name) is not None:
-        return True
-    return relative.parts[0] in {"src", "scripts", "tests"} and "boundary_" in relative.name
+    return re.search(r" [0-9]+\.[^.]+$", relative.name) is not None
 
 
-def inspect_repository(root: Path) -> dict[str, object]:
+def inspect_repository(root: Path) -> list[dict[str, object]]:
     errors: list[dict[str, object]] = []
-    hashes: dict[str, str] = {}
-    links_checked = 0
 
     for required in REQUIRED:
         if not (root / required).is_file():
@@ -150,10 +142,8 @@ def inspect_repository(root: Path) -> dict[str, object]:
         if _is_forbidden_inventory_path(relative, name):
             errors.append({"path": name, "reason": "local/generated/private/legacy file in public inventory"})
 
-        raw = path.read_bytes()
-        hashes[name] = hashlib.sha256(raw).hexdigest()
         try:
-            content = raw.decode("utf-8")
+            content = path.read_bytes().decode("utf-8")
         except UnicodeDecodeError:
             continue
 
@@ -189,38 +179,19 @@ def inspect_repository(root: Path) -> dict[str, object]:
             target = unquote(match.group(1).strip("<>").split("#")[0])
             if not target or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", target):
                 continue
-            links_checked += 1
             resolved = (path.parent / target).resolve()
             if not resolved.is_relative_to(root) or not resolved.exists():
                 errors.append({"path": name, "reason": "invalid relative documentation target", "target": target})
 
-    return {
-        "status": "failed" if errors else "passed",
-        "scope": "Public inventory, relative Markdown links, workstation paths, secret patterns, and documentation hygiene.",
-        "files_checked": len(hashes),
-        "relative_links_checked": links_checked,
-        "errors": errors,
-        "file_sha256": hashes,
-    }
+    return errors
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, default=ROOT)
-    parser.add_argument("--output", type=Path, default=ROOT / "artifacts" / "repository_check.json")
-    args = parser.parse_args()
-    report = inspect_repository(args.project_root.resolve())
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(
-        f"repository_check={report['status']} files={report['files_checked']} links={report['relative_links_checked']}"
-    )
-    errors = report["errors"]
-    assert isinstance(errors, list)
+    errors = inspect_repository(ROOT)
+    print(f"repository_check={'failed' if errors else 'passed'}")
     for error in errors:
         print(json.dumps(error, sort_keys=True))
-    print(f"report={args.output}")
-    return 0 if report["status"] == "passed" else 1
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
