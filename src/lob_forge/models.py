@@ -524,6 +524,10 @@ def _predict_3class_probs(
     return aligned
 
 
+def _feature_matrix(df: pl.DataFrame, feature_cols: Sequence[str]) -> NDArray[np.float64]:
+    return np.column_stack([df[col].cast(pl.Float64).to_numpy() for col in feature_cols])
+
+
 def analyze_horizon_latency_decay(
     features_df: pl.DataFrame,
     raw_quotes: QuoteTickStream,
@@ -559,9 +563,7 @@ def analyze_horizon_latency_decay(
         raise ValueError(f"Need at least 20 non-stale feature rows, got {n_total}")
 
     d_ts = np.asarray(base_df["decision_time_ms"].to_numpy(), dtype=np.int64)
-    x_all = np.column_stack(
-        [np.asarray(base_df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(base_df, feature_cols)
 
     split_idx = int(n_total * train_frac)
     test_start_ts = int(d_ts[split_idx])
@@ -759,9 +761,7 @@ def run_purged_taker_walk_forward(
     if not folds:
         raise ValueError("folds cannot be empty")
 
-    x_all = np.column_stack(
-        [np.asarray(df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(df, feature_cols)
     d_ts = np.asarray(df["decision_time_ms"].to_numpy(), dtype=np.int64)
     x_ts = np.asarray(df["exit_ts_ms"].to_numpy(), dtype=np.int64)
     dates = np.asarray(df["source_date"].to_numpy(), dtype=np.object_)
@@ -1601,12 +1601,7 @@ def compare_batch_vs_online_rls(
     if not half_lives_sec:
         raise ValueError("half_lives_sec cannot be empty")
 
-    x_all = np.ascontiguousarray(
-        np.column_stack(
-            [np.asarray(df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-        ),
-        dtype=np.float64,
-    )
+    x_all = _feature_matrix(df, feature_cols)
     y_all = np.ascontiguousarray(np.asarray(df[target_col].cast(pl.Float64).to_numpy(), dtype=np.float64))
     d_ts_all = np.ascontiguousarray(np.asarray(df["decision_time_ms"].to_numpy(), dtype=np.int64))
     ex_ts_all = np.ascontiguousarray(np.asarray(df["exit_ts_ms"].to_numpy(), dtype=np.int64))

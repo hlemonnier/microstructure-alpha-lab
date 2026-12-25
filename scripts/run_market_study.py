@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import gc
 import hashlib
 import json
 import math
@@ -47,6 +46,7 @@ import yaml
 from numpy.typing import NDArray
 from scipy import stats
 from sklearn.linear_model import Ridge
+from sklearn.metrics import r2_score
 
 from lob_forge.binance_vision import archive_key, download_key_with_status, sha256_file
 from lob_forge.cpp_book import benchmark_l2_replay
@@ -119,7 +119,7 @@ from lob_forge.models import (
     HGBExpectedEdge,
     PurgedWalkForwardCV,
     RidgeExpectedEdge,
-    RLSModelMetrics,
+    _feature_matrix,
     _predict_3class_probs,
     compare_batch_vs_online_rls,
     long_net_edge_bps,
@@ -183,11 +183,6 @@ def _safe_spearman(x: NDArray[np.float64], y: NDArray[np.float64]) -> float:
     return val if math.isfinite(val) else 0.0
 
 
-def _resolve_path(raw: str | Path, base_dir: Path) -> Path:
-    path = Path(raw)
-    return path if path.is_absolute() else (base_dir / path)
-
-
 def _archive_path(raw_root: Path, market: str, dataset: str, symbol: str, date_value: str) -> Path:
     key = archive_key(market=market, frequency="daily", dataset=dataset, symbol=symbol, date_value=date_value)
     return raw_root / key
@@ -197,13 +192,9 @@ def _study_outputs(cfg: Mapping[str, Any], root: Path, fast: bool) -> tuple[Path
     """Keep short development runs separate from the published full study."""
     paths = cfg["paths"]
     if fast:
-        directory = _resolve_path(paths.get("fast_output_dir", "artifacts/fast"), root)
+        directory = root / paths.get("fast_output_dir", "artifacts/fast")
         return directory / "study_summary.json", directory / "figures", directory / "holdout_manifest.json"
-    return (
-        _resolve_path(paths["summary_json"], root),
-        _resolve_path(paths["figures_dir"], root),
-        _resolve_path(paths["holdout_manifest"], root),
-    )
+    return root / paths["summary_json"], root / paths["figures_dir"], root / paths["holdout_manifest"]
 
 
 def _study_dates(block: Mapping[str, Any], key: str) -> list[str]:
@@ -307,12 +298,9 @@ def ensure_archives(
             "checksum_verified": checksum_verified,
         }
 
-    records: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        for rec in executor.map(_handle_one, jobs):
-            records.append(rec)
+        records = sorted(executor.map(_handle_one, jobs), key=lambda r: r["key"])
 
-    records.sort(key=lambda r: r["key"])
     canonical_manifest = json.dumps(
         [{"key": r["key"], "bytes": r["bytes"], "sha256": r["sha256"]} for r in records],
         sort_keys=True,
@@ -487,7 +475,6 @@ def build_or_load_daily_caches(
                 "source_date": feat_df["source_date"],
             }
             for lat in latencies_ms:
-                spread_recorded = False
                 for hor in horizons_ms:
                     need_labels = lat == primary_lat
                     tgt = compute_forward_target(
@@ -504,11 +491,10 @@ def build_or_load_daily_caches(
                     target_cols[f"long_gross_{tag}"] = tgt.long_gross_bps.astype(np.float32)
                     target_cols[f"short_gross_{tag}"] = tgt.short_gross_bps.astype(np.float32)
                     target_cols[f"valid_{tag}"] = tgt.valid
-                    if not spread_recorded:
+                    if hor == horizons_ms[0]:
                         em = 0.5 * (tgt.entry_bid + tgt.entry_ask)
                         ent_sp = np.where(tgt.valid & (em > 0.0), 10_000.0 * (tgt.entry_ask - tgt.entry_bid) / em, np.nan)
                         target_cols[f"entry_spread_L{lat}"] = ent_sp.astype(np.float32)
-                        spread_recorded = True
                     if need_labels and tgt.label is not None:
                         target_cols[f"label_{tag}"] = tgt.label.astype(np.int8)
                     if lat == primary_lat and hor in {primary_taker_h, mm_alpha_h, rls_h}:
@@ -567,12 +553,9 @@ def _compute_regime_stats(
             # 1-minute subsampled realized daily volatility (%).
             stride = 60 if mid_arr.size >= 120 else max(1, mid_arr.size // 10)
             m_1m = mid_arr[::stride]
-            if m_1m.size >= 2:
-                r_1m = np.diff(m_1m) / np.where(m_1m[:-1] > 0.0, m_1m[:-1], 1.0)
-                r_1m = r_1m[np.isfinite(r_1m)]
-                daily_1m_rv[day] = float(math.sqrt(float(np.sum(r_1m * r_1m))) * 100.0)
-            else:
-                daily_1m_rv[day] = 0.0
+            r_1m = np.diff(m_1m) / np.where(m_1m[:-1] > 0.0, m_1m[:-1], 1.0)
+            r_1m = r_1m[np.isfinite(r_1m)]
+            daily_1m_rv[day] = float(math.sqrt(float(np.sum(r_1m * r_1m))) * 100.0)
 
         all_rv = np.concatenate(rv_60s_vals) if rv_60s_vals else np.empty(0, dtype=np.float64)
         all_sp = np.concatenate(spread_vals) if spread_vals else np.empty(0, dtype=np.float64)
@@ -629,9 +612,7 @@ def _evaluate_decay_surface(
     non_stale = ~np.asarray(feat_df["is_stale"].to_numpy(), dtype=np.bool_)
     dates = np.asarray(feat_df["source_date"].to_numpy(), dtype=object)
     d_ts = np.asarray(feat_df["decision_time_ms"].to_numpy(), dtype=np.int64)
-    x_all = np.column_stack(
-        [np.asarray(feat_df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(feat_df, feature_cols)
 
     is_train_date = np.isin(dates, list(train_dates)) & non_stale
     is_test_date = np.isin(dates, list(test_dates)) & non_stale
@@ -742,11 +723,9 @@ def _evaluate_frozen_holdout_taker(
     bootstrap_block_size: float,
     bootstrap_samples: int,
     seed: int,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Select threshold strictly on dev[-1], refit on purged dev, evaluate once on untouched holdout."""
-    x_all = np.column_stack(
-        [np.asarray(df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(df, feature_cols)
     d_ts = np.asarray(df["decision_time_ms"].to_numpy(), dtype=np.int64)
     x_ts = np.asarray(df["exit_ts_ms"].to_numpy(), dtype=np.int64)
     dates = np.asarray(df["source_date"].to_numpy(), dtype=object)
@@ -785,7 +764,6 @@ def _evaluate_frozen_holdout_taker(
     ho_lg_pred, ho_sg_pred = frozen_model.predict_gross_bps(x_all[ho_idx])
 
     summaries: list[dict[str, Any]] = []
-    rc_by_fee: dict[str, Any] = {}
     for fee_bps in fee_grid:
         va_net_l = long_net_edge_bps(va_lg_pred, fee_bps)
         va_net_s = short_net_edge_bps(va_sg_pred, fee_bps)
@@ -843,7 +821,6 @@ def _evaluate_frozen_holdout_taker(
             samples=min(1000, bootstrap_samples),
             seed=seed,
         )
-        rc_by_fee[f"{fee_bps:.2f}"] = asdict(rc)
 
         traded = chosen_side != 0
         n_trades = int(np.sum(traded))
@@ -896,7 +873,7 @@ def _evaluate_frozen_holdout_taker(
                 "reality_check_p_value": rc.p_value,
             }
         )
-    return summaries, rc_by_fee
+    return summaries
 
 
 def run_study_a(
@@ -996,7 +973,7 @@ def run_study_a(
             else:
                 dev_wf_results[model_name] = []
 
-            ho_summaries, _ = _evaluate_frozen_holdout_taker(
+            ho_summaries = _evaluate_frozen_holdout_taker(
                 taker_df,
                 full_cols,
                 dev_dates=dev_dates,
@@ -1044,10 +1021,6 @@ def run_study_a(
     }
 
 
-def _rls_metrics_dict(m: RLSModelMetrics) -> dict[str, Any]:
-    return asdict(m)
-
-
 def run_study_a_online_rls(
     cfg: Mapping[str, Any],
     *,
@@ -1076,8 +1049,6 @@ def run_study_a_online_rls(
         t0 = time.perf_counter()
         feat_df, tgt_df = _load_symbol_frames(processed_root, sym, all_dates)
         full_cols = _full_causal_feature_cols(sym)
-        if f"mid_ret_{tag}" not in tgt_df.columns:
-            continue
 
         d_ts_raw = np.asarray(feat_df["decision_time_ms"].to_numpy(), dtype=np.int64)
         valid_raw = np.asarray(tgt_df[f"valid_{tag}"].to_numpy(), dtype=np.bool_)
@@ -1127,9 +1098,9 @@ def run_study_a_online_rls(
             if dev_comp.best_online_rls.half_life_seconds is not None:
                 dev_selected_hl = float(dev_comp.best_online_rls.half_life_seconds)
             dev_summary = {
-                "batch_ridge": _rls_metrics_dict(dev_comp.batch_ridge),
-                "online_rls": [_rls_metrics_dict(m) for m in dev_comp.online_rls],
-                "best_online_rls": _rls_metrics_dict(dev_comp.best_online_rls),
+                "batch_ridge": asdict(dev_comp.batch_ridge),
+                "online_rls": [asdict(m) for m in dev_comp.online_rls],
+                "best_online_rls": asdict(dev_comp.best_online_rls),
                 "dev_selected_half_life_sec": dev_selected_hl,
             }
 
@@ -1186,10 +1157,10 @@ def run_study_a_online_rls(
             "dev_walk_forward": dev_summary,
             "dev_selected_half_life_sec": dev_selected_hl,
             "holdout": {
-                "batch_ridge": _rls_metrics_dict(ho_comp.batch_ridge),
-                "online_rls": [_rls_metrics_dict(m) for m in ho_comp.online_rls],
-                "best_online_rls": _rls_metrics_dict(ho_comp.best_online_rls),
-                "dev_selected_online_rls": _rls_metrics_dict(selected_ho_metric),
+                "batch_ridge": asdict(ho_comp.batch_ridge),
+                "online_rls": [asdict(m) for m in ho_comp.online_rls],
+                "best_online_rls": asdict(ho_comp.best_online_rls),
+                "dev_selected_online_rls": asdict(selected_ho_metric),
                 "intraday_hourly_mse_diff_selected": {
                     str(hr): float(val) for hr, val in ho_comp.intraday_hourly_mse_diff.get(selected_name, {}).items()
                 },
@@ -1239,9 +1210,7 @@ def _train_causal_alpha_for_dates(
     y_all = np.asarray(tgt_df[f"mid_ret_{alpha_tag}"].to_numpy(), dtype=np.float64)
     valid = np.asarray(tgt_df[f"valid_{alpha_tag}"].to_numpy(), dtype=np.bool_)
     vol_all = np.asarray(feat_df["rv_60s_bps"].cast(pl.Float64).fill_nan(0.0).fill_null(0.0).to_numpy(), dtype=np.float64)
-    x_all = np.column_stack(
-        [np.asarray(feat_df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in feature_cols]
-    )
+    x_all = _feature_matrix(feat_df, feature_cols)
 
     eval_mask_any = np.isin(dates, list(eval_dates))
     eval_start_ts = int(np.min(d_ts[eval_mask_any]))
@@ -1265,12 +1234,6 @@ def _train_causal_alpha_for_dates(
             vol_bps=np.ascontiguousarray(vol_all[m], dtype=np.float64),
         )
     return streams
-
-
-def _mm_result_summary(res: MarketMakerResult) -> dict[str, Any]:
-    raw = res.to_dict()
-    raw.pop("fill_records", None)
-    return raw
 
 
 def _hourly_paired_stats(
@@ -1517,7 +1480,6 @@ def run_study_b(
                     sig,
                     base_config=base_cfg_primary,
                     strategies=("naive_mm", "inventory_mm", "alpha_skew_mm"),
-                    return_fills=True,
                 )
                 for k, v in res_map.items():
                     dev_sessions[k].append(v)
@@ -1558,7 +1520,6 @@ def run_study_b(
                     sig_full,
                     base_config=lat_cfg,
                     strategies=("naive_mm", "inventory_mm", "alpha_skew_mm"),
-                    return_fills=True,
                 )
                 for k, v in res_map.items():
                     ho_sessions_by_lat[lat][k].append(v)
@@ -1579,7 +1540,7 @@ def run_study_b(
                 markout_horizons_ms=markout_horizons,
                 initial_capital=max(50_000.0, max_inv_notional * 2.0),
             )
-            ho_sessions_perp_only.append(simulate_market_maker(prep_full, perp_cfg, sig_perp, return_fills=True))
+            ho_sessions_perp_only.append(simulate_market_maker(prep_full, perp_cfg, sig_perp))
             del q_day, t_day, raw_day, prep_full
 
         dev_agg = {k: aggregate_market_maker_sessions(v) for k, v in dev_sessions.items() if v}
@@ -1589,7 +1550,7 @@ def run_study_b(
         for lat in latency_stress_list:
             lat_key = f"{lat}ms"
             agg_map = {k: aggregate_market_maker_sessions(v) for k, v in ho_sessions_by_lat[lat].items()}
-            ho_agg_by_lat[lat_key] = {k: _mm_result_summary(v) for k, v in agg_map.items()}
+            ho_agg_by_lat[lat_key] = {k: v.to_dict() for k, v in agg_map.items()}
 
             fee_sweeps_holdout[lat_key] = {}
             for strat_name, sessions in ho_sessions_by_lat[lat].items():
@@ -1639,9 +1600,9 @@ def run_study_b(
             "lot_size": lot_size,
             "dev_calibrated_params": best_params,
             "dev_alpha_std_bps": alpha_std,
-            "dev_walk_forward_primary": {k: _mm_result_summary(v) for k, v in dev_agg.items()},
+            "dev_walk_forward_primary": {k: v.to_dict() for k, v in dev_agg.items()},
             "holdout_by_latency": ho_agg_by_lat,
-            "holdout_perp_only_alpha": _mm_result_summary(ho_perp_only_alpha),
+            "holdout_perp_only_alpha": ho_perp_only_alpha.to_dict(),
             "holdout_fee_sweep": fee_sweeps_holdout,
             "holdout_paired_inference": {
                 "alpha_vs_naive": _hourly_paired_stats(
@@ -1798,7 +1759,6 @@ def run_study_b2_mm_frontier(
             purge_tail_ms=60_000,
         )
         del cal_train_streams
-        gc.collect()
 
         cal_raw = RawTickStream.from_streams(
             read_book_ticker(_archive_path(raw_root, perp_market, str(ds_cfg["perp_quotes"]), sym, cal_day)),
@@ -1866,7 +1826,6 @@ def run_study_b2_mm_frontier(
                 best_hyst = hyst_ov
 
         del cal_raw, prep_cal, cal_sig_ev
-        gc.collect()
 
         # Refit frozen holdout event-driven alpha strictly on trailing dev days (zero holdout leakage).
         ho_train_days = list(dev_dates[-3:]) if len(dev_dates) >= 3 else list(dev_dates)
@@ -1885,7 +1844,6 @@ def run_study_b2_mm_frontier(
             purge_tail_ms=60_000,
         )
         del ho_train_streams
-        gc.collect()
 
         base_cfg = MarketMakerConfig(
             strategy="queue_preserve_mm",
@@ -2107,9 +2065,7 @@ def run_study_c(
         y_tr = y_all[tr_mask]
         y_te = y_all[ho_mask_all]
         for set_name, cols in feature_sets.items():
-            x_mat = np.column_stack(
-                [np.asarray(feat_df[col].cast(pl.Float64).to_numpy(), dtype=np.float64) for col in cols]
-            )
+            x_mat = _feature_matrix(feat_df, cols)
             metrics, preds = _eval_feature_set_oos(x_mat[tr_mask], y_tr, x_mat[ho_mask_all], y_te)
             ablation_metrics[set_name] = metrics
             preds_by_set[set_name] = preds
@@ -2196,7 +2152,7 @@ def run_study_d_real_l2(
     if not isinstance(sd, Mapping) or not sd.get("enabled", True):
         return None
     t0 = time.perf_counter()
-    processed_l2 = _resolve_path(str(sd.get("processed_dir", "data/processed/l2")), root)
+    processed_l2 = root / sd.get("processed_dir", "data/processed/l2")
     max_events = int(sd["fast_max_events_per_archive"]) if fast and sd.get("fast_max_events_per_archive") else None
     l2_cfg = L2StudyConfig(
         source_id=str(sd.get("source_id", "bybit")),
@@ -2254,8 +2210,6 @@ def _downsample_portfolio_series(res: PortfolioMMResult, max_points: int = 144) 
     delta = res.sampled_net_beta_delta_usd
     gross = res.sampled_gross_inventory_usd
     n = len(ts)
-    if n == 0:
-        return {"elapsed_hours": [], "equity_usd": [], "drawdown_usd": [], "net_beta_delta_usd": [], "gross_inventory_usd": []}
     step = max(1, n // max_points)
     idxs = list(range(0, n, step))
     if idxs[-1] != n - 1:
@@ -2335,11 +2289,6 @@ def run_study_e_portfolio_mm(
         dev_beta_sessions.append(sess)
 
     beta_interval_ms = int(se.get("beta_return_interval_ms", 60_000))
-    # For short synthetic tests (< 10 minutes per day), adapt interval if needed.
-    first_h = dev_beta_sessions[0][hedge_symbol]
-    span_ms = int(first_h.quote_ts_ms[-1] - first_h.quote_ts_ms[0]) if len(first_h.quote_ts_ms) >= 2 else 0
-    if span_ms > 0 and span_ms < beta_interval_ms * 10:
-        beta_interval_ms = max(1000, span_ms // 20)
     beta_est = estimate_causal_betas(
         dev_beta_sessions,
         hedge_symbol=hedge_symbol,
@@ -2506,28 +2455,16 @@ def run_study_e_portfolio_mm(
 
 
 def _run_queue_rebate_day_worker(task: dict[str, Any]) -> tuple[str, str, str, MMQueueRebateFrontierResult]:
-    reg_id: str = task["reg_id"]
-    sym: str = task["symbol"]
-    day: str = task["day"]
-    q_path = Path(task["q_path"])
-    t_path = Path(task["t_path"])
-    weights: EventDrivenAlphaWeights = task["weights"]
-    base_cfg: MarketMakerConfig = task["base_cfg"]
-    q_scales: tuple[float, ...] = task["queue_scales"]
-    fee_tiers: tuple[float, ...] = task["maker_fee_tiers_bps"]
-    markout_h: int = task["markout_horizon_ms"]
-
-    raw_day = RawTickStream.from_streams(read_book_ticker(q_path), read_agg_trades(t_path))
-    sig_ev = predict_event_driven_alpha(raw_day, weights)
+    raw_day = RawTickStream.from_streams(read_book_ticker(Path(task["q_path"])), read_agg_trades(Path(task["t_path"])))
     frontier = run_mm_queue_rebate_frontier(
         raw_day,
-        base_config=base_cfg,
-        signals=sig_ev,
-        queue_scales=q_scales,
-        maker_fee_tiers_bps=fee_tiers,
-        markout_horizon_ms=markout_h,
+        base_config=task["base_cfg"],
+        signals=predict_event_driven_alpha(raw_day, task["weights"]),
+        queue_scales=task["queue_scales"],
+        maker_fee_tiers_bps=task["maker_fee_tiers_bps"],
+        markout_horizon_ms=task["markout_horizon_ms"],
     )
-    return reg_id, sym, day, frontier
+    return task["reg_id"], task["symbol"], task["day"], frontier
 
 
 def run_queue_rebate_frontier(
@@ -2745,11 +2682,7 @@ def run_study_f_dislocation_alpha(
         raw_by_sym_day: dict[str, dict[str, tuple[QuoteTickStream, TradeTickStream]]] = {}
 
         for sym in symbols:
-            fdf, tdf = _load_symbol_frames(processed_root, sym, all_dates)
-            joined_f = fdf.sort("decision_time_ms")
-            joined_t = tdf.sort("decision_time_ms")
-            feat_by_sym[sym] = joined_f
-            tgt_by_sym[sym] = joined_t
+            feat_by_sym[sym], tgt_by_sym[sym] = _load_symbol_frames(processed_root, sym, all_dates)
 
             raw_day_map: dict[str, tuple[QuoteTickStream, TradeTickStream]] = {}
             q_parts: list[ExecutableQuoteGrid] = []
@@ -2759,11 +2692,7 @@ def run_study_f_dislocation_alpha(
                 q_stream = read_book_ticker(q_path)
                 t_stream = read_agg_trades(t_path)
                 raw_day_map[d] = (q_stream, t_stream)
-                day_ts = (
-                    joined_f.filter(pl.col("source_date") == d)["decision_time_ms"]
-                    .to_numpy()
-                    .astype(np.int64)
-                )
+                day_ts = feat_by_sym[sym].filter(pl.col("source_date") == d)["decision_time_ms"].to_numpy().astype(np.int64)
                 q_parts.append(extract_executable_quotes_at_latency(day_ts, q_stream, latency_ms=lat_ms))
 
             raw_by_sym_day[sym] = raw_day_map
@@ -2869,18 +2798,12 @@ def run_study_f_dislocation_alpha(
             y1_ho = y_fast_all[ho_idx]
             ok60 = np.isfinite(y60_ho) & np.isfinite(p60_ho)
             ok1 = np.isfinite(y1_ho) & np.isfinite(p1_ho)
-            ss_tot60 = float(np.sum((y60_ho[ok60] - np.mean(y60_ho[ok60])) ** 2)) if int(np.sum(ok60)) > 2 else 0.0
-            r2_60 = (
-                1.0 - float(np.sum((y60_ho[ok60] - p60_ho[ok60]) ** 2)) / ss_tot60
-                if ss_tot60 > 1e-12
-                else 0.0
-            )
             top_idx = np.argsort(np.abs(frozen_model.slow_coef))[::-1][:5]
             model_diagnostics[sym] = {
                 "n_train_purged_dev": int(frozen_model.n_train_slow),
                 "holdout_fast_ic": _safe_pearson(p1_ho[ok1], y1_ho[ok1]) if int(np.sum(ok1)) > 2 else 0.0,
                 "holdout_slow_ic": _safe_pearson(p60_ho[ok60], y60_ho[ok60]) if int(np.sum(ok60)) > 2 else 0.0,
-                "holdout_slow_r2": float(r2_60),
+                "holdout_slow_r2": float(r2_score(y60_ho[ok60], p60_ho[ok60])) if int(np.sum(ok60)) > 2 else 0.0,
                 "holdout_p60_std_bps": float(np.std(p60_ho[ok60])) if int(np.sum(ok60)) > 2 else 0.0,
                 "top_slow_drivers": [
                     {"feature": frozen_model.slow_feature_names[int(j)], "coef": float(frozen_model.slow_coef[int(j)])}
@@ -4213,8 +4136,8 @@ def run_study_from_config(
     cfg: dict[str, Any] = yaml.safe_load(raw_config)
     root = base_dir.resolve() if base_dir is not None else REPO_ROOT
 
-    raw_root = _resolve_path(cfg["paths"]["raw_data_dir"], root)
-    processed_root = _resolve_path(cfg["paths"]["processed_data_dir"], root)
+    raw_root = root / cfg["paths"]["raw_data_dir"]
+    processed_root = root / cfg["paths"]["processed_data_dir"]
     default_summary, default_figures, holdout_manifest_path = _study_outputs(cfg, root, fast)
     summary_path = output_summary or default_summary
     figs_path = figures_dir or default_figures
@@ -4293,31 +4216,16 @@ def run_study_from_config(
         )
         st_c = run_study_c(cfg, processed_root=processed_root, dev_dates=r_dev, holdout_dates=r_ho, regime_tag=reg_id)
 
+        entry = {**rinfo, "regime_stats": reg_stats}
         if is_primary:
             primary_study_a = st_a
             primary_study_a_rls = st_rls
             primary_study_b = st_b
             primary_study_c = st_c
-            multi_regime_out[reg_id] = {
-                "label": rinfo["label"],
-                "rationale": rinfo["rationale"],
-                "dev_dates": r_dev,
-                "holdout_dates": r_ho,
-                "regime_stats": reg_stats,
-                "study_ref": "top_level",
-            }
+            entry["study_ref"] = "top_level"
         else:
-            multi_regime_out[reg_id] = {
-                "label": rinfo["label"],
-                "rationale": rinfo["rationale"],
-                "dev_dates": r_dev,
-                "holdout_dates": r_ho,
-                "regime_stats": reg_stats,
-                "study_a": st_a,
-                "online_rls": st_rls,
-                "study_b": st_b,
-                "study_c": st_c,
-            }
+            entry |= {"study_a": st_a, "online_rls": st_rls, "study_b": st_b, "study_c": st_c}
+        multi_regime_out[reg_id] = entry
 
     # 3. Study B2: Event-driven alpha, queue-preserving hysteresis, latency frontier & Pareto sweep.
     study_b2 = run_study_b2_mm_frontier(
@@ -4479,8 +4387,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         regimes = _extract_regimes(cfg, mode)
         _check_refresh(summary, mode, regimes, hashlib.sha256(raw_config).hexdigest())
-        raw_root = _resolve_path(cfg["paths"]["raw_data_dir"], REPO_ROOT)
-        processed_root = _resolve_path(cfg["paths"]["processed_data_dir"], REPO_ROOT)
+        raw_root = REPO_ROOT / cfg["paths"]["raw_data_dir"]
+        processed_root = REPO_ROOT / cfg["paths"]["processed_data_dir"]
         qr_frontier = run_queue_rebate_frontier(cfg, raw_root=raw_root, regimes=regimes, workers=max(1, int(args.workers)))
         if qr_frontier is not None and isinstance(summary.get("study_b2_mm_frontier"), dict):
             summary["study_b2_mm_frontier"]["queue_rebate_frontier"] = _sanitize_json(qr_frontier)

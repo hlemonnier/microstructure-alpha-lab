@@ -2062,7 +2062,6 @@ def compare_mm_strategies(
     *,
     base_config: MarketMakerConfig,
     strategies: tuple[str, ...] = ("naive_mm", "inventory_mm", "alpha_skew_mm"),
-    return_fills: bool = False,
 ) -> dict[str, MarketMakerResult]:
     """Run clean A/B attribution across strategies on the exact same prepared tick stream."""
     prepared = (
@@ -2105,7 +2104,7 @@ def compare_mm_strategies(
             vol_spread_mult=base_config.vol_spread_mult,
             min_spread_bps=base_config.min_spread_bps,
         )
-        results[strategy] = _simulate_with_buffers(buffers, cfg, signals=signals, return_fills=return_fills)
+        results[strategy] = _simulate_with_buffers(buffers, cfg, signals=signals)
     return results
 
 
