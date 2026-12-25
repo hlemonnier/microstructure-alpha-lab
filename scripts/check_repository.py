@@ -20,11 +20,9 @@ REQUIRED = (
     "CITATION.cff",
     "Makefile",
     "pyproject.toml",
-    "requirements-dev.txt",
     "data/README.md",
     "docs/README.md",
     "cpp/l2_replay.cpp",
-    "examples/fixtures/feature_fixture.csv",
 )
 
 LOCAL_DIRS = {

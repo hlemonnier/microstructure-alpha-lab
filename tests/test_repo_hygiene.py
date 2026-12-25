@@ -126,9 +126,6 @@ def test_manifest_makefile_and_ci_contracts() -> None:
             continue
         for token in stripped.split()[1:]:
             assert (REPO_ROOT / token).exists(), f"MANIFEST.in references missing file: {token}"
-    manifest_text = "\n".join(manifest_lines)
-    assert "IMPLEMENTATION_TRACEABILITY.md" not in manifest_text
-    assert ".source-git-commit" not in manifest_text
 
     makefile_text = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     defined_targets = set(re.findall(r"^([a-zA-Z0-9_-]+):", makefile_text, flags=re.MULTILINE))

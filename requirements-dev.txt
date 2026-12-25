@@ -1,3 +1,0 @@
-# Full development environment (core numerical stack + lint/type/test/build tools).
-# Install with: pip install -r requirements-dev.txt
--e .[dev]
