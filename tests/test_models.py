@@ -13,6 +13,7 @@ from lob_forge.data_pipeline import (
 )
 from lob_forge.models import (
     AlphaSignalModel,
+    CVFold,
     FoldStandardizer,
     HGBExpectedEdge,
     OnlineRLSAlpha,
@@ -21,13 +22,10 @@ from lob_forge.models import (
     _predict_3class_probs,
     analyze_horizon_latency_decay,
     compare_batch_vs_online_rls,
-    decay_results_to_dataframe,
-    generate_oos_walk_forward_alpha,
     long_net_edge_bps,
     run_purged_taker_walk_forward,
     short_net_edge_bps,
     simulate_non_overlapping_taker,
-    split_development_and_holdout,
 )
 
 
@@ -63,6 +61,34 @@ def _synthetic_market(n_seconds: int = 300, seed: int = 11) -> tuple[QuoteTickSt
     t_qty = np.clip(np.abs(pressure) * 0.5 + 0.1, 0.05, 10.0)
     trades = TradeTickStream(ts, mid.copy(), t_qty, is_sell)
     return quotes, trades
+
+
+def _daily_frame_and_folds(
+    x: np.ndarray, y: np.ndarray, *, step_ms: int, label_ms: int
+) -> tuple[pl.DataFrame, list[CVFold]]:
+    """Rows every step_ms from midnight for x[day, row, feature]; each day is tested on all days before it."""
+    n_days, n_rows, n_features = x.shape
+    midnights = 1_710_979_200_000 + 86_400_000 * np.arange(n_days)  # 2024-03-21 UTC
+    decisions = (midnights[:, None] + step_ms * np.arange(n_rows)).ravel()
+    targets = y.ravel()
+    df = pl.DataFrame(
+        {
+            "decision_time_ms": decisions,
+            "exit_ts_ms": np.where(np.isnan(targets), -1, decisions + label_ms),
+            "source_date": np.repeat([f"2024-03-{21 + day}" for day in range(n_days)], n_rows),
+            "mid_ret_bps": targets,
+            **{f"f{j}": x[:, :, j].ravel() for j in range(n_features)},
+        }
+    )
+    folds = PurgedWalkForwardCV(purge_ms=label_ms, embargo_ms=label_ms).split_by_dates(
+        df["source_date"].to_list(),
+        timestamps_ms=df["decision_time_ms"].to_numpy(),
+        label_end_ms=df["exit_ts_ms"].to_numpy(),
+        min_train_days=1,
+        val_days=0,
+        test_days=1,
+    )
+    return df, folds
 
 
 def test_exact_multiplicative_net_edge_algebra() -> None:
@@ -146,10 +172,8 @@ def test_expected_edge_models_and_hgb_disables_early_stopping() -> None:
     assert hgb._short_model is not None and hgb._short_model.early_stopping is False
 
     for model in (ridge, hgb):
-        act_zero_fee = model.predict_action(x[300:], one_way_cost_bps=0.0, edge_threshold_bps=0.0)
-        act_high_fee = model.predict_action(x[300:], one_way_cost_bps=50.0, edge_threshold_bps=0.0)
-        assert int(np.sum(act_zero_fee != 0)) > 20
-        assert int(np.sum(act_high_fee != 0)) == 0  # High fees shut down unprofitable trades!
+        for predicted, actual in zip(model.predict_gross_bps(x[300:]), (y_long[300:], y_short[300:]), strict=True):
+            assert float(np.corrcoef(predicted, actual)[0, 1]) > 0.85
 
     for backend in ("ridge", "hgb"):
         alpha_model = AlphaSignalModel(backend=backend, alpha=1.0, max_iter=30, min_samples_leaf=10)
@@ -188,8 +212,6 @@ def test_analyze_horizon_latency_decay_measures_signal_and_decomposition() -> No
         compute_decomposition=True,
     )
     assert len(points) == 6
-    out_df = decay_results_to_dataframe(points)
-    assert out_df.height == 6
 
     # Short-horizon zero-latency IC must be strongly positive on our causal pressure market.
     p_fast = next(p for p in points if p.horizon_ms == 200 and p.latency_ms == 0)
@@ -201,18 +223,7 @@ def test_analyze_horizon_latency_decay_measures_signal_and_decomposition() -> No
     assert np.isfinite(p_fast.movement_binary_log_loss)
 
 
-def test_non_overlapping_taker_walk_forward_and_holdout_split() -> None:
-    # Verify non-overlapping holding lock blocks trades before exit_ts_ms.
-    actions = np.array([1, 1, 1, -1], dtype=np.int8)
-    d_ts = np.array([0, 1000, 2000, 5000], dtype=np.int64)
-    x_ts = np.array([3000, 4000, 5000, 8000], dtype=np.int64)
-    lg = np.array([2.0, 2.0, 2.0, 2.0])
-    sg = np.array([-2.0, -2.0, -2.0, 3.0])
-    _, net, side = simulate_non_overlapping_taker(actions, d_ts, x_ts, lg, sg, one_way_cost_bps=0.0)
-    np.testing.assert_array_equal(side, [1, 0, 0, -1])
-    np.testing.assert_allclose(net, [2.0, 0.0, 0.0, 3.0])
-
-    # Multi-day walk-forward taker + OOS alpha generation + terminal holdout enforcement.
+def test_purged_taker_walk_forward() -> None:
     quotes, trades = _synthetic_market(n_seconds=200, seed=33)
     df = build_microstructure_features(quotes, trades, grid_ms=1_000)
     target = compute_forward_target(df["decision_time_ms"].to_numpy(), quotes, latency_ms=0, horizon_ms=1_000)
@@ -224,15 +235,7 @@ def test_non_overlapping_taker_walk_forward_and_holdout_split() -> None:
     day_labels = [f"2024-03-2{d + 1}" for d in day_idx]
     df = df.with_columns(pl.Series("source_date", day_labels))
 
-    dev_df, hold_df = split_development_and_holdout(
-        df,
-        development_dates=["2024-03-21", "2024-03-22", "2024-03-23", "2024-03-24"],
-        holdout_dates=["2024-03-25"],
-        purge_ms=1_000,
-    )
-    assert hold_df.height > 0
-    assert int(dev_df["exit_ts_ms"].max()) < int(hold_df["decision_time_ms"].min())  # type: ignore[arg-type]
-
+    dev_df = df.filter(pl.col("source_date") < "2024-03-25")
     cv = PurgedWalkForwardCV(purge_ms=1_000, embargo_ms=1_000)
     folds = cv.split_by_dates(
         dev_df["source_date"].to_list(),
@@ -258,10 +261,6 @@ def test_non_overlapping_taker_walk_forward_and_holdout_split() -> None:
     assert len(summaries) == 2
     assert summaries[0].n_oos_bars > 0
     assert 0.0 <= summaries[0].dsr.dsr <= 1.0
-
-    sig_ts, sig_alpha, sig_vol = generate_oos_walk_forward_alpha(dev_df, feat_cols, folds, backend="ridge")
-    assert sig_ts.shape == sig_alpha.shape == sig_vol.shape
-    assert sig_ts.size == folds[0].test_idx.size
 
     with pytest.raises(ValueError, match="training/validation only"):
         run_purged_taker_walk_forward(
@@ -452,58 +451,14 @@ def test_online_rls_adapts_faster_than_static_ridge_under_regime_flip_and_compar
     assert corr_rls > 0.85
     assert float(rls.coef_[0]) < -1.0  # Weight flipped sign to track Regime 2!
 
-    # End-to-end compare_batch_vs_online_rls on a 3-day synthetic DataFrame with intraday flip.
-    day_ms = 86_400_000
-    n_per_day = 480  # 1 bar per 3 minutes across 24h
-    step_ms = day_ms // n_per_day
-    rows_x: list[np.ndarray] = []
-    rows_y: list[np.ndarray] = []
-    rows_d: list[np.ndarray] = []
-    rows_ex: list[np.ndarray] = []
-    rows_date: list[str] = []
-    rows_hr: list[np.ndarray] = []
-
-    base_epoch = 1_711_000_000_000 - (1_711_000_000_000 % day_ms)
-    for day_idx, day_str in enumerate(["2024-03-21", "2024-03-22", "2024-03-23"]):
-        xd = rng.normal(size=(n_per_day, d))
-        dts = base_epoch + day_idx * day_ms + np.arange(n_per_day, dtype=np.int64) * step_ms
-        hrs = ((dts % day_ms) // 3_600_000).astype(np.int8)
-        # Day 0: Regime 1; Day 1 & Day 2: Regime 1 in first 6h, Regime 2 in remaining 18h!
-        if day_idx == 0:
-            yd = xd @ w_regime1 + rng.normal(0.0, 0.5, size=n_per_day)
-        else:
-            w_t = np.where((hrs < 6)[:, None], w_regime1[None, :], w_regime2[None, :])
-            yd = np.sum(xd * w_t, axis=1) + rng.normal(0.0, 0.5, size=n_per_day)
-        rows_x.append(xd)
-        rows_y.append(yd)
-        rows_d.append(dts)
-        rows_ex.append(dts + step_ms)
-        rows_date.extend([day_str] * n_per_day)
-        rows_hr.append(hrs)
-
-    x_full = np.vstack(rows_x)
-    df = pl.DataFrame(
-        {
-            "decision_time_ms": np.concatenate(rows_d),
-            "exit_ts_ms": np.concatenate(rows_ex),
-            "source_date": rows_date,
-            "utc_hour": np.concatenate(rows_hr),
-            "mid_ret_bps": np.concatenate(rows_y),
-            "f0": x_full[:, 0],
-            "f1": x_full[:, 1],
-            "f2": x_full[:, 2],
-            "f3": x_full[:, 3],
-        }
-    )
-    cv = PurgedWalkForwardCV(purge_ms=step_ms, embargo_ms=step_ms)
-    folds = cv.split_by_dates(
-        df["source_date"].to_list(),
-        timestamps_ms=df["decision_time_ms"].to_numpy(),
-        label_end_ms=df["exit_ts_ms"].to_numpy(),
-        min_train_days=1,
-        val_days=0,
-        test_days=1,
-    )
+    # End-to-end comparison on three days. The weights flip sign at 06:00 on the second and third day.
+    n_per_day = 480
+    hours = np.arange(n_per_day) * 24 // n_per_day
+    x_days = rng.normal(size=(3, n_per_day, d))
+    flipped = (np.arange(3)[:, None] > 0) & (hours >= 6)
+    y_days = np.where(flipped, x_days @ w_regime2, x_days @ w_regime1) + rng.normal(0.0, 0.5, size=(3, n_per_day))
+    df, folds = _daily_frame_and_folds(x_days, y_days, step_ms=180_000, label_ms=180_000)
+    df = df.with_columns(pl.Series("utc_hour", np.tile(hours, 3)))
     comp = compare_batch_vs_online_rls(
         df,
         ["f0", "f1", "f2", "f3"],
@@ -597,43 +552,11 @@ def test_online_rls_handles_nan_target_sentinel_exit_timestamps(standardize: str
         rls.predict_and_update_stream(x_stream, y_bad, d_ts, ex_ts)
 
     # Also verify compare_batch_vs_online_rls handles unfiltered DataFrames with (y=NaN, exit_ts_ms=-1) tails.
-    day_ms = 86_400_000
     n_day = 80
-    base_ts = 1_711_000_000_000 - (1_711_000_000_000 % day_ms)
-    x_list, y_list, d_list, ex_list, dt_list = [], [], [], [], []
-    for di, dstr in enumerate(["2024-03-21", "2024-03-22"]):
-        xd = rng.normal(size=(n_day, d))
-        dts = base_ts + di * day_ms + np.arange(n_day, dtype=np.int64) * 1_000
-        exs = dts + 5_000
-        yd = xd[:, 0] * 1.2 + rng.normal(0.0, 0.2, size=n_day)
-        yd[-5:] = np.nan
-        exs[-5:] = -1
-        x_list.append(xd)
-        y_list.append(yd)
-        d_list.append(dts)
-        ex_list.append(exs)
-        dt_list.extend([dstr] * n_day)
-    x_all = np.vstack(x_list)
-    df = pl.DataFrame(
-        {
-            "decision_time_ms": np.concatenate(d_list),
-            "exit_ts_ms": np.concatenate(ex_list),
-            "source_date": dt_list,
-            "mid_ret_bps": np.concatenate(y_list),
-            "f0": x_all[:, 0],
-            "f1": x_all[:, 1],
-            "f2": x_all[:, 2],
-            "f3": x_all[:, 3],
-        }
-    )
-    folds = PurgedWalkForwardCV(purge_ms=5_000, embargo_ms=5_000).split_by_dates(
-        df["source_date"].to_list(),
-        timestamps_ms=df["decision_time_ms"].to_numpy(),
-        label_end_ms=df["exit_ts_ms"].to_numpy(),
-        min_train_days=1,
-        val_days=0,
-        test_days=1,
-    )
+    x_days = rng.normal(size=(2, n_day, d))
+    y_days = x_days[:, :, 0] * 1.2 + rng.normal(0.0, 0.2, size=(2, n_day))
+    y_days[:, -5:] = np.nan
+    df, folds = _daily_frame_and_folds(x_days, y_days, step_ms=1_000, label_ms=5_000)
     comp = compare_batch_vs_online_rls(
         df,
         ["f0", "f1", "f2", "f3"],

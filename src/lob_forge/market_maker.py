@@ -108,7 +108,7 @@ class AlphaSignalStream:
         cls,
         arrays: tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64] | None],
     ) -> AlphaSignalStream:
-        """Build directly from `models.generate_oos_walk_forward_alpha(...)` output."""
+        """Build from `(signal_ts_ms, alpha_bps, vol_bps)` arrays."""
         sig_ts, alpha, vol = arrays
         return cls(
             signal_ts_ms=np.asarray(sig_ts, dtype=np.int64),

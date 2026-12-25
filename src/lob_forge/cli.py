@@ -63,7 +63,6 @@ from lob_forge.models import (
     AlphaBackend,
     PurgedWalkForwardCV,
     analyze_horizon_latency_decay,
-    decay_results_to_dataframe,
     run_purged_taker_walk_forward,
 )
 from lob_forge.portfolio_mm import (
@@ -305,7 +304,7 @@ def _cmd_horizon_decay(args: argparse.Namespace) -> int:
         if args.output.suffix.lower() == ".json":
             _write_json(records, args.output)
         else:
-            _write_table(decay_results_to_dataframe(points), args.output)
+            _write_table(pl.DataFrame(records), args.output)
 
     if args.json:
         print(_dump_json(records))
