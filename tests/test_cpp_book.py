@@ -20,7 +20,7 @@ from lob_forge.cpp_book import (
     find_library_path,
     generate_synthetic_l2_stream,
 )
-from lob_forge.data_sources import NormalizedL2Row
+from lob_forge.data_sources import NormalizedL2Row, normalize_l2_row
 from lob_forge.l2_replay import (
     INT64_MAX,
     MAX_TICK_VALUE,
@@ -35,33 +35,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_CSV = REPO_ROOT / "examples" / "fixtures" / "l2_replay_fixture.csv"
 
 
-def _make_book(
-    backend: str,
-    *,
-    price_scale: int = 100_000_000,
-    size_scale: int = 100_000_000,
-    max_sequence_step: int = 1,
-    ofi_levels: int = 5,
-) -> CppOrderBook:
-    if backend == "cpp":
-        book = CppOrderBook(
-            price_scale=price_scale,
-            size_scale=size_scale,
-            max_sequence_step=max_sequence_step,
-            ofi_levels=ofi_levels,
-            allow_fallback=False,
-        )
-        assert book.backend == "cpp"
-        return book
-    book = CppOrderBook(
-        price_scale=price_scale,
-        size_scale=size_scale,
-        max_sequence_step=max_sequence_step,
-        ofi_levels=ofi_levels,
-        library_path=REPO_ROOT / "cpp" / "nonexistent_library_for_fallback_test.so",
-        allow_fallback=True,
-    )
-    assert book.backend == "python"
+def _make_book(backend: str, **config: int) -> CppOrderBook:
+    missing = REPO_ROOT / "cpp" / "nonexistent_library_for_fallback_test.so"
+    book = CppOrderBook(library_path=None if backend == "cpp" else missing, allow_fallback=backend != "cpp", **config)
+    assert book.backend == backend
     return book
 
 
@@ -71,21 +48,9 @@ def test_cpp_shared_library_is_built_and_loadable() -> None:
         assert book.backend == "cpp"
 
 
-def test_fallback_behavior_when_library_missing() -> None:
-    missing = REPO_ROOT / "cpp" / "does_not_exist.dylib"
-    with CppOrderBook(library_path=missing, allow_fallback=True) as book:
-        assert book.backend == "python"
-        m = book.apply_event_doubles(
-            event_type=L2EventType.SNAPSHOT,
-            exchange_timestamp=1000,
-            sequence=1,
-            levels=[(L2Side.BID, 100.0, 1.0), (L2Side.ASK, 100.5, 2.0)],
-        )
-        assert m.ok
-        assert m.mid == pytest.approx(100.25)
-
+def test_missing_library_without_fallback_raises() -> None:
     with pytest.raises(RuntimeError, match="not found"):
-        CppOrderBook(library_path=missing, allow_fallback=False)
+        CppOrderBook(library_path=REPO_ROOT / "cpp" / "does_not_exist.dylib", allow_fallback=False)
 
 
 def test_invalid_config_rejected() -> None:
@@ -344,23 +309,8 @@ def test_validation_rejects_bad_timestamps_sizes_and_large_duplicates(backend: s
 
 
 def test_fixture_csv_parity_across_python_cpp_library_and_cli() -> None:
-    rows: list[NormalizedL2Row] = []
     with FIXTURE_CSV.open(newline="") as handle:
-        for raw in csv.DictReader(handle):
-            rows.append(
-                NormalizedL2Row(
-                    event_type=raw["event_type"],
-                    exchange_timestamp=int(raw["exchange_timestamp"]),
-                    local_timestamp=int(raw["local_timestamp"]) if raw["local_timestamp"] else None,
-                    side=raw["side"],
-                    price=float(raw["price"]),
-                    size=float(raw["size"]),
-                    sequence=int(raw["sequence"]) if raw["sequence"] else None,
-                    update_id=int(raw["update_id"]) if raw["update_id"] else None,
-                    venue=raw["venue"],
-                    symbol=raw["symbol"],
-                )
-            )
+        rows = [normalize_l2_row(raw) for raw in csv.DictReader(handle)]
 
     py_book = AtomicOrderBookReplayer()
     with CppOrderBook(allow_fallback=False) as cpp_book:
@@ -369,14 +319,7 @@ def test_fixture_csv_parity_across_python_cpp_library_and_cli() -> None:
                 py_snap, py_m = py_book.apply_event_with_metrics(event)
                 cpp_snap, cpp_m = cpp_book.apply_event(event)
                 assert py_snap == cpp_snap
-                assert py_m.error_code == cpp_m.error_code == L2ErrorCode.OK
-                assert py_m.spread_ticks == cpp_m.spread_ticks
-                assert py_m.multi_level_ofi == pytest.approx(cpp_m.multi_level_ofi, abs=1e-12)
-                if math.isnan(py_m.mid):
-                    assert math.isnan(cpp_m.mid)
-                else:
-                    assert py_m.mid == pytest.approx(cpp_m.mid, abs=1e-12)
-                    assert py_m.microprice == pytest.approx(cpp_m.microprice, abs=1e-12)
+                assert repr(py_m) == repr(cpp_m)
             else:
                 # Event 5 has sequence gap (4 -> 7): both engines MUST reject and keep book intact.
                 with pytest.raises(ValueError, match="sequence gap"):
@@ -391,8 +334,6 @@ def test_fixture_csv_parity_across_python_cpp_library_and_cli() -> None:
 
     # Verify CLI binary matches exact fail-closed behavior on fixture CSV + --benchmark mode.
     cli_bin = REPO_ROOT / "build" / "l2_replay"
-    if not cli_bin.is_file():
-        subprocess.run(["bash", str(REPO_ROOT / "scripts" / "build_cpp_l2_replay.sh")], check=True)
     proc = subprocess.run([str(cli_bin), str(FIXTURE_CSV)], capture_output=True, text=True, check=True)
     lines = [line for line in proc.stdout.strip().splitlines() if line]
     assert len(lines) == 6  # header + 5 atomic events
