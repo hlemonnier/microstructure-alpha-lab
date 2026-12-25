@@ -62,8 +62,6 @@ def _make_csr_stream(
 def _generate_synthetic_multilevel_stream(
     *,
     duration_sec: int,
-    events_per_sec: int = 5,
-    start_ts_ms: int = 1_711_324_800_000,
     seed: int,
     inject_faults: bool = False,
 ) -> tuple[NDArray[Any], NDArray[np.uintp], NDArray[Any]]:
@@ -80,7 +78,7 @@ def _generate_synthetic_multilevel_stream(
             for side, offset in ((bid, -k), (ask, k))
         ]
 
-    n_events = duration_sec * events_per_sec
+    n_events = duration_sec * 5
     gap_at, crossed_at = (25, 50) if inject_faults else (n_events, n_events)
     events: list[tuple[int, int, int, int, list[tuple[int, int, int]]]] = []
     uid = 100
@@ -97,7 +95,7 @@ def _generate_synthetic_multilevel_stream(
             levels = _ladder(12)
         else:
             levels = [level for level in _ladder(10) if rng.random() < 0.75]
-        events.append((event_type, start_ts_ms + e * 1_000 // events_per_sec, 1_000 + 10 * e, uid, levels))
+        events.append((event_type, 1_711_324_800_000 + e * 200, 1_000 + 10 * e, uid, levels))
     return _make_csr_stream(events)
 
 
@@ -112,7 +110,6 @@ def test_cpp_vs_python_parity_on_synthetic_multilevel_stream() -> None:
     assert find_library_path() is not None, "Compiled C++17 libl2_replay shared library is required"
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=40,
-        events_per_sec=5,
         seed=11,
         inject_faults=True,
     )
@@ -136,7 +133,6 @@ def test_strict_prefix_causality_under_future_mutation() -> None:
     start_ts = 1_711_324_800_000
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=120,
-        events_per_sec=5,
         seed=19,
     )
 
@@ -246,7 +242,6 @@ def test_depth_band_ofi_decomposition_and_book_slope_math() -> None:
 def test_chunked_streaming_matches_single_batch_bit_for_bit() -> None:
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=60,
-        events_per_sec=5,
         seed=23,
     )
 
@@ -278,7 +273,6 @@ def test_chunked_streaming_matches_single_batch_bit_for_bit() -> None:
 def test_purged_oos_evaluation_zero_test_leakage_and_hac_stats() -> None:
     headers, offsets, levels = _generate_synthetic_multilevel_stream(
         duration_sec=240,
-        events_per_sec=5,
         seed=31,
     )
     out = _replay([(headers, offsets, levels)])
