@@ -9,12 +9,11 @@ rounding, or assumption that the minimum tick is the observed price grid is used
 from __future__ import annotations
 
 from fractions import Fraction
-from math import gcd
-from typing import TYPE_CHECKING, Any
+from math import lcm
+from typing import Any
 
-if TYPE_CHECKING:
-    import numpy as np
-    from numpy.typing import ArrayLike, NDArray
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 NumberLike = float | int | str
 VALID_THRESHOLD_MODES = frozenset({"half_spread", "one_tick", "zero"})
@@ -74,8 +73,6 @@ def exact_label_array(
     falling back to arbitrary-precision Python integers when int64 intermediates
     could overflow.
     """
-    import numpy as np
-
     tick = _validate_mode_tick(mode, min_tick)
     arrays = [np.asarray(value, dtype=float) for value in (entry_bid, entry_ask, future_bid, future_ask)]
     if any(arr.ndim != 1 or arr.shape != arrays[0].shape for arr in arrays):
@@ -89,9 +86,7 @@ def exact_label_array(
 
     values, inverse = np.unique(np.concatenate(arrays), return_inverse=True)
     fractions = [*(_decimal_fraction(float(val)) for val in values), tick]
-    scale = 1
-    for fraction in fractions:
-        scale = scale // gcd(scale, fraction.denominator) * fraction.denominator
+    scale = lcm(*(fraction.denominator for fraction in fractions))
     units = [fraction.numerator * (scale // fraction.denominator) for fraction in fractions]
     dtype: Any = np.int64 if max(units) <= np.iinfo(np.int64).max // 4 else object
     eb, ea, fb, fa = np.asarray(units[:-1], dtype=dtype)[inverse].reshape(4, -1)

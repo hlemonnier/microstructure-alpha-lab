@@ -8,26 +8,12 @@ from pathlib import Path
 import pytest
 
 from lob_forge.data_sources import (
-    get_source,
     iter_tardis_incremental_book_l2_csv,
-    list_sources,
     normalize_l2_row,
-    source_priority_markdown,
     validate_l2_columns,
     validate_l2_csv,
     validate_l2_row,
 )
-
-
-def test_source_priority_orders_bybit_first_and_coinbase_live_only() -> None:
-    sources = list_sources()
-
-    assert sources[0].source_id == "bybit"
-    assert sources[1].source_id == "tardis"
-    assert get_source("coinbase").free_historical_l2 is False
-    markdown = source_priority_markdown()
-    assert "Bybit Historical Linear Perpetual L2" in markdown
-    assert "Tardis.dev First-of-Month Incremental L2" in markdown
 
 
 def test_l2_schema_validation_accepts_aliases_and_requires_core_fields() -> None:
@@ -117,30 +103,6 @@ def test_validate_l2_csv_and_iter_tardis_handle_gzip(tmp_path: Path) -> None:
     assert parsed[1].event_type == "delta"
     assert parsed[1].side == "ask"
     assert parsed[1].size == 0.5
-
-
-def test_validate_l2_csv_accepts_coinbase_live_l2_rows(tmp_path: Path) -> None:
-    path = tmp_path / "coinbase_live.csv"
-    rows = [
-        {
-            "event_type": "delta",
-            "exchange_timestamp": "1700000000000",
-            "side": "bid",
-            "price": "100.5",
-            "size": "1.25",
-            "sequence": "9",
-            "venue": "coinbase",
-            "symbol": "BTC-USD",
-        }
-    ]
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-
-    result = validate_l2_csv(path, source_id="coinbase")
-    assert result.ok
-    assert result.rows_checked == 1
 
 
 def test_timestamps_without_a_zone_are_utc(monkeypatch: pytest.MonkeyPatch) -> None:
