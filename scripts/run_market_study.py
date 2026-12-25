@@ -220,13 +220,12 @@ def _study_dates(block: Mapping[str, Any], key: str) -> list[str]:
 
 def _extract_regimes(cfg: Mapping[str, Any], mode: str) -> dict[str, dict[str, Any]]:
     """Check selected windows before downloads, feature construction or partial refreshes."""
-    blocks = cfg.get("regimes") or {"volatile_2024q1": {**cfg["dates"], "label": "Primary Regime"}}
     # Validate the full schedule too, so another regime cannot expose a terminal day.
     full = _extract_regimes(cfg, "full") if mode == "fast" else {}
     regimes: dict[str, dict[str, Any]] = {}
     seen_dev: set[str] = set()
     seen_holdout: set[str] = set()
-    for reg_id, rcfg in blocks.items():
+    for reg_id, rcfg in cfg["regimes"].items():
         block = rcfg[mode]
         dev = _study_dates(block, "dev_dates")
         ho = _study_dates(block, "holdout_dates")
