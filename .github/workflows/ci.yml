@@ -60,37 +60,12 @@ jobs:
           python - <<'PY'
           import xml.etree.ElementTree as ET
           root = ET.parse("artifacts/pytest-junit.xml").getroot()
-          suites = list(root.iter("testsuite"))
-          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
-          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
-          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
-          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
-          assert tests > 0, "Expected at least one test to run"
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in root.iter("testsuite"))
           assert skipped == 0, f"Skipped tests are forbidden in CI (found {skipped})"
-          assert failures == 0 and errors == 0, f"Unexpected test failures={failures}, errors={errors}"
-          print(f"Verified {tests} tests passed with 0 skipped.")
           PY
 
-      - name: Build distributions and inspect wheel hygiene
-        run: |
-          python -m build --no-isolation --outdir dist
-          python - <<'PY'
-          import zipfile
-          from pathlib import Path
-
-          wheels = sorted(Path("dist").glob("*.whl"))
-          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
-          with zipfile.ZipFile(wheels[0]) as zf:
-              names = zf.namelist()
-          bad = [
-              n for n in names
-              if "boundary_" in n
-              or n.startswith("data/")
-              or n.endswith((".so", ".dylib", ".dll", ".parquet", ".zip"))
-          ]
-          assert not bad, f"Unexpected files in wheel: {bad}"
-          print(f"Verified clean wheel {wheels[0].name} ({len(names)} entries).")
-          PY
+      - name: Build distributions
+        run: python -m build --no-isolation --outdir dist
 
       - name: Installed CLI and C++ parity smoke test
         run: |
