@@ -1521,7 +1521,6 @@ def _compute_markout_curves_local(
     dict[int, float],
     dict[int, float],
     dict[int, int],
-    NDArray[np.float64],
 ]:
     markout_bps: dict[int, float] = {}
     adverse_selection_bps: dict[int, float] = {}
@@ -1543,7 +1542,6 @@ def _compute_markout_curves_local(
             realized_spread_bps,
             net_realized_spread_bps,
             markout_counts,
-            np.empty(0, dtype=np.float64),
         )
 
     side_f = fill_side.astype(np.float64)
@@ -1593,7 +1591,6 @@ def _compute_markout_curves_local(
         realized_spread_bps,
         net_realized_spread_bps,
         markout_counts,
-        half_spread_arr,
     )
 
 
@@ -1710,7 +1707,6 @@ def _finalize_asset_result(
         realized_spread_bps,
         net_realized_spread_bps,
         markout_counts,
-        fill_half_spread_arr,
     ) = _compute_markout_curves_local(
         raw_quote_ts_ms=st.raw.quote_ts_ms,
         raw_bid=st.raw.bid,
@@ -1731,7 +1727,6 @@ def _finalize_asset_result(
             fill_price=fill_price_arr,
             fill_qty=fill_qty_arr,
             fill_mid=fill_mid_arr,
-            fill_half_spread_bps=fill_half_spread_arr,
             fill_during_cancel_flight=fill_cxl_arr,
         )
         if return_fills

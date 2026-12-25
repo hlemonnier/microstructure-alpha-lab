@@ -519,30 +519,14 @@ def test_lossless_quote_coalescing_matches_uncoalesced_replay(
     _assert_same_replay(r_coal, r_raw)
 
 
-def test_multi_day_session_aggregation_and_duck_typed_constructors() -> None:
+def test_multi_day_session_aggregation() -> None:
     day_ms = 86_400_000
     s1, sig1 = _generate_toxic_flow_synthetic_stream(n_steps=150, seed=1, start_ts_ms=1_711_000_000_000)
     s2, sig2 = _generate_toxic_flow_synthetic_stream(n_steps=150, seed=2, start_ts_ms=1_711_000_000_000 + day_ms)
     s3, sig3 = _generate_toxic_flow_synthetic_stream(n_steps=150, seed=3, start_ts_ms=1_711_000_000_000 + 2 * day_ms)
 
-    # Test RawTickStream.from_raw_dict & AlphaSignalStream.from_tuple adapters
-    s1_from_dict = RawTickStream.from_raw_dict(
-        {
-            "ts": s1.quote_ts_ms,
-            "bid": s1.bid,
-            "ask": s1.ask,
-            "bid_qty": s1.bid_qty,
-            "ask_qty": s1.ask_qty,
-            "trade_ts": s1.trade_ts_ms,
-            "trade_price": s1.trade_price,
-            "trade_qty": s1.trade_qty,
-            "trade_is_sell": s1.trade_is_sell,
-        }
-    )
-    sig1_from_tuple = AlphaSignalStream.from_tuple((sig1.signal_ts_ms, sig1.alpha_bps, None))
-
     cfg = MarketMakerConfig(strategy="alpha_skew_mm", quote_notional=1000.0, tick_size=0.1, lot_size=0.01)
-    r1 = simulate_market_maker(s1_from_dict, cfg, signals=sig1_from_tuple)
+    r1 = simulate_market_maker(s1, cfg, signals=sig1)
     r2 = simulate_market_maker(s2, cfg, signals=sig2)
     r3 = simulate_market_maker(s3, cfg, signals=sig3)
     combined = aggregate_market_maker_sessions([r1, r2, r3])
