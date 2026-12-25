@@ -1209,12 +1209,6 @@ class OnlineRLSAlpha:
             return 0.0
         return float(self._mu_y - float(np.dot(self._theta, self._mu_z)))
 
-    @property
-    def covariance_(self) -> NDArray[np.float64]:
-        if self._p is None:
-            raise RuntimeError("OnlineRLSAlpha has not been initialized or updated yet")
-        return self._p.copy()
-
     def _init_state(self, n_features: int) -> None:
         if n_features <= 0:
             raise ValueError("n_features must be positive")
@@ -1550,20 +1544,6 @@ class OnlineRLSAlpha:
             raise ValueError(f"x must be non-empty 1D feature vector, got shape {x_row.shape}")
         self._update_row_fast(x_row, float(y), timestamp_ms, scipy_blas.dger)
         return self
-
-    def predict_one(self, x: ArrayLike) -> float:
-        """Predict target for a single feature vector using current causal weights."""
-        x_row = np.asarray(x, dtype=np.float64)
-        if x_row.ndim != 1 or x_row.size == 0:
-            raise ValueError(f"x must be non-empty 1D feature vector, got shape {x_row.shape}")
-        if self._n_features is None or self._theta is None or self._mu_z is None:
-            return 0.0
-        if int(x_row.shape[0]) != self._n_features:
-            raise ValueError(f"Expected {self._n_features} features, got {x_row.shape[0]}")
-        z = self._transform_one(x_row)
-        if self.fit_intercept:
-            return float(self._mu_y + float(np.dot(self._theta, z - self._mu_z)))
-        return float(np.dot(self._theta, z))
 
     def predict(self, x: ArrayLike) -> NDArray[np.float64]:
         """Batch-predict with current frozen causal weights (does not mutate state)."""

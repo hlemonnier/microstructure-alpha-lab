@@ -538,7 +538,7 @@ def test_online_rls_covariance_stability_in_flat_regime() -> None:
         x_flat = np.zeros(4, dtype=np.float64)
         for _ in range(400):
             rls.update(x_flat, 0.0)
-        p = rls.covariance_
+        p = rls._p
         assert bool(np.isfinite(p).all())
         assert bool(np.isfinite(rls.coef_).all())
         np.testing.assert_allclose(p, p.T, atol=1e-12)
@@ -700,7 +700,8 @@ def test_online_rls_single_predictions_use_the_current_feature_scale() -> None:
     rls = OnlineRLSAlpha(half_life_seconds=20.0, init_ridge_alpha=1.0)
 
     def _check(row: np.ndarray) -> None:
-        assert rls.predict_one(row) == pytest.approx(float(rls.predict(row[None, :])[0]), abs=1e-12)
+        single = rls.intercept_ + float(rls.coef_ @ rls._transform_one(row))
+        assert single == pytest.approx(float(rls.predict(row[None, :])[0]), abs=1e-12)
 
     for i in range(60):
         rls.update(x[i], float(y[i]), timestamp_ms=i * 1_000)
