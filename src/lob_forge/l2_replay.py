@@ -264,35 +264,6 @@ class AtomicOrderBookReplayer:
         self.events_rejected = 0
         self._last_metrics = self._build_metrics(L2ErrorCode.OK, 0.0, 0.0)
 
-    @property
-    def bids(self) -> dict[float, float]:
-        p_scale = float(self.price_scale)
-        s_scale = float(self.size_scale)
-        return {px / p_scale: sz / s_scale for px, sz in self._bid_ticks.items()}
-
-    @property
-    def asks(self) -> dict[float, float]:
-        p_scale = float(self.price_scale)
-        s_scale = float(self.size_scale)
-        return {px / p_scale: sz / s_scale for px, sz in self._ask_ticks.items()}
-
-    def reset(self) -> None:
-        self._bid_ticks.clear()
-        self._ask_ticks.clear()
-        self._prev_top_bids.clear()
-        self._prev_top_asks.clear()
-        self.identity = None
-        self.last_timestamp = None
-        self.last_local_timestamp = None
-        self.last_sequence = None
-        self.last_update_id = None
-        self.initialized = False
-        self.needs_resnapshot = False
-        self.segment = -1
-        self.events_applied = 0
-        self.events_rejected = 0
-        self._last_metrics = self._build_metrics(L2ErrorCode.OK, 0.0, 0.0)
-
     def metrics(self) -> BookMetrics:
         return self._last_metrics
 

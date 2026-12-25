@@ -24,6 +24,7 @@ from lob_forge.cpp_book import (
 from lob_forge.data_sources import NormalizedL2Row
 from lob_forge.l2_replay import (
     INT64_MAX,
+    MAX_TICK_VALUE,
     AtomicOrderBookReplayer,
     L2ErrorCode,
     L2EventType,
@@ -137,34 +138,6 @@ def test_integer_tick_precision_no_float_truncation_or_drift(backend: str) -> No
         assert not m_dup.initialized
         # Committed book state untouched!
         assert m_dup.best_bid_size == pytest.approx(2.50)
-
-
-@pytest.mark.parametrize("backend", ["cpp", "python"])
-def test_staged_event_api_commit_abort_and_error_fail_closed(backend: str) -> None:
-    with _make_book(backend, price_scale=100, size_scale=1000, ofi_levels=3) as book:
-        assert book.begin_event(event_type=L2EventType.SNAPSHOT, exchange_timestamp=1000, sequence=1) == L2ErrorCode.OK
-        assert book.add_level(L2Side.BID, 100.00, 1.5) == L2ErrorCode.OK
-        assert book.add_level(L2Side.ASK, 100.50, 2.5) == L2ErrorCode.OK
-        m0 = book.commit_event()
-        assert m0.ok
-        assert m0.mid == pytest.approx(100.25)
-
-        # Aborted event leaves book untouched and still initialized.
-        book.begin_event(event_type=L2EventType.DELTA, exchange_timestamp=1010, sequence=2)
-        book.add_level(L2Side.BID, 100.25, 10.0)
-        book.abort_event()
-        assert book.metrics().best_bid == pytest.approx(100.00)
-        assert book.metrics().initialized
-
-        # Invalid level during staging fails closed on commit without mutating committed book.
-        book.begin_event(event_type=L2EventType.DELTA, exchange_timestamp=1010, sequence=2)
-        assert book.add_level(L2Side.BID, 100.10, 2.0) == L2ErrorCode.OK
-        assert book.add_level(L2Side.BID, -5.0, 1.0) == L2ErrorCode.INVALID_PRICE
-        m_err = book.commit_event()
-        assert m_err.error_code == L2ErrorCode.INVALID_PRICE
-        assert m_err.needs_resnapshot
-        assert not m_err.initialized
-        assert m_err.best_bid == pytest.approx(100.00)
 
 
 @pytest.mark.parametrize("backend", ["cpp", "python"])
@@ -473,7 +446,16 @@ def test_stream_stop_on_error_and_benchmark_exact_parity() -> None:
     assert "/home/" not in serialized
 
 
-@pytest.mark.parametrize("bad_level, expected", [((7, 100, 1), "INVALID_SIDE"), ((0, 0, 1), "INVALID_PRICE"), ((1, 105, -1), "INVALID_SIZE")])
+@pytest.mark.parametrize(
+    "bad_level, expected",
+    [
+        ((7, 100, 1), "INVALID_SIDE"),
+        ((0, 0, 1), "INVALID_PRICE"),
+        ((0, MAX_TICK_VALUE, 1), "INVALID_PRICE"),
+        ((1, 105, -1), "INVALID_SIZE"),
+        ((1, 105, MAX_TICK_VALUE), "INVALID_SIZE"),
+    ],
+)
 @pytest.mark.parametrize("backend", ["cpp", "python"])
 def test_invalid_level_outranks_duplicate_level_on_both_engines(
     backend: str, bad_level: tuple[int, int, int], expected: str
@@ -487,16 +469,6 @@ def test_invalid_level_outranks_duplicate_level_on_both_engines(
             levels=[(0, 100, 1), (0, 100, 2), bad_level],
         )
     assert L2ErrorCode(metrics.error_code).name == expected
-
-
-@pytest.mark.parametrize("backend", ["cpp", "python"])
-def test_staged_ticks_reject_values_beyond_tick_range_immediately(backend: str) -> None:
-    from lob_forge.l2_replay import MAX_TICK_VALUE
-
-    with _make_book(backend) as book:
-        book.begin_event(event_type=L2EventType.SNAPSHOT, exchange_timestamp=1, sequence=1)
-        assert book.add_level_ticks(L2Side.BID, MAX_TICK_VALUE, 1) == L2ErrorCode.INVALID_PRICE
-        assert book.add_level_ticks(L2Side.BID, 100, MAX_TICK_VALUE) == L2ErrorCode.INVALID_SIZE
 
 
 def test_cpp_cli_rejects_mixed_instruments(tmp_path: Path) -> None:
@@ -613,8 +585,6 @@ def test_integers_beyond_c_field_width_are_rejected_not_wrapped(backend: str) ->
         assert book.apply_event_ticks(**valid).ok
         for change, expected in cases:
             assert book.apply_event_ticks(**{**valid, **change}).error_code == expected
-        book.begin_event(event_type=0, exchange_timestamp=1, sequence=1)
-        assert book.add_level_ticks(256, 100, 5) == L2ErrorCode.INVALID_SIDE
 
 
 @pytest.mark.parametrize(

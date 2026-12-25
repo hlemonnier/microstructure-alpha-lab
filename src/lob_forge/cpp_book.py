@@ -19,7 +19,6 @@ from lob_forge.l2_replay import (
     DEFAULT_PRICE_SCALE,
     DEFAULT_SIZE_SCALE,
     INT64_MAX,
-    MAX_TICK_VALUE,
     AtomicOrderBookReplayer,
     BookLevel,
     BookMetrics,
@@ -202,33 +201,13 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_void_p = ctypes.c_void_p
     c_int64 = ctypes.c_int64
     c_int32 = ctypes.c_int32
-    c_uint8 = ctypes.c_uint8
     c_size_t = ctypes.c_size_t
-    c_double = ctypes.c_double
 
     lib.l2_book_create.argtypes = [c_int64, c_int64, c_int64, c_int32]
     lib.l2_book_create.restype = c_void_p
 
     lib.l2_book_destroy.argtypes = [c_void_p]
     lib.l2_book_destroy.restype = None
-
-    lib.l2_book_reset.argtypes = [c_void_p]
-    lib.l2_book_reset.restype = None
-
-    lib.l2_book_begin_event.argtypes = [c_void_p, ctypes.POINTER(_L2EventHeaderC)]
-    lib.l2_book_begin_event.restype = c_int32
-
-    lib.l2_book_add_level_ticks.argtypes = [c_void_p, c_uint8, c_int64, c_int64]
-    lib.l2_book_add_level_ticks.restype = c_int32
-
-    lib.l2_book_add_level_double.argtypes = [c_void_p, c_uint8, c_double, c_double]
-    lib.l2_book_add_level_double.restype = c_int32
-
-    lib.l2_book_commit_event.argtypes = [c_void_p, ctypes.POINTER(_L2EventMetricsC)]
-    lib.l2_book_commit_event.restype = c_int32
-
-    lib.l2_book_abort_event.argtypes = [c_void_p]
-    lib.l2_book_abort_event.restype = None
 
     if not hasattr(lib, "l2_book_reject_event"):
         raise RuntimeError(
@@ -267,18 +246,6 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.l2_book_apply_stream_ticks.restype = c_size_t
 
-    lib.l2_book_apply_stream_doubles.argtypes = [
-        c_void_p,
-        ctypes.POINTER(_L2EventHeaderC),
-        ctypes.POINTER(c_size_t),
-        c_size_t,
-        ctypes.POINTER(_L2LevelDoubleC),
-        c_size_t,
-        ctypes.POINTER(_L2EventMetricsC),
-        c_int32,
-    ]
-    lib.l2_book_apply_stream_doubles.restype = c_size_t
-
     lib.l2_book_get_metrics.argtypes = [c_void_p, ctypes.POINTER(_L2EventMetricsC)]
     lib.l2_book_get_metrics.restype = c_int32
 
@@ -293,9 +260,6 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.l2_book_events_rejected.argtypes = [c_void_p]
     lib.l2_book_events_rejected.restype = c_int64
-
-    lib.l2_book_error_message.argtypes = [c_int32]
-    lib.l2_book_error_message.restype = ctypes.c_char_p
 
     lib.l2_book_abi_metrics_size.argtypes = []
     lib.l2_book_abi_metrics_size.restype = c_size_t
@@ -339,8 +303,6 @@ class CppOrderBook:
         library_path: Path | str | None = None,
         allow_fallback: bool = True,
     ) -> None:
-        self.price_scale = price_scale
-        self.size_scale = size_scale
         self.max_sequence_step = max_sequence_step
         self.ofi_levels = ofi_levels
         self._identity: tuple[str | None, str | None] | None = None
@@ -348,9 +310,6 @@ class CppOrderBook:
         self._lib_path: Path | None = None
         self._handle: int | None = None
         self._fallback: AtomicOrderBookReplayer | None = None
-        self._staged_header: tuple[int, int, int, int, int] | None = None
-        self._staged_levels_ticks: list[tuple[int, int, int]] = []
-        self._staged_error: L2ErrorCode = L2ErrorCode.OK
         self._ticks_buf = (_L2LevelTicksC * 64)()
         self._doubles_buf = (_L2LevelDoubleC * 64)()
         self._hdr_buf = _L2EventHeaderC()
@@ -417,17 +376,6 @@ class CppOrderBook:
         if self._lib is not None and self._handle is None:
             raise RuntimeError("CppOrderBook handle has been closed")
 
-    def reset(self) -> None:
-        self._require_open()
-        self._identity = None
-        self._staged_header = None
-        self._staged_levels_ticks.clear()
-        self._staged_error = L2ErrorCode.OK
-        if self._lib is not None and self._handle is not None:
-            self._lib.l2_book_reset(self._handle)
-        elif self._fallback is not None:
-            self._fallback.reset()
-
     def _fill_header(
         self, event_type: int, exchange_timestamp: int, local_timestamp: int, sequence: int, update_id: int
     ) -> None:
@@ -436,106 +384,6 @@ class CppOrderBook:
             _EVENT_HEADER_FORMAT.pack_into(self._hdr_buf, 0, event_type, *fields)
         except struct.error:
             _EVENT_HEADER_FORMAT.pack_into(self._hdr_buf, 0, _uint8(event_type), *map(_int64, fields))
-
-    def begin_event(
-        self,
-        *,
-        event_type: int,
-        exchange_timestamp: int,
-        local_timestamp: int = -1,
-        sequence: int = -1,
-        update_id: int = -1,
-    ) -> int:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            self._fill_header(event_type, exchange_timestamp, local_timestamp, sequence, update_id)
-            return int(self._lib.l2_book_begin_event(self._handle, ctypes.byref(self._hdr_buf)))
-        self._staged_header = (
-            int(event_type),
-            int(exchange_timestamp),
-            int(local_timestamp),
-            int(sequence),
-            int(update_id),
-        )
-        self._staged_levels_ticks = []
-        self._staged_error = L2ErrorCode.OK
-        return int(L2ErrorCode.OK)
-
-    def add_level_ticks(self, side: int, price_ticks: int, size_ticks: int) -> int:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            return int(
-                self._lib.l2_book_add_level_ticks(self._handle, _uint8(side), _int64(price_ticks), _int64(size_ticks))
-            )
-        if self._staged_header is None:
-            return int(L2ErrorCode.EVENT_NOT_BEGUN)
-        if side not in (L2Side.BID, L2Side.ASK):
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_SIDE
-            return int(L2ErrorCode.INVALID_SIDE)
-        if price_ticks <= 0 or price_ticks >= MAX_TICK_VALUE:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_PRICE
-            return int(L2ErrorCode.INVALID_PRICE)
-        if size_ticks < 0 or size_ticks >= MAX_TICK_VALUE:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_SIZE
-            return int(L2ErrorCode.INVALID_SIZE)
-        self._staged_levels_ticks.append((int(side), int(price_ticks), int(size_ticks)))
-        return int(L2ErrorCode.OK)
-
-    def add_level(self, side: int, price: float, size: float) -> int:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            return int(self._lib.l2_book_add_level_double(self._handle, _uint8(side), float(price), float(size)))
-        if self._staged_header is None:
-            return int(L2ErrorCode.EVENT_NOT_BEGUN)
-        from lob_forge.l2_replay import quantize_price, quantize_size
-
-        if side not in (L2Side.BID, L2Side.ASK):
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = L2ErrorCode.INVALID_SIDE
-            return int(L2ErrorCode.INVALID_SIDE)
-        p_err, p_ticks = quantize_price(float(price), self.price_scale)
-        if p_err != L2ErrorCode.OK:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = p_err
-            return int(p_err)
-        s_err, s_ticks = quantize_size(float(size), self.size_scale)
-        if s_err != L2ErrorCode.OK:
-            if self._staged_error == L2ErrorCode.OK:
-                self._staged_error = s_err
-            return int(s_err)
-        return self.add_level_ticks(side, p_ticks, s_ticks)
-
-    def abort_event(self) -> None:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            self._lib.l2_book_abort_event(self._handle)
-        else:
-            self._staged_header = None
-            self._staged_levels_ticks.clear()
-            self._staged_error = L2ErrorCode.OK
-
-    def commit_event(self) -> BookMetrics:
-        self._require_open()
-        if self._lib is not None and self._handle is not None:
-            out = _L2EventMetricsC()
-            self._lib.l2_book_commit_event(self._handle, ctypes.byref(out))
-            return _metrics_from_c(out)
-        assert self._fallback is not None
-        if self._staged_header is None:
-            return self._fallback._build_metrics(L2ErrorCode.EVENT_NOT_BEGUN, 0.0, 0.0)
-        hdr = self._staged_header
-        self._staged_header = None
-        if self._staged_error != L2ErrorCode.OK:
-            err = self._staged_error
-            self._staged_error = L2ErrorCode.OK
-            self._staged_levels_ticks.clear()
-            return self._fallback._fail_closed(err)
-        levels = self._staged_levels_ticks
-        self._staged_levels_ticks = []
-        return self._fallback.apply_raw_ticks(hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], levels)
 
     def apply_event_ticks(
         self,
