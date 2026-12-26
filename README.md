@@ -10,7 +10,7 @@ Can a price signal survive the cost of trading it? This project replays crypto o
 
 ![Study F replication showing cumulative net returns on the additional 292 days](docs/figures/study_f_replication.png)
 
-## Run the offline checks
+## Quickstart
 
 Use Python 3.10+ (3.11 or 3.12 recommended), Make and a C++17 compiler such as Clang or GCC. The checks use local fixtures and require no exchange account.
 
@@ -26,7 +26,7 @@ The last command feeds the same order-book events to the Python and C++ engines.
 
 [Market data guide](data/README.md) · [Contributing](CONTRIBUTING.md) · [Cite this software](CITATION.cff)
 
-## Results by study
+## Key Verified Empirical Findings
 
 The main Binance study uses 14 development days and six held-out days across two volatility regimes. The Bybit depth study covers four days. The Study F replication uses a separate 292-day sample. Studies G and H use longer histories, detailed in the [research report](docs/research_report.md). See the [underlying metrics](docs/study_summary.json) for the original comparison.
 
@@ -69,7 +69,7 @@ Additional figures in [docs/figures/](docs/README.md): [Study A Signal Decay](do
 
 ---
 
-## How replay works
+## System Architecture
 
 The Polars and NumPy pipeline uses observations available before each decision. Labels enter the online regression after the prediction horizon. The simulator tracks inventory and FIFO queue position. The C++17 engine processes book updates at integer ticks. The report describes the dependence corrections, bootstrap intervals and multiple-testing controls.
 
@@ -136,7 +136,7 @@ Declare each regime’s days once in increasing ISO date order. All fast dates m
 
 After a recording has started, run `python scripts/paper_trade_rebound.py report --folder artifacts/paper_rebound`. The report separates positions still exposed to the market from completed sales awaiting funding data. A retry keeps the original exit time and price. See [the recorder](scripts/paper_trade_rebound.py) for the assumptions behind the simulated fills.
 
-### Command line (`lob-forge`)
+### Concise CLI (`lob-forge`)
 
 The package installs `lob-forge` (and alias `microstructure-alpha-lab`) with **11 focused subcommands**:
 
