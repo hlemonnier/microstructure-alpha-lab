@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import json
 import math
+import statistics
 import time
 import urllib.parse
 import urllib.request
@@ -183,19 +184,22 @@ class PaperTrader:
         self.state["open"][coin] = record | {"entry_price": price, "qty": qty}
 
     def _close(self, coin: str, position: dict[str, Any]) -> None:
-        bids, _ = self.market.book(coin)
-        exit_ms = self._now_ms()
-        price = sell(bids, position["qty"])
-        if price is None:
-            raise ValueError(f"{coin}: the book is too thin to sell, retrying next minute")
-        gross = (price / position["entry_price"] - 1.0) * 1e4
+        # A funding outage delays accounting, not the sale. tick() persists this
+        # fill even on failure, so the next process uses the same book and cutoff.
+        if "exit_ms" not in position:
+            bids, _ = self.market.book(coin)
+            exit_ms = self._now_ms()
+            price = sell(bids, position["qty"])
+            if price is None:
+                raise ValueError(f"{coin}: the book is too thin to sell, retrying next minute")
+            position.update(exit_ms=exit_ms, exit_price=price)
+        exit_ms = position["exit_ms"]
+        gross = (position["exit_price"] / position["entry_price"] - 1.0) * 1e4
         funding = self.market.funding_bps(coin, position["entry_ms"], exit_ms)
         self._write(
             position
             | {
                 "status": "closed",
-                "exit_ms": exit_ms,
-                "exit_price": price,
                 "gross_bps": round(gross, 3),
                 "funding_bps": round(funding, 3),
                 "net_bps": round(gross - funding - 2.0 * FEE_BPS, 3),
@@ -229,8 +233,8 @@ def summarize(trades: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "net_bps_per_trade": round(sum(t["net_bps"] for t in closed) / count, 2),
         "net_bps_total": round(sum(t["net_bps"] for t in closed), 1),
         "winners": sum(t["net_bps"] > 0.0 for t in closed),
-        "median_entry_delay_s": sorted(t["entry_ms"] - t["signal_ms"] for t in closed)[count // 2] / 1000,
-        "median_entry_spread_bps": sorted(t["entry_spread_bps"] for t in closed)[count // 2],
+        "median_entry_delay_s": statistics.median(t["entry_ms"] - t["signal_ms"] for t in closed) / 1000,
+        "median_entry_spread_bps": statistics.median(t["entry_spread_bps"] for t in closed),
     }
 
 
@@ -271,7 +275,8 @@ def report(folder: Path, raw: Path, last_day: str | None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "main_coin": summarize([t for t in trades if t["coin"] == MAIN_COIN]),
         "all_coins": summarize(trades),
-        "open": sorted(state["open"]),
+        "open": sorted(coin for coin, position in state["open"].items() if "exit_ms" not in position),
+        "pending_funding": sorted(coin for coin, position in state["open"].items() if "exit_ms" in position),
         "minutes_run_by_day": state["minutes_run"],
         "errors_by_coin": state["errors_by_coin"],
         "last_error": state["last_error"],
@@ -322,8 +327,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument("--folder", type=Path, default=Path("artifacts/paper_rebound"))
     args = parser.parse_args(argv)
     if args.command == "run":
+        if not math.isfinite(args.hours * 3_600_000) or args.hours <= 0:
+            runner.error("--hours must be finite and positive")
         run(PaperTrader(BinanceFutures(), args.folder), int((time.time() + args.hours * 3_600) * 1000))
     else:
+        if not (args.folder / "state.json").is_file():
+            reader.error(f"No state.json in {args.folder}. Use --folder to select an existing paper run.")
         print(json.dumps(report(args.folder, args.raw_dir, args.last_day), indent=2))
     return 0
 

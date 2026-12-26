@@ -139,3 +139,116 @@ def test_book_walk_uses_each_level_and_reports_a_thin_book(tmp_path: Path) -> No
     (trade,) = _run(market, tmp_path, 50)
     assert trade["status"] == "not filled"
     assert paper.summarize([trade]) == {"trades": 0}
+
+
+def test_funding_retry_keeps_the_sale_price_and_time_after_restart(tmp_path: Path) -> None:
+    class DelayedFunding(FakeMarket):
+        attempts = 0
+
+        def funding_bps(self, coin: str, start_ms: int, end_ms: int) -> float:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutError("funding temporarily unavailable")
+            return 0.5
+
+    closes = np.full(80, 100.0)
+    closes[30:45], closes[45], closes[46:] = 96.0, 98.0, 75.0
+    market = DelayedFunding(closes)
+    market.now_ms += 31 * MINUTE_MS + 500
+    trader = paper.PaperTrader(market, tmp_path, market.clock)
+    trader.tick()
+    market.now_ms += 15 * MINUTE_MS
+    sold_at = market.now_ms
+    with pytest.raises(ConnectionError, match="funding"):
+        trader.tick()
+    assert paper.read_trades(tmp_path) == []
+    market.now_ms += MINUTE_MS
+    restarted = paper.PaperTrader(market, tmp_path, market.clock)
+    restarted.tick(accept_new=False)
+    (trade,) = paper.read_trades(tmp_path)
+    assert trade["exit_ms"] == sold_at
+    assert trade["exit_price"] == pytest.approx(98.0 * 0.9999)
+    assert trade["funding_bps"] == 0.5
+    assert trade["net_bps"] == pytest.approx((98 * 0.9999 / (96 * 1.0001) - 1) * 1e4 - 10.5, abs=0.001)
+    assert not restarted.state["open"]
+
+
+def test_report_command_uses_both_middle_entries_for_even_medians(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    entries = [
+        {
+            "coin": "SOLUSDT",
+            "signal_ms": at,
+            "entry_ms": at + lag,
+            "entry_spread_bps": spread,
+            "status": "closed",
+            "net_bps": 1.0,
+        }
+        for at, lag, spread in [(START_MS, 1000, 2), (START_MS + 20 * MINUTE_MS, 3000, 6)]
+    ]
+    (tmp_path / "trades.jsonl").write_text("".join(json.dumps(t) + "\n" for t in entries))
+    state = {"open": {}, "minutes_run": {}, "errors_by_coin": {}, "last_error": None}
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    report = subprocess.check_output(
+        [sys.executable, paper.__file__, "report", "--folder", str(tmp_path)], text=True
+    )
+    for key in ("main_coin", "all_coins"):
+        result = json.loads(report)[key]
+        assert result["median_entry_delay_s"] == 2.0
+        assert result["median_entry_spread_bps"] == 4.0
+
+
+def test_unsettled_sale_is_visible_separately_from_market_exposure(tmp_path: Path) -> None:
+    class NoFunding(FakeMarket):
+        def funding_bps(self, coin: str, start_ms: int, end_ms: int) -> float:
+            raise TimeoutError("funding offline")
+
+    closes = np.full(80, 100.0)
+    closes[30:] = 96.0
+    market = NoFunding(closes)
+    market.now_ms += 31 * MINUTE_MS + 500
+    trader = paper.PaperTrader(market, tmp_path, market.clock)
+    trader.tick()
+    market.now_ms += 15 * MINUTE_MS
+    with pytest.raises(ConnectionError):
+        trader.tick()
+    result = paper.report(tmp_path, tmp_path, None)
+    assert result["open"] == []
+    assert result["pending_funding"] == ["SOLUSDT"]
+    assert result["all_coins"]["trades"] == 0
+
+
+def test_report_before_first_tick_explains_the_missing_recording(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    folder = tmp_path / "empty"
+    result = subprocess.run(
+        [sys.executable, paper.__file__, "report", "--folder", str(folder)],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+    assert "state.json" in result.stderr and "--folder" in result.stderr
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("hours", ["0", "-1", "nan", "inf"])
+def test_invalid_duration_never_starts_a_collector(tmp_path: Path, hours: str) -> None:
+    import subprocess
+    import sys
+
+    folder = tmp_path / "empty"
+    result = subprocess.run(
+        [sys.executable, paper.__file__, "run", "--hours", hours, "--folder", str(folder)],
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr and "--hours" in result.stderr
+    assert not folder.exists()
