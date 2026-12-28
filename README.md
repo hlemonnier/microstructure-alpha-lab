@@ -4,7 +4,7 @@
 
 Can a price signal survive the cost of trading it? This project replays crypto order books in Python and C++17 to separate price prediction from execution. The studies cover taker fees, passive fills, cross-asset signals, portfolio hedging and price reversals after sharp falls.
 
-**The six-day result failed to replicate.** A two-horizon strategy looked profitable on the initial holdout. When the same rule was replayed on 292 unused days, it lost money at every tested taker fee.
+**The six-day result failed to replicate.** With a taker fee of 1 basis point and no maker fee, the strategy gained 126 basis points over six days and lost 2,774 over 292 other days. Three of 16 settings made money in the replication, all at the lowest taker fee of 0.5 basis points. None passed the statistical test after correction for multiple comparisons.
 
 [Research report](docs/research_report.md) · [Study F replication](docs/study_f_replication.json) · [Rebound study](docs/rebound_study.json) · [Reversal mechanisms](docs/rebound_mechanism.json)
 
